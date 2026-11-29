@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -65,8 +66,10 @@ void main_loop() {
     while (g.running.load(std::memory_order_acquire)) {
         pollfd pfd{g.listen_fd, POLLIN, 0};
         if (::poll(&pfd, 1, kAcceptPollMs) <= 0) continue;
+        // Nonblocking listener: a peer reset between poll and accept leaves nothing to take.
         const int fd = ::accept(g.listen_fd, nullptr, nullptr);
         if (fd < 0) continue;
+        (void)::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) & ~O_NONBLOCK);
         serve(fd);
         ::close(fd);
     }
@@ -85,7 +88,8 @@ bool start(std::uint16_t port, bool all_interfaces, Handler handler, void* ctx, 
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(all_interfaces ? INADDR_ANY : INADDR_LOOPBACK);
     a.sin_port = htons(port);
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || ::listen(fd, 16) != 0) { ::close(fd); return false; }
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || ::listen(fd, 16) != 0 ||
+        ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK) != 0) { ::close(fd); return false; }
     socklen_t len = sizeof(a);
     if (bound != nullptr && ::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len) == 0) *bound = ntohs(a.sin_port);
     g.listen_fd = fd;
