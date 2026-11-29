@@ -283,6 +283,23 @@ struct epoll_io::impl {
         return -1;
     }
 
+    // Park a readiness wait, unless the kernel says the fd is ready already.
+    int readiness_wait(io_op operation, int fd, int dir, detail::FdFast& st, io_callback& cb,
+                       void* user_data, ssize_t* inline_result) noexcept {
+        if (detail::probe_ready(fd, dir == 1) == detail::TryResult::done) {
+            return finish_early(operation, fd, 0, cb, user_data, inline_result);
+        }
+        pending_op* op = alloc_op();
+        if (op == nullptr) return -1;
+        op->operation = operation;
+        op->fd = fd;
+        op->buffer = nullptr;
+        op->size = 0;
+        op->callback = std::move(cb);
+        op->user_data = user_data;
+        return arm_fast(op, dir, st);
+    }
+
     // A try on the submit path finished the op: hand the result back inline, or
     // queue it for the next poll when the caller cannot resume inline.
     int finish_early(io_op operation, int fd, ssize_t result, io_callback& cb,
@@ -409,6 +426,9 @@ int epoll_io::read_async(
     }
     detail::FdFast& st = detail::fd_fast_current(impl_->fast.data(), fd);
     detail::ensure_nonblocking(fd, st);
+    if (size == 0 && (st.flags & detail::kFdNotSocket) == 0) {
+        return impl_->readiness_wait(io_op::read, fd, 0, st, callback, user_data, inline_result);
+    }
     if ((st.flags & detail::kFdReadDrained) == 0 && (st.flags & detail::kFdNotSocket) == 0) {
         ssize_t n = 0;
         const detail::TryResult t = detail::try_recv(fd, buffer, size, &n);
@@ -445,6 +465,9 @@ int epoll_io::write_async(
     const bool fast = impl_->fast_ok(fd);
     detail::FdFast* st = fast ? &detail::fd_fast_current(impl_->fast.data(), fd) : nullptr;
     if (st != nullptr) detail::ensure_nonblocking(fd, *st);
+    if (st != nullptr && size == 0 && (st->flags & detail::kFdNotSocket) == 0) {
+        return impl_->readiness_wait(io_op::write, fd, 1, *st, callback, user_data, inline_result);
+    }
     if (st != nullptr && (st->flags & detail::kFdNotSocket) == 0) {
         ssize_t n = 0;
         const detail::TryResult t = detail::try_send(fd, buffer, size, &n);
@@ -571,26 +594,14 @@ int epoll_io::readable_async(int fd, io_callback callback, void* user_data) noex
     if (!impl_->fast_ok(fd)) return impl_->oneshot(io_op::readable, fd, nullptr, 0, nullptr, nullptr, callback, user_data, EPOLLIN);
     detail::FdFast& st = detail::fd_fast_current(impl_->fast.data(), fd);
     detail::ensure_nonblocking(fd, st);
-    pending_op* op = impl_->alloc_op();
-    if (op == nullptr) return -1;
-    op->operation = io_op::readable;
-    op->fd = fd;
-    op->callback = std::move(callback);
-    op->user_data = user_data;
-    return impl_->arm_fast(op, 0, st);
+    return impl_->readiness_wait(io_op::readable, fd, 0, st, callback, user_data, nullptr);
 }
 
 int epoll_io::writable_async(int fd, io_callback callback, void* user_data) noexcept {
     if (!impl_->fast_ok(fd)) return impl_->oneshot(io_op::writable, fd, nullptr, 0, nullptr, nullptr, callback, user_data, EPOLLOUT);
     detail::FdFast& st = detail::fd_fast_current(impl_->fast.data(), fd);
     detail::ensure_nonblocking(fd, st);
-    pending_op* op = impl_->alloc_op();
-    if (op == nullptr) return -1;
-    op->operation = io_op::writable;
-    op->fd = fd;
-    op->callback = std::move(callback);
-    op->user_data = user_data;
-    return impl_->arm_fast(op, 1, st);
+    return impl_->readiness_wait(io_op::writable, fd, 1, st, callback, user_data, nullptr);
 }
 
 int epoll_io::close_async(int fd) noexcept {
@@ -645,8 +656,8 @@ void epoll_io::impl::on_persistent_side(int fd, int dir, uint32_t events) noexce
     assert(op.fd == fd);
     ssize_t n = 0;
     detail::TryResult t = detail::TryResult::would_block;
-    if (op.operation == io_op::readable || op.operation == io_op::writable) {
-        t = detail::TryResult::done;  // n = 0: ready, no I/O
+    if (detail::is_readiness_op(op.operation, op.size)) {
+        t = detail::probe_ready(fd, dir == 1);  // n = 0: ready, no I/O; a stale edge keeps waiting
     }
     else if (op.operation == io_op::read) t = detail::try_recv(fd, op.buffer, op.size, &n);
     else if (op.operation == io_op::recvfrom) t = detail::try_recvfrom(fd, op.buffer, op.size, op.user_src, op.user_srclen, &n);

@@ -262,6 +262,23 @@ struct kqueue_io::impl {
         return 0;
     }
 
+    // Park a readiness wait, unless the kernel says the fd is ready already.
+    int readiness_wait(io_op operation, int fd, int16_t filter, detail::FdFast& st, io_callback& cb,
+                       void* user_data, ssize_t* inline_result) noexcept {
+        if (detail::probe_ready(fd, filter == EVFILT_WRITE) == detail::TryResult::done) {
+            return finish_early(operation, fd, 0, cb, user_data, inline_result);
+        }
+        pending_op* op = alloc_op();
+        if (op == nullptr) return -1;
+        op->operation = operation;
+        op->fd = fd;
+        op->buffer = nullptr;
+        op->size = 0;
+        op->callback = std::move(cb);
+        op->user_data = user_data;
+        return arm_fast(op, filter, st);
+    }
+
     // A try on the submit path finished the op: hand the result back inline, or
     // queue it for the next poll when the caller cannot resume inline.
     int finish_early(io_op operation, int fd, ssize_t result, io_callback& cb,
@@ -416,6 +433,9 @@ int kqueue_io::read_async(
     }
     detail::FdFast& st = detail::fd_fast_current(impl_->fast.data(), fd);
     detail::ensure_nonblocking(fd, st);
+    if (size == 0 && (st.flags & detail::kFdNotSocket) == 0) {
+        return impl_->readiness_wait(io_op::read, fd, EVFILT_READ, st, callback, user_data, inline_result);
+    }
     if ((st.flags & detail::kFdReadDrained) == 0 && (st.flags & detail::kFdNotSocket) == 0) {
         ssize_t n = 0;
         const detail::TryResult t = detail::try_recv(fd, buffer, size, &n);
@@ -453,6 +473,9 @@ int kqueue_io::write_async(
     const bool fast = impl_->fast_ok(fd);
     detail::FdFast* st = fast ? &detail::fd_fast_current(impl_->fast.data(), fd) : nullptr;
     if (st != nullptr) detail::ensure_nonblocking(fd, *st);
+    if (st != nullptr && size == 0 && (st->flags & detail::kFdNotSocket) == 0) {
+        return impl_->readiness_wait(io_op::write, fd, EVFILT_WRITE, *st, callback, user_data, inline_result);
+    }
     if (st != nullptr && (st->flags & detail::kFdNotSocket) == 0) {
         ssize_t n = 0;
         const detail::TryResult t = detail::try_send(fd, buffer, size, &n);
@@ -578,13 +601,7 @@ int kqueue_io::readable_async(int fd, io_callback callback, void* user_data) noe
     if (!impl_->fast_ok(fd)) return impl_->read_oneshot(io_op::readable, fd, nullptr, 0, nullptr, nullptr, callback, user_data);
     detail::FdFast& st = detail::fd_fast_current(impl_->fast.data(), fd);
     detail::ensure_nonblocking(fd, st);
-    pending_op* op = impl_->alloc_op();
-    if (op == nullptr) return -1;
-    op->operation = io_op::readable;
-    op->fd = fd;
-    op->callback = std::move(callback);
-    op->user_data = user_data;
-    return impl_->arm_fast(op, EVFILT_READ, st);
+    return impl_->readiness_wait(io_op::readable, fd, EVFILT_READ, st, callback, user_data, nullptr);
 }
 
 int kqueue_io::writable_async(int fd, io_callback callback, void* user_data) noexcept {
@@ -600,13 +617,7 @@ int kqueue_io::writable_async(int fd, io_callback callback, void* user_data) noe
     }
     detail::FdFast& st = detail::fd_fast_current(impl_->fast.data(), fd);
     detail::ensure_nonblocking(fd, st);
-    pending_op* op = impl_->alloc_op();
-    if (op == nullptr) return -1;
-    op->operation = io_op::writable;
-    op->fd = fd;
-    op->callback = std::move(callback);
-    op->user_data = user_data;
-    return impl_->arm_fast(op, EVFILT_WRITE, st);
+    return impl_->readiness_wait(io_op::writable, fd, EVFILT_WRITE, st, callback, user_data, nullptr);
 }
 
 int kqueue_io::close_async(int fd) noexcept {
@@ -649,8 +660,8 @@ void kqueue_io::impl::on_persistent(const struct kevent& kev) noexcept {
     assert(op.fd == fd);
     ssize_t n = 0;
     detail::TryResult t = detail::TryResult::would_block;
-    if (op.operation == io_op::readable || op.operation == io_op::writable) {
-        t = detail::TryResult::done;  // n = 0: ready, no I/O
+    if (detail::is_readiness_op(op.operation, op.size)) {
+        t = detail::probe_ready(fd, kev.filter == EVFILT_WRITE);  // n = 0: ready, no I/O; a stale edge keeps waiting
     }
     else if (op.operation == io_op::read) t = detail::try_recv(fd, op.buffer, op.size, &n);
     else if (op.operation == io_op::recvfrom) t = detail::try_recvfrom(fd, op.buffer, op.size, op.user_src, op.user_srclen, &n);

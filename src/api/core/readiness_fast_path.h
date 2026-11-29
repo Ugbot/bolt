@@ -23,9 +23,11 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 
 #include "bolt/api/core/accept_retirement.h"
+#include "bolt/api/core/async_io.h"
 #include "bolt/api/net/event_loop_limits.h"
 
 namespace bolt::api::core::detail {
@@ -123,6 +125,21 @@ struct DeferredRing {
 };
 
 enum class TryResult : std::uint8_t { done, would_block, not_socket };
+
+// A readiness wait (readable / writable, or a zero-length read / write) moves no bytes, so the drained
+// flag cannot vouch for it and an edge may be stale: ask the kernel, level-triggered, without blocking.
+// An error or hang-up counts as ready: the caller's own I/O reports it.
+inline TryResult probe_ready(int fd, bool write) noexcept {
+    assert(fd >= 0);
+    struct pollfd p {fd, static_cast<short>(write ? POLLOUT : POLLIN), 0};
+    const int r = ::poll(&p, 1, 0);
+    return r == 0 ? TryResult::would_block : TryResult::done;
+}
+
+inline bool is_readiness_op(io_op operation, std::size_t size) noexcept {
+    return operation == io_op::readable || operation == io_op::writable ||
+           (size == 0 && (operation == io_op::read || operation == io_op::write));
+}
 
 // Non-blocking socket read/write regardless of the fd's O_NONBLOCK flag.
 inline TryResult try_recv(int fd, void* buf, std::size_t len, ssize_t* out) noexcept {
