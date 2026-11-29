@@ -216,6 +216,55 @@ TEST(AsyncIo, ReadinessConsumedWhileIdleIsNotLost) {
     EXPECT_EQ(buf[0], '2');
 }
 
+// A zero-length read is a readiness wait (boltapi's TLS sockets wait this way, then read the fd
+// themselves): it must not finish on an empty socket, and finishes once bytes arrive, consuming none.
+TEST(AsyncIo, ZeroLengthReadWaitsForData) {
+    auto io = make_io();
+    io->poll(0);
+    Pair p;
+    ASSERT_GE(p.a, 0);
+    char buf[1];
+    int done = 0;
+    ssize_t got = -2;
+    const int rc = io->read_async(p.a, buf, 0, [&](const core::io_event&) { ++done; }, nullptr, &got);
+    ASSERT_EQ(rc, 0) << "finished on an empty socket";
+    for (int i = 0; i < 5; ++i) io->poll(1000);
+    EXPECT_EQ(done, 0);
+    ASSERT_EQ(write(p.b, "x", 1), 1);
+    ASSERT_TRUE(poll_until(*io, done, 1));
+    char c = 0;
+    EXPECT_EQ(recv(p.a, &c, 1, MSG_DONTWAIT), 1);
+    EXPECT_EQ(c, 'x');
+}
+
+// On a registered fd, a readable wait armed after its edge fired with nothing waiting still
+// finishes; one whose edge is stale (the caller drained the fd before the poll saw it) keeps waiting.
+TEST(AsyncIo, ReadableWaitSeesIdleDataAndIgnoresStaleEdge) {
+    auto io = make_io();
+    io->poll(0);
+    Pair p;
+    ASSERT_GE(p.a, 0);
+    char buf[1];
+    int done = 0;
+    ASSERT_GE(io->read_async(p.a, buf, 1, [&](const core::io_event&) { ++done; }, nullptr), 0);
+    ASSERT_EQ(write(p.b, "0", 1), 1);
+    ASSERT_TRUE(poll_until(*io, done, 1));  // the fd is registered now
+    ASSERT_EQ(write(p.b, "1", 1), 1);
+    for (int i = 0; i < 5; ++i) io->poll(1000);  // edge fires with no op waiting
+    ASSERT_GE(io->readable_async(p.a, [&](const core::io_event&) { ++done; }, nullptr), 0);
+    ASSERT_TRUE(poll_until(*io, done, 2)) << "idle data lost";
+    char c = 0;
+    ASSERT_EQ(recv(p.a, &c, 1, MSG_DONTWAIT), 1);
+    io->poll(0);
+    ASSERT_GE(io->readable_async(p.a, [&](const core::io_event&) { ++done; }, nullptr), 0);
+    ASSERT_EQ(write(p.b, "2", 1), 1);
+    ASSERT_EQ(recv(p.a, &c, 1, MSG_DONTWAIT), 1);  // drained before the poll delivers the edge
+    for (int i = 0; i < 5; ++i) io->poll(1000);
+    EXPECT_EQ(done, 2) << "finished on a stale edge";
+    ASSERT_EQ(write(p.b, "3", 1), 1);
+    ASSERT_TRUE(poll_until(*io, done, 3));
+}
+
 // A closed fd's number reused by a new socket is registered again, not taken
 // for the old registration (would park forever).
 TEST(AsyncIo, ReusedFdNumberIsRegisteredAgain) {
