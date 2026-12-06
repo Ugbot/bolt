@@ -347,3 +347,13 @@ if(BOLT_WITH_ZSTD AND TARGET bolt::ingest)
     bolt_apply_hardening(bench_zstd_decoders)
     bolt_apply_bench_tuning(bench_zstd_decoders)
 endif()
+
+# bolt::unicode (G2CHK-1358): property lookups (1350), segmentation (1359),
+# normalisation (1360), case (1361) and the search tokenizer (1351).
+foreach(_bolt_ub IN ITEMS bench_unicode_props bench_unicode_segment bench_unicode_normalize
+                          bench_unicode_case bench_text_tokenize)
+    add_executable(${_bolt_ub} ${_bolt_ub}.cpp)
+    target_link_libraries(${_bolt_ub} PRIVATE bolt::kernels bolt::unicode)
+    bolt_apply_hardening(${_bolt_ub})
+    bolt_apply_bench_tuning(${_bolt_ub})
+endforeach()

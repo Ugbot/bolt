@@ -9,8 +9,46 @@ Third-party attributions
 --------------------------------------------------------------------------
 
 Bolt's core has no third-party dependencies. The attributions below cover
-external work that Bolt studied or drew technique from. No third-party source
-is vendored into this repository.
+external work that Bolt studied or drew technique from. Bolt vendors Unicode
+Character Database 16.0.0 data files under THIRD_PARTY/unicode and generates
+tables from them (include/bolt/unicode/bolt_unicode_data.h,
+src/unicode/bolt_unicode_data.cpp). That data is (c) Unicode, Inc., licensed
+under the Unicode License V3 (SPDX: Unicode-3.0); see
+THIRD_PARTY/unicode-LICENSE. No other third-party source is vendored.
+
+Unicode (Unicode-3.0)
+Copyright (c) 1991-2026 Unicode, Inc. (as stated in THIRD_PARTY/unicode-LICENSE)
+https://www.unicode.org/Public/16.0.0/ucd/
+
+  Licence: Unicode License V3, THIRD_PARTY/unicode-LICENSE (SPDX: Unicode-3.0,
+  sha256 e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96).
+  Vendored data files, byte copies of the UCD 16.0.0 release, each pinned by
+  source URL and sha256 in THIRD_PARTY/unicode/manifest.json:
+    THIRD_PARTY/unicode/16.0.0/UnicodeData.txt
+    THIRD_PARTY/unicode/16.0.0/DerivedCoreProperties.txt
+    THIRD_PARTY/unicode/16.0.0/PropList.txt
+    THIRD_PARTY/unicode/16.0.0/Scripts.txt
+    THIRD_PARTY/unicode/16.0.0/ScriptExtensions.txt
+    THIRD_PARTY/unicode/16.0.0/PropertyValueAliases.txt
+    THIRD_PARTY/unicode/16.0.0/EastAsianWidth.txt
+    THIRD_PARTY/unicode/16.0.0/DerivedAge.txt
+    THIRD_PARTY/unicode/16.0.0/CaseFolding.txt
+    THIRD_PARTY/unicode/16.0.0/SpecialCasing.txt
+    THIRD_PARTY/unicode/16.0.0/CompositionExclusions.txt
+    THIRD_PARTY/unicode/16.0.0/DerivedNormalizationProps.txt
+    THIRD_PARTY/unicode/16.0.0/NormalizationTest.txt
+    THIRD_PARTY/unicode/16.0.0/auxiliary/GraphemeBreakProperty.txt
+    THIRD_PARTY/unicode/16.0.0/auxiliary/GraphemeBreakTest.txt
+    THIRD_PARTY/unicode/16.0.0/auxiliary/WordBreakProperty.txt
+    THIRD_PARTY/unicode/16.0.0/auxiliary/WordBreakTest.txt
+    THIRD_PARTY/unicode/16.0.0/auxiliary/SentenceBreakProperty.txt
+    THIRD_PARTY/unicode/16.0.0/auxiliary/SentenceBreakTest.txt
+    THIRD_PARTY/unicode/16.0.0/emoji/emoji-data.txt
+    THIRD_PARTY/unicode/16.0.0/emoji/emoji-variation-sequences.txt
+  Generated from them by tools/gen_unicode.py (each carries
+  SPDX-License-Identifier: Unicode-3.0):
+    include/bolt/unicode/bolt_unicode_data.h
+    src/unicode/bolt_unicode_data.cpp
 
 llama.cpp / ggml (MIT License)
 Copyright (c) 2023-2024 The ggml authors
