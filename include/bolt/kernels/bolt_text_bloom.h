@@ -276,7 +276,7 @@ BOLT_FORCE_INLINE void bloom_probe_init(BloomProbe* p, uint64_t* slots, uint32_t
     assert(slots != nullptr || cap == 0u);
     std::memset(p, 0, sizeof(*p));
     for (uint32_t t = 1; t <= kBloomWordAlgoMax; ++t)   // bounded: registered tags
-        p->hashes[t] = slots + size_t{t - 1u} * cap;
+        p->hashes[t] = slots != nullptr ? slots + size_t{t - 1u} * cap : nullptr;
     p->cap = cap;
 }
 
