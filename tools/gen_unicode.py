@@ -14,7 +14,7 @@ Outputs (deterministic, LF, no timestamps):
     include/bolt/unicode/bolt_unicode_data.h   constants, enums, records, extern tables
     src/unicode/bolt_unicode_data.cpp          table definitions
 
-The contract is ~/g2work/unicode/CONTRACT.md rev 2 (G2CHK-1358), sections 2 and 4.
+The contract is docs/research/unicode-core-contract.md rev 2 (G2CHK-1358), sections 2 and 4.
 """
 
 import argparse

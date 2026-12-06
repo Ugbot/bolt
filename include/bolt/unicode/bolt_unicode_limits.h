@@ -1,6 +1,6 @@
 // bolt_unicode_limits.h — every capacity of the bolt::unicode epic (G2CHK-1358).
 //
-// Written once by G2CHK-1350; contract ~/g2work/unicode/CONTRACT.md §3. Each
+// Written once by G2CHK-1350; contract docs/research/unicode-core-contract.md §3. Each
 // data-derived value is proven by tools/gen_unicode.py against the pinned UCD
 // and repeated as a named static_assert in bolt_unicode_data.h. If the data
 // needs more, the generator fails and the cap is raised here in the same commit.

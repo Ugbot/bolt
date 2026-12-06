@@ -295,7 +295,23 @@ bolt/
 │   │       ├── roll_spread.h        Phase 5.S.12: 2·sqrt(-cov(Δp, Δp_{-1})), clamped ≥0
 │   │       ├── cornish_fisher_var.h Phase 5.S.9: batch-scalar VaR with skew/kurt correction
 │   │       └── amihud.h             Phase 5.S.10: per-row |r|/v with v>0 cmov guard
+│   ├── unicode/                       bolt::unicode core (G2CHK-1358; never includes kernels/)
+│   │   ├── bolt_unicode.h             Umbrella (props, utf8, segment, normalize, case; no profiles)
+│   │   ├── bolt_unicode_limits.h      Every cap of the epic; data-derived ones proven by the generator
+│   │   ├── bolt_unicode_data.h        GENERATED: enums, records, extern two-stage tables (UCD 16.0.0)
+│   │   ├── bolt_unicode_props.h       Per-code-point lookups: gc, script/scx, ccc, GCB/InCB/WB/SB, EAW,
+│   │   │                               binary props, NFx QC, decompose/compose_pair, simple/full case (G2CHK-1350)
+│   │   ├── bolt_unicode_utf8.h        Maximal-subpart UTF-8 decode (U+FFFD), encode, utf8_is_ascii, utf8_valid
+│   │   └── bolt_unicode_{segment,normalize,case}.h  UAX #29 / UAX #15 / case (G2CHK-1359/1360/1361)
 │   └── README.md                      Full project documentation
+│
+├── src/unicode/                     ← bolt_unicode static library (bolt::unicode)
+│   └── bolt_unicode_data.cpp          GENERATED tables, plus segment/normalize/case sources
+│
+├── THIRD_PARTY/unicode/             ← Pinned UCD 16.0.0 (21 files) + manifest.json (URL + sha256 per
+│                                       file); licence in THIRD_PARTY/unicode-LICENSE (Unicode-3.0).
+│                                       tools/gen_unicode.py regenerates the tables; --check is a ctest
+│                                       gate. [Contract](research/unicode-core-contract.md).
 │
 ├── src/bolt/                        ← Implementation notes
 │   └── CMAKE_PATCH.md                 3-line CMake integration guide

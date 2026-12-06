@@ -3,8 +3,10 @@
 //
 // Every accessor covers all 17 planes. The precondition cp <= kLastCodePoint
 // is asserted; a release build clamps out-of-range input to the default
-// record (unassigned, gc Cn, no mappings). Lookups are two loads into
-// 256-cp-block two-stage tables plus one record load.
+// record (unassigned, gc Cn, script Unknown, no decomposition, scx {Unknown}).
+// Case accessors map out-of-range input to U+FFFD (never an invalid scalar);
+// compose_pair returns kNoComposite. Lookups are two loads into 256-cp-block
+// two-stage tables plus one record load.
 //
 // Array parameters are spelled `uint32_t* out` with the documented minimum
 // length (MSVC/Clang array-parameter warnings).
@@ -57,8 +59,9 @@ BOLT_FORCE_INLINE const DecompRec& decomp_rec(uint32_t cp) noexcept {
     return kDecompRecords[i];
 }
 
-// cp + delta, or cp itself when cp is out of range (release clamp).
+// cp + delta; U+FFFD when cp is out of range (release clamp, contract §4).
 BOLT_FORCE_INLINE uint32_t apply_delta(uint32_t cp, int32_t delta) noexcept {
+    if (cp > kLastCodePoint) return kReplacementChar;
     const uint32_t out = static_cast<uint32_t>(static_cast<int64_t>(cp) + delta);
     assert(out <= kLastCodePoint);
     return out;
@@ -113,7 +116,8 @@ BOLT_FORCE_INLINE const char* script_code(Script s) noexcept {
 }
 
 // Script_Extensions of cp in Script order; {script(cp)} when the file lists none.
-// cap >= kScriptExtCap. Returns the count (>= 1).
+// cap >= kScriptExtCap is asserted; a release build never writes more than cap
+// entries (the list is truncated). Returns the count written (>= 1 when cap >= 1).
 BOLT_FORCE_INLINE uint32_t script_extensions(uint32_t cp, Script* BOLT_RESTRICT out, uint32_t cap) noexcept {
     assert(out != nullptr && cap >= kScriptExtCap);
     assert(cp <= kLastCodePoint);
@@ -126,9 +130,11 @@ BOLT_FORCE_INLINE uint32_t script_extensions(uint32_t cp, Script* BOLT_RESTRICT 
     if (lo < kScxRangeCount && kScxRanges[lo].lo <= cp && cp <= kScxRanges[lo].hi) {
         const ScxRange& r = kScxRanges[lo];
         assert(r.len >= 1 && r.len <= kScriptExtCap && r.len <= cap);
-        for (uint32_t i = 0; i < r.len; ++i) out[i] = static_cast<Script>(kScxPool[r.off + i]);  // bounded: len <= kScriptExtCap
-        return r.len;
+        const uint32_t n = r.len < cap ? r.len : cap;
+        for (uint32_t i = 0; i < n; ++i) out[i] = static_cast<Script>(kScxPool[r.off + i]);  // bounded: n <= kScriptExtCap
+        return n;
     }
+    if (cap == 0) return 0;
     out[0] = script(cp);
     return 1;
 }
@@ -286,6 +292,7 @@ BOLT_FORCE_INLINE uint32_t decompose(uint32_t cp, bool compat, uint32_t* BOLT_RE
 // Hangul LV / LVT are composed algorithmically.
 BOLT_FORCE_INLINE uint32_t compose_pair(uint32_t a, uint32_t b) noexcept {
     assert(a <= kLastCodePoint && b <= kLastCodePoint);
+    if ((a | b) > kLastCodePoint) return kNoComposite;   // release clamp: the 21-bit key would alias
     using namespace detail;
     if (a - kHangulLBase < kHangulLCount && b - kHangulVBase < kHangulVCount) {
         return kHangulSBase + ((a - kHangulLBase) * kHangulVCount + (b - kHangulVBase)) * kHangulTCount;

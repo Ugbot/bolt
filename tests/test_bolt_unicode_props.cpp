@@ -935,4 +935,83 @@ TEST(UnicodeUtf8, IsAscii) {
     }
 }
 
+// utf8_valid's 16-byte ASCII skip must agree with a byte-wise decode loop for
+// every placement of a well-formed or ill-formed sequence inside ASCII,
+// including sequences that straddle or end at a 16-byte block boundary.
+bool utf8_valid_ref(const char* s, uint32_t len) {
+    for (uint32_t pos = 0; pos < len;) {
+        const Decoded d = utf8_decode(s, len, pos);
+        if (!d.ok) return false;
+        pos += d.len;
+    }
+    return true;
+}
+
+TEST(UnicodeUtf8, ValidAsciiSkipMatchesDecodeLoop) {
+    const std::vector<std::vector<uint8_t>> pieces = {
+        {0xC4, 0x85}, {0xE2, 0x82, 0xAC}, {0xF0, 0x9F, 0x98, 0x80}, {0x80}, {0xC0, 0xAF}, {0xE0, 0x80, 0x80},
+        {0xED, 0xA0, 0x80}, {0xF4, 0x90, 0x80, 0x80}, {0xE2, 0x82}, {0xF0, 0x9F, 0x98}, {0xFF}, {0xC4}};
+    for (const auto& p : pieces) {
+        for (uint32_t total = 0; total <= 48; ++total) {
+            for (uint32_t at = 0; at + p.size() <= total; ++at) {
+                std::string t(total, 'x');
+                for (size_t k = 0; k < p.size(); ++k) t[at + k] = static_cast<char>(p[k]);
+                const uint32_t n = static_cast<uint32_t>(t.size());
+                ASSERT_EQ(utf8_valid(t.data(), n), utf8_valid_ref(t.data(), n)) << total << " " << at;
+                // Every prefix too: a truncated sequence at the very end.
+                for (uint32_t cut = 0; cut <= n; ++cut) {
+                    ASSERT_EQ(utf8_valid(t.data(), cut), utf8_valid_ref(t.data(), cut)) << total << " " << at << " " << cut;
+                }
+            }
+        }
+    }
+    std::string big(4096, 'a');
+    EXPECT_TRUE(utf8_valid(big.data(), static_cast<uint32_t>(big.size())));
+    big[4095] = static_cast<char>(0xC4);
+    EXPECT_FALSE(utf8_valid(big.data(), static_cast<uint32_t>(big.size())));
+}
+
+#ifdef NDEBUG
+// Contract §4 release clamp: out-of-range input (asserted in debug) reads the
+// default record; case accessors return U+FFFD, compose_pair kNoComposite and
+// script_extensions never writes past cap.
+TEST(UnicodeRelease, OutOfRangeClamp) {
+    for (const uint32_t c : {0x110000u, 0x7FFFFFFFu, 0xFFFFFFFFu}) {
+        EXPECT_EQ(general_category(c), GeneralCategory::Cn) << std::hex << c;
+        EXPECT_EQ(script(c), script(0x0378)) << std::hex << c;   // Unknown, as an unassigned cp
+        EXPECT_EQ(combining_class(c), 0u);
+        EXPECT_EQ(simple_upper(c), kReplacementChar);
+        EXPECT_EQ(simple_lower(c), kReplacementChar);
+        EXPECT_EQ(simple_title(c), kReplacementChar);
+        EXPECT_EQ(simple_fold(c), kReplacementChar);
+        EXPECT_EQ(fold_turkic_simple(c), kReplacementChar);
+        uint32_t b[kCaseFullCp];
+        EXPECT_EQ(full_upper(c, b), 1u); EXPECT_EQ(b[0], kReplacementChar);
+        EXPECT_EQ(full_lower(c, b), 1u); EXPECT_EQ(b[0], kReplacementChar);
+        EXPECT_EQ(full_title(c, b), 1u); EXPECT_EQ(b[0], kReplacementChar);
+        EXPECT_EQ(full_fold(c, b), 1u); EXPECT_EQ(b[0], kReplacementChar);
+        EXPECT_EQ(fold_turkic_full(c, b), 1u); EXPECT_EQ(b[0], kReplacementChar);
+        uint32_t d[kNfDecompCp];
+        EXPECT_EQ(decompose(c, false, d), 0u);
+        EXPECT_EQ(decompose(c, true, d), 0u);
+        Script sx[kScriptExtCap];
+        EXPECT_EQ(script_extensions(c, sx, kScriptExtCap), 1u);
+        EXPECT_EQ(compose_pair(c, 0x0301), kNoComposite);
+        EXPECT_EQ(compose_pair(0x0041, c), kNoComposite);
+    }
+    // (0x41 << 21) | 0x30A would alias the key of (A, ring above) -> U+00C5.
+    EXPECT_EQ(compose_pair(0, (0x41u << 21) | 0x30Au), kNoComposite);
+    EXPECT_EQ(compose_pair(0x41, 0x30A), 0xC5u);
+    // script_extensions truncates to cap in release.
+    Script two[2] = {};
+    Script full[kScriptExtCap];
+    const uint32_t nfull = script_extensions(0x0951, full, kScriptExtCap);
+    ASSERT_GT(nfull, 2u);
+    EXPECT_EQ(script_extensions(0x0951, two, 2), 2u);
+    EXPECT_EQ(two[0], full[0]);
+    EXPECT_EQ(two[1], full[1]);
+    EXPECT_EQ(script_extensions(0x0041, two, 0), 0u);
+}
+#endif
+
 }  // namespace

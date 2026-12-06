@@ -2998,7 +2998,7 @@ add_test(NAME bolt_limits_lint_selftest
          COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/limits_lint.py --self-test)
 
 # ---------------------------------------------------------------------------
-# bolt::unicode (G2CHK-1358; contract ~/g2work/unicode/CONTRACT.md §2, §11, §12).
+# bolt::unicode (G2CHK-1358; contract docs/research/unicode-core-contract.md §2, §11, §12).
 # PATH python3, as bolt_limits_lint: a missing interpreter fails, never skips.
 # The generator runs offline on the pinned THIRD_PARTY/unicode inputs.
 add_test(NAME bolt_unicode_gen_check

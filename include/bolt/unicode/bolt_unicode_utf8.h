@@ -124,11 +124,24 @@ BOLT_FORCE_INLINE bool utf8_is_ascii(const char* BOLT_RESTRICT s, uint32_t len) 
     return ascii;
 }
 
-// True iff s[0..len) is well-formed UTF-8.
+// True iff s[0..len) is well-formed UTF-8. All-ASCII 16-byte blocks are
+// skipped with the utf8_is_ascii OR reduction; only a block holding a byte
+// >= 0x80 drops to utf8_decode.
 BOLT_FORCE_INLINE bool utf8_valid(const char* BOLT_RESTRICT s, uint32_t len) noexcept {
     assert(s != nullptr || len == 0);
     uint32_t pos = 0;
+    uint32_t scalar_until = 0;   // after a mixed block, step it byte-wise before probing again
     for (uint32_t guard = 0; guard < len && pos < len; ++guard) {   // bounded: each step consumes >= 1 byte
+        if (pos >= scalar_until && pos + 16u <= len) {
+            uint64_t a, b;
+            memcpy(&a, s + pos, 8);
+            memcpy(&b, s + pos + 8, 8);
+            if (((a | b) & 0x8080808080808080ull) == 0) {
+                pos += 16u;
+                continue;
+            }
+            scalar_until = pos + 16u;
+        }
         if (static_cast<uint8_t>(s[pos]) < 0x80u) {
             ++pos;
             continue;
