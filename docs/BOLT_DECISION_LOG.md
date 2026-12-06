@@ -238,3 +238,29 @@ G1's profile).
 `bolt_json_column.h`: `json_column_extract_i64` / `_f64` (Utf8 column + compiled JsonPath -> typed column + validity bits and the NULL count) and `json_column_exists`, over rows [0,n) or a selection vector, on json_path_lookup's skip scanner (no tape, no DOM, no copies). A row is NULL for a malformed document, a missing path or a wrong type (strict integer).
 
 Closes the "scalar lookup validates the whole document and then re-walks it" note above: for a one-key object path `json_path_lookup` is one pass (`jp_root_member`), the answer identical to `json_path_lookup_generic` (kept for multi-segment and index paths and as the test reference), including malformed tails and the depth limit at its edge. `jp_skip_value` gained `depth0` / `limit` parameters for that. String skipping is a memchr with a backslash check: 35 ns per 52-byte document against 48 for a byte loop and 52 before this change. Test: `test_bolt_json_column` (random, mutated and deep documents against the generic lookup).
+
+### Decision: word-filter algorithm tags, and the cross-tag rule (G2CHK-1353, 2026-12-06)
+
+**Problem:** the per-page word filter (`bolt_text_bloom.h`, G2CHK-1198) persists a hash that "never changes without a new
+algorithm tag", but nothing named the tag or said how a second word rule (the Unicode tokenizer, G2CHK-1351) could sit next to
+the first in one column.
+
+**Decision:** `BloomWordAlgo` is a persisted registry. Tag 0 is "no filter"; tag 1 `kBloomWordsAsciiV1` ("bloom-words-ascii-v1",
+word rule `ascii-word-v0` in CONTRACT.md §10) is the G2CHK-1198 rule and is fixed for good: `[A-Za-z0-9_]` words, ASCII-folded,
+64-byte prefix, `hash_bytes_wyhash3_v1`, 0 stored as 1. Its hashes are pinned to literal values from b4fef1e in
+`test_bolt_text_bloom` (`V1HashGoldenFromMain`). A registered rule never changes; a new rule, fold or hash is a new tag. Tags
+are dense (1..`kBloomWordAlgoMax` are all registered), so a consumer can static_assert its own per-tag table over them. To add
+one: a rule struct (`kTag`, `add_bytes`, `query_hash`), its enumerator and name, a case in each switch, `kBloomWordAlgoMax`
+raised. Writers take the tag from configuration and the storage engine persists it with the filter; readers dispatch on the
+stored tag, never on their own default; an unknown tag admits every page.
+
+**Cross-tag rule:** a query is hashed under one rule, the column's declared tag (`BloomProbe::tag`), and tests only pages whose
+stored tag answers for that rule (`bloom_tag_answers`). Today a tag answers only for itself, so a page of any other tag admits.
+Two rules disagree on what a word is: a folding rule turns "Straße" into "strasse" while v1 stores "stra" and "e", and UAX #29
+keeps "foo.bar" whole while v1 cuts it, so a word that one rule makes says nothing about a page filtered under another, even
+when the word is pure ASCII. Probing every page under every tag that can hash the word (the first cut of this ticket) gives
+false skips in both directions once a second rule exists (`CrossTagPageAdmits`). A pair may join the table only with a proof
+that the page rule keeps every token the query rule makes, and then the probe must also carry the page rule's hashes. Cost: a
+column re-declared to a new rule reads its older files unpruned until compaction rewrites them under the new tag.
+
+**Not done:** the Unicode tag itself (phase 2, after G2CHK-1351).

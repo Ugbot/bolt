@@ -1,10 +1,14 @@
 // test_bolt_text_bloom.cpp — per-page word filter: the v1 rule through the
-// algorithm-tag dispatch (G2CHK-1353), and the "cannot skip" property of a v1
-// page probed with a word v1 cannot answer for (non-ASCII bytes).
+// algorithm-tag dispatch (G2CHK-1353), its persisted hash pinned to literal
+// values from origin/main (b4fef1e), the "cannot skip" property of a v1 page
+// probed with a word v1 cannot answer for (non-ASCII bytes), and the cross-tag
+// rule: a page stored under another rule than the query's admits.
 
 #include "bolt/kernels/bolt_text_bloom.h"
 
+#include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <gtest/gtest.h>
 #include <random>
 #include <string>
@@ -53,9 +57,9 @@ bool may_have(const Page& pg, uint8_t tag, const BloomProbe& q) {
 struct Probe {
     std::vector<uint64_t> slots;
     BloomProbe p{};
-    explicit Probe(const std::vector<std::string>& words) {
+    explicit Probe(const std::vector<std::string>& words, uint8_t tag = kBloomWordsAsciiV1) {
         slots.assign(static_cast<size_t>(bloom_probe_slots(static_cast<uint32_t>(words.size()) + 1u)), 0);
-        bloom_probe_init(&p, slots.data(), static_cast<uint32_t>(words.size()) + 1u);
+        bloom_probe_init(&p, tag, slots.data(), static_cast<uint32_t>(words.size()) + 1u);
         for (const auto& w : words) EXPECT_TRUE(bloom_probe_add(&p, u8(w), static_cast<uint32_t>(w.size())));
     }
 };
@@ -63,6 +67,10 @@ struct Probe {
 }  // namespace
 
 TEST(TextBloom, TagRegistry) {
+    static_assert(bloom_algo_known(kBloomWordsAsciiV1) && bloom_tag_answers(kBloomWordsAsciiV1, kBloomWordsAsciiV1));
+    for (uint32_t t = 1; t <= kBloomWordAlgoMax; ++t) EXPECT_TRUE(bloom_algo_known(static_cast<uint8_t>(t)));   // dense
+    EXPECT_STREQ(bloom_algo_name(kBloomWordsAsciiV1), "bloom-words-ascii-v1");
+    EXPECT_STREQ(bloom_algo_name(200), "?");
     EXPECT_FALSE(bloom_algo_known(kBloomWordAlgoNone));
     EXPECT_TRUE(bloom_algo_known(kBloomWordsAsciiV1));
     EXPECT_FALSE(bloom_algo_known(static_cast<uint8_t>(kBloomWordAlgoMax + 1u)));
@@ -124,7 +132,7 @@ TEST(TextBloom, V1NonAsciiWordCannotSkip) {
     {
         Probe q({zolw});
         EXPECT_EQ(q.p.n_words, 1u);
-        EXPECT_EQ(q.p.n[kBloomWordsAsciiV1], 0u);
+        EXPECT_EQ(q.p.n, 0u);
         EXPECT_TRUE(may_have(only_unicode, kBloomWordsAsciiV1, q.p));
         EXPECT_TRUE(may_have(mixed, kBloomWordsAsciiV1, q.p));
     }
@@ -134,7 +142,7 @@ TEST(TextBloom, V1NonAsciiWordCannotSkip) {
     }
     {   // an ASCII word alongside still prunes; dropped non-ASCII words weaken, never break, the AND
         Probe present({zolw, "KOT"});
-        EXPECT_EQ(present.p.n[kBloomWordsAsciiV1], 1u);
+        EXPECT_EQ(present.p.n, 1u);
         EXPECT_TRUE(may_have(mixed, kBloomWordsAsciiV1, present.p));
         Probe absent({zolw, "absentword123"});
         uint32_t admitted = 0;
@@ -206,10 +214,134 @@ TEST(TextBloom, UnknownTagAdmits) {
 TEST(TextBloom, ProbeCapacity) {
     std::vector<uint64_t> slots(static_cast<size_t>(bloom_probe_slots(2)));
     BloomProbe p;
-    bloom_probe_init(&p, slots.data(), 2);
+    bloom_probe_init(&p, kBloomWordsAsciiV1, slots.data(), 2);
     EXPECT_TRUE(bloom_probe_add(&p, u8("a"), 1));
     EXPECT_TRUE(bloom_probe_add(&p, u8("\xc3\xa9"), 2));
     EXPECT_FALSE(bloom_probe_add(&p, u8("b"), 1));
     EXPECT_EQ(p.n_words, 2u);
-    EXPECT_EQ(p.n[kBloomWordsAsciiV1], 1u);
+    EXPECT_EQ(p.n, 1u);
+}
+
+// The persisted v1 hash, pinned to literal values computed with origin/main (bolt b4fef1e, before G2CHK-1353):
+// a change to the word rule, folding, prefix cut or hash fails here, not only against the forwarding entry points.
+TEST(TextBloom, V1HashGoldenFromMain) {
+    EXPECT_EQ(bloom_word_hash(u8("hello_9"), 7), 0xf8ae0e795ae56f9fULL);
+    EXPECT_EQ(bloom_word_hash(u8("a"), 1), 0x3bd4427392951cd5ULL);
+    EXPECT_EQ(bloom_word_hash(u8("strasse"), 7), 0x4aa92ece836050e7ULL);
+    EXPECT_EQ(bloom_word_hash(u8("Kot"), 3), 0x913c42bd83335d5bULL);
+    EXPECT_EQ(bloom_word_hash(u8("w_2"), 3), 0xf997b7665fe310dcULL);
+    const std::string row = "Kot i \xc5\xbc\xc3\xb3\xc5\x82w, KOT/Pies-rower Stra\xc3\x9f" "e w_2 9x";
+    const uint64_t want[] = {0x2710a6b8856f03b8ULL, 0x4b821aedbee29a5eULL, 0x8683ff2d8118ae16ULL,
+                             0x913c42bd83335d5bULL, 0xc71a28ee77c711c5ULL, 0xcf041dfdb22ea493ULL,
+                             0xf23c54ae4d70e5ecULL, 0xf76650492ec49479ULL, 0xf997b7665fe310dcULL};
+    for (int via = 0; via < 2; ++via) {                      // the legacy entry point and the tag dispatch
+        uint64_t slots[64];
+        WordSet s;
+        wordset_init(&s, slots, 64, 48);
+        const int32_t offs[2] = {0, static_cast<int32_t>(row.size())};
+        ASSERT_TRUE(via == 0 ? words_add_offsets(u8(row), offs, nullptr, 0, 1, &s)
+                             : words_add_offsets_algo(kBloomWordsAsciiV1, u8(row), offs, nullptr, 0, 1, &s));
+        std::vector<uint64_t> got;
+        for (uint64_t x : slots) if (x != 0u) got.push_back(x);
+        std::sort(got.begin(), got.end());
+        ASSERT_EQ(got, std::vector<uint64_t>(std::begin(want), std::end(want)));
+        SbbfBlock b[2] = {};
+        wordset_fill_bloom(s, b, 2);
+        uint64_t f = 1469598103934665603ULL;                 // FNV-1a over the filter bytes
+        const auto* p = reinterpret_cast<const uint8_t*>(b);
+        for (size_t i = 0; i < sizeof(b); ++i) { f ^= p[i]; f *= 1099511628211ULL; }
+        EXPECT_EQ(f, 0xba2394115a460c29ULL);
+    }
+}
+
+namespace {
+// A stand-in for a second rule that disagrees with v1 (as a folding Unicode rule does): 'ß' (C3 9F) folds to
+// "ss" and '.' joins, so "Straße" is one word "strasse" and "foo.bar" one word "foo.bar". Not registered.
+struct StubFoldRule {
+    static constexpr uint8_t kTag = 200;
+    static size_t fold(const uint8_t* b, uint32_t n, uint8_t* out) {
+        size_t k = 0;
+        for (uint32_t i = 0; i < n && k + 2 < 128; ++i) {
+            if (b[i] == 0xC3 && i + 1 < n && b[i + 1] == 0x9F) { out[k++] = 's'; out[k++] = 's'; ++i; continue; }
+            out[k++] = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<uint8_t>(b[i] + 32) : b[i];
+        }
+        return k;
+    }
+    static bool is_word(uint8_t c) { return bloom_is_word_byte(c) || c == '.'; }
+    static bool add_bytes(const uint8_t* b, uint32_t n, WordSet* s) {
+        uint8_t f[128];
+        const size_t k = fold(b, n, f);
+        size_t i = 0;
+        while (i < k) {
+            while (i < k && !is_word(f[i])) ++i;
+            const size_t beg = i;
+            while (i < k && is_word(f[i])) ++i;
+            if (i > beg && !wordset_add(s, bloom_word_hash_any(f + beg, i - beg))) return false;
+        }
+        return true;
+    }
+    static uint64_t bloom_word_hash_any(const uint8_t* w, size_t n) {
+        const uint64_t h = hash_bytes_wyhash3_v1(w, n) ^ 0x5bd1e995u;
+        return h == 0u ? 1u : h;
+    }
+    static bool query_hash(const uint8_t* w, uint32_t len, uint64_t* h) {
+        uint8_t f[128];
+        const size_t k = fold(w, len, f);
+        if (k == 0u) return false;
+        for (size_t i = 0; i < k; ++i) if (!is_word(f[i])) return false;
+        *h = bloom_word_hash_any(f, k);
+        return true;
+    }
+};
+
+Page build_stub(const std::vector<std::string>& rows) {
+    Page p;
+    p.slots.assign(1024, 0);
+    std::string pool;
+    std::vector<int32_t> offs;
+    for (const auto& r : rows) { offs.push_back(static_cast<int32_t>(pool.size())); pool += r; }
+    offs.push_back(static_cast<int32_t>(pool.size()));
+    WordSet s;
+    wordset_init(&s, p.slots.data(), 1024, 900);
+    p.full = !words_add_offsets_r<StubFoldRule>(u8(pool), offs.data(), nullptr, 0, static_cast<int64_t>(rows.size()), &s);
+    p.words = s.count;
+    const uint32_t nb = sbbf_fr_blocks_for(s.count == 0u ? 1u : s.count, 10u, 1u);
+    p.blocks.assign(nb, SbbfBlock{});
+    wordset_fill_bloom(s, p.blocks.data(), nb);
+    return p;
+}
+}  // namespace
+
+// G2CHK-1353 review: answerability is a property of the pair (query rule, page rule). A query under one rule never
+// prunes a page stored under another, even when its words are pure ASCII and the other rule would hash them.
+TEST(TextBloom, CrossTagPageAdmits) {
+    // Repro 1: the column moved to a folding rule; an old v1 page holds "Straße" (v1 words: stra, e).
+    const Page v1_page = build(kBloomWordsAsciiV1, {"Stra\xc3\x9f" "e"});
+    ASSERT_EQ(v1_page.words, 2u);
+    std::vector<uint64_t> stub_slots(2);
+    BloomProbe folded;
+    bloom_probe_init(&folded, StubFoldRule::kTag, stub_slots.data(), 2);
+    ASSERT_TRUE(bloom_probe_add_r<StubFoldRule>(&folded, u8("Stra\xc3\x9f" "e"), 7));
+    ASSERT_EQ(folded.n, 1u);
+    // The word is "strasse", pure ASCII: a design that tested it under v1 would skip this page (false negative).
+    const uint64_t as_v1 = bloom_word_hash(u8("strasse"), 7);
+    EXPECT_FALSE(bloom_has_all(v1_page.blocks.data(), static_cast<uint32_t>(v1_page.blocks.size()), &as_v1, 1u));
+    EXPECT_TRUE(may_have(v1_page, kBloomWordsAsciiV1, folded));
+    EXPECT_FALSE(bloom_tag_answers(StubFoldRule::kTag, kBloomWordsAsciiV1));
+
+    // Repro 2, the reverse: a v1 query "foo" against a stub page holding "foo.bar" (one stub word).
+    const Page stub_page = build_stub({"foo.bar"});
+    ASSERT_EQ(stub_page.words, 1u);
+    Probe v1q({"foo"});
+    ASSERT_EQ(v1q.p.n, 1u);
+    EXPECT_FALSE(bloom_has_all(stub_page.blocks.data(), static_cast<uint32_t>(stub_page.blocks.size()), v1q.p.hashes,
+                               v1q.p.n));                  // would be a false skip: v1 has_word("foo") matches
+    EXPECT_TRUE(bloom_probe_page(v1q.p, StubFoldRule::kTag, stub_page.blocks.data(),
+                                 static_cast<uint32_t>(stub_page.blocks.size())));
+    EXPECT_TRUE(bloom_probe_empty_page(v1q.p, StubFoldRule::kTag));
+    EXPECT_FALSE(bloom_tag_answers(kBloomWordsAsciiV1, StubFoldRule::kTag));
+
+    // Same tag still prunes: a v1 query "gamma" against the v1 page.
+    Probe miss({"gamma"});
+    EXPECT_FALSE(may_have(v1_page, kBloomWordsAsciiV1, miss.p));
 }
