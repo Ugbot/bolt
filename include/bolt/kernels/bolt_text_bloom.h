@@ -276,7 +276,10 @@ BOLT_FORCE_INLINE bool words_add_offsets_algo(uint8_t tag, const uint8_t* payloa
 // Query: the hash of one required word under `tag`. False when that tag cannot
 // answer for the word (or the tag is unknown). Also the validity test of a
 // query word against a column's declared rule: a word no page of the declared
-// tag could ever hold is refused by the caller.
+// tag could ever hold is refused by the caller. The input is one token already
+// cut under this rule: a rule's query_hash folds and hashes it, and never
+// re-segments it (one probe word is one hash; a rule that would split an input
+// word into several tokens needs the caller to cut first).
 BOLT_FORCE_INLINE bool bloom_query_word_hash(uint8_t tag, const uint8_t* w, uint32_t len, uint64_t* h) noexcept {
     assert(h != nullptr);
     assert(w != nullptr || len == 0u);

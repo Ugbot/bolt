@@ -145,9 +145,11 @@ TEST(TextBloom, V1NonAsciiWordCannotSkip) {
         EXPECT_EQ(present.p.n, 1u);
         EXPECT_TRUE(may_have(mixed, kBloomWordsAsciiV1, present.p));
         Probe absent({zolw, "absentword123"});
-        uint32_t admitted = 0;
-        for (int i = 0; i < 4; ++i) admitted += may_have(mixed, kBloomWordsAsciiV1, absent.p) ? 1u : 0u;
-        EXPECT_TRUE(admitted == 0u || admitted == 4u);           // deterministic; a false positive is possible
+        ASSERT_EQ(absent.p.n, 1u);                               // only the ASCII word is hashed
+        uint64_t h = 0;
+        ASSERT_TRUE(bloom_query_word_hash(kBloomWordsAsciiV1, u8("absentword123"), 13, &h));
+        const bool direct = bloom_has_all(mixed.blocks.data(), static_cast<uint32_t>(mixed.blocks.size()), &h, 1u);
+        EXPECT_EQ(may_have(mixed, kBloomWordsAsciiV1, absent.p), direct);   // the probe is exactly the ASCII test
         EXPECT_FALSE(may_have(only_unicode, kBloomWordsAsciiV1, absent.p));   // empty page, an answerable word
     }
 }
