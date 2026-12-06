@@ -15,6 +15,16 @@
 // empty slot of the distinct-word set). The same value is probed with
 // sbbf_fr_test.
 //
+// ALGORITHM TAG (G2CHK-1353): the rule above (words, folding, prefix cut, hash)
+// is algorithm kBloomWordsAsciiV1. A stored filter names its tag; a writer takes
+// the tag from configuration, a reader dispatches on the stored tag (never on its
+// own default), so filters of different tags can sit side by side in one column.
+// A query's words are hashed once per registered tag (BloomProbe); a word that a
+// tag's rule cannot answer for (for v1: any byte outside [A-Za-z0-9_], bytes
+// >= 0x80 above all) is left out of that tag's probe, so it never prunes a page
+// of that tag: "cannot skip", never a false skip. An unknown tag admits every
+// page. See "Algorithm tags and dispatch" below for how a tag is added.
+//
 // Nothing allocates: the caller owns the slot array and the block array.
 #pragma once
 
@@ -107,33 +117,70 @@ BOLT_FORCE_INLINE bool row_valid_bit(const uint8_t* validity, int64_t off, int64
     return ((validity[bit >> 3] >> (bit & 7)) & 1u) != 0u;
 }
 
-// Rows of a flat StringView column (inline up to 12 bytes, else in `overflow`).
-BOLT_FORCE_INLINE bool words_add_views(const StringView* v, const uint8_t* validity, int64_t voff, int64_t n,
-                                       const char* overflow, WordSet* s) noexcept {
+// Rows of a flat StringView column (inline up to 12 bytes, else in `overflow`),
+// each through Rule::add_bytes.
+template <typename Rule>
+BOLT_FORCE_INLINE bool words_add_views_r(const StringView* v, const uint8_t* validity, int64_t voff, int64_t n,
+                                         const char* overflow, WordSet* s) noexcept {
     assert(v != nullptr || n == 0);
+    assert(s != nullptr);
     for (int64_t r = 0; r < n; ++r) {                   // bounded: n
         if (!row_valid_bit(validity, voff, r)) continue;
         const uint32_t len = v[r].length;
         if (len == 0u) continue;
         const char* p = len <= 12u ? v[r].prefix : overflow + v[r].ref.offset;
         assert(len <= 12u || overflow != nullptr);
-        if (!words_add_bytes(reinterpret_cast<const uint8_t*>(p), len, s)) return false;
+        if (!Rule::add_bytes(reinterpret_cast<const uint8_t*>(p), len, s)) return false;
     }
     return true;
 }
 
 // Rows of a VarBinary column: row r spans payload[offs[r], offs[r + 1]).
-BOLT_FORCE_INLINE bool words_add_offsets(const uint8_t* payload, const int32_t* offs, const uint8_t* validity,
-                                         int64_t voff, int64_t n, WordSet* s) noexcept {
+template <typename Rule>
+BOLT_FORCE_INLINE bool words_add_offsets_r(const uint8_t* payload, const int32_t* offs, const uint8_t* validity,
+                                           int64_t voff, int64_t n, WordSet* s) noexcept {
     assert(offs != nullptr || n == 0);
+    assert(s != nullptr);
     for (int64_t r = 0; r < n; ++r) {                   // bounded: n
         if (!row_valid_bit(validity, voff, r)) continue;
         const int32_t a = offs[r], e = offs[r + 1];
         assert(a >= 0 && e >= a);
         if (e == a) continue;
-        if (!words_add_bytes(payload + a, static_cast<uint32_t>(e - a), s)) return false;
+        if (!Rule::add_bytes(payload + a, static_cast<uint32_t>(e - a), s)) return false;
     }
     return true;
+}
+
+// The v1 rule (kBloomWordsAsciiV1): the word rule, folding and hash above.
+struct BloomRuleAsciiV1 {
+    static constexpr uint8_t kTag = 1;                  // kBloomWordsAsciiV1
+    // Writer: the words of bytes[0, n) into the set. False: the set filled.
+    static BOLT_FORCE_INLINE bool add_bytes(const uint8_t* b, uint32_t n, WordSet* s) noexcept {
+        return words_add_bytes(b, n, s);
+    }
+    // Query: the hash of one required word. False when a v1 filter cannot answer
+    // for it: a byte outside [A-Za-z0-9_] means the text holding the word was
+    // cut into other v1 words (or none), so its whole-word hash is in no v1 page
+    // and probing it would skip pages that match.
+    static BOLT_FORCE_INLINE bool query_hash(const uint8_t* w, uint32_t len, uint64_t* h) noexcept {
+        assert(h != nullptr);
+        assert(w != nullptr || len == 0u);
+        if (len == 0u) return false;
+        for (uint32_t i = 0; i < len; ++i)              // bounded: len
+            if (!bloom_is_word_byte(w[i])) return false;
+        *h = bloom_word_hash(w, len);
+        return true;
+    }
+};
+
+// The v1 entry points (G2CHK-1198), unchanged.
+BOLT_FORCE_INLINE bool words_add_views(const StringView* v, const uint8_t* validity, int64_t voff, int64_t n,
+                                       const char* overflow, WordSet* s) noexcept {
+    return words_add_views_r<BloomRuleAsciiV1>(v, validity, voff, n, overflow, s);
+}
+BOLT_FORCE_INLINE bool words_add_offsets(const uint8_t* payload, const int32_t* offs, const uint8_t* validity,
+                                         int64_t voff, int64_t n, WordSet* s) noexcept {
+    return words_add_offsets_r<BloomRuleAsciiV1>(payload, offs, validity, voff, n, s);
 }
 
 // Every hash of the set into the (zeroed) blocks.
@@ -152,6 +199,120 @@ BOLT_FORCE_INLINE bool bloom_has_all(const SbbfBlock* blocks, uint32_t num_block
     for (uint32_t i = 0; i < n; ++i)                    // bounded: n
         if (!sbbf_fr_test(bf, hashes[i])) return false;
     return true;
+}
+
+// ---- Algorithm tags and dispatch (G2CHK-1353) -------------------------------
+//
+// Tags are persisted: a registered rule never changes; a new word rule, folding
+// or hash is a new tag. To add one (phase 2: the Unicode word rule on
+// bolt::unicode, G2CHK-1351): a rule struct like BloomRuleAsciiV1 (kTag,
+// add_bytes, query_hash), its enumerator below, a case in each switch of this
+// section, and kBloomWordAlgoMax raised. Nothing else moves: probes size their
+// per-tag arrays by kBloomWordAlgoMax and readers dispatch on the stored tag.
+enum BloomWordAlgo : uint8_t {
+    kBloomWordAlgoNone = 0,     // no filter
+    kBloomWordsAsciiV1 = 1,     // [A-Za-z0-9_] words, ASCII-folded, 64-byte prefix, hash_bytes_wyhash3_v1
+};
+inline constexpr uint8_t kBloomWordAlgoMax = kBloomWordsAsciiV1;   // the highest registered tag
+static_assert(BloomRuleAsciiV1::kTag == kBloomWordsAsciiV1, "the v1 rule carries tag 1");
+
+BOLT_FORCE_INLINE bool bloom_algo_known(uint8_t tag) noexcept {
+    switch (tag) {
+    case kBloomWordsAsciiV1: return true;
+    default: return false;
+    }
+}
+
+// Writer: the page's words under `tag`. False: the set filled, or the tag is
+// unknown (the caller records no filter for the page, which admits it).
+BOLT_FORCE_INLINE bool words_add_views_algo(uint8_t tag, const StringView* v, const uint8_t* validity, int64_t voff,
+                                            int64_t n, const char* overflow, WordSet* s) noexcept {
+    assert(s != nullptr);
+    switch (tag) {
+    case kBloomWordsAsciiV1: return words_add_views_r<BloomRuleAsciiV1>(v, validity, voff, n, overflow, s);
+    default: return false;
+    }
+}
+BOLT_FORCE_INLINE bool words_add_offsets_algo(uint8_t tag, const uint8_t* payload, const int32_t* offs,
+                                              const uint8_t* validity, int64_t voff, int64_t n, WordSet* s) noexcept {
+    assert(s != nullptr);
+    switch (tag) {
+    case kBloomWordsAsciiV1: return words_add_offsets_r<BloomRuleAsciiV1>(payload, offs, validity, voff, n, s);
+    default: return false;
+    }
+}
+
+// Query: the hash of one required word under `tag`. False when that tag cannot
+// answer for the word (or the tag is unknown): the word must not prune a page of
+// that tag. Also the validity test of a query word against a column's declared
+// rule: a word no page of the declared tag could ever hold is malformed.
+BOLT_FORCE_INLINE bool bloom_query_word_hash(uint8_t tag, const uint8_t* w, uint32_t len, uint64_t* h) noexcept {
+    assert(h != nullptr);
+    assert(w != nullptr || len == 0u);
+    switch (tag) {
+    case kBloomWordsAsciiV1: return BloomRuleAsciiV1::query_hash(w, len, h);
+    default: return false;
+    }
+}
+
+// A query (AND of required words) hashed under every registered tag, built once
+// per query; a page is probed with the hashes of its stored tag. hashes[t] holds
+// n[t] <= n_words hashes: the words tag t answers for. A word left out only makes
+// the probe weaker (a subset of required words is a sound hint), never wrong.
+struct BloomProbe {
+    uint64_t* hashes[kBloomWordAlgoMax + 1];   // [tag]: `cap` slots; [0] unused (nullptr)
+    uint32_t  n[kBloomWordAlgoMax + 1];        // [tag]: words of the probe that tag answers for
+    uint32_t  n_words;                         // words added
+    uint32_t  cap;                             // words the probe can hold
+};
+
+// Slots a probe of `cap` words needs (the caller owns them).
+BOLT_FORCE_INLINE uint64_t bloom_probe_slots(uint32_t cap) noexcept {
+    return uint64_t{cap} * kBloomWordAlgoMax;
+}
+
+BOLT_FORCE_INLINE void bloom_probe_init(BloomProbe* p, uint64_t* slots, uint32_t cap) noexcept {
+    assert(p != nullptr);
+    assert(slots != nullptr || cap == 0u);
+    std::memset(p, 0, sizeof(*p));
+    for (uint32_t t = 1; t <= kBloomWordAlgoMax; ++t)   // bounded: registered tags
+        p->hashes[t] = slots + size_t{t - 1u} * cap;
+    p->cap = cap;
+}
+
+// One required word into the probe, hashed under every tag that answers for it.
+// False: the probe is full (the word is not added).
+BOLT_FORCE_INLINE bool bloom_probe_add(BloomProbe* p, const uint8_t* w, uint32_t len) noexcept {
+    assert(p != nullptr);
+    assert(w != nullptr || len == 0u);
+    if (p->n_words >= p->cap) return false;
+    for (uint32_t t = 1; t <= kBloomWordAlgoMax; ++t) {  // bounded: registered tags
+        uint64_t h = 0;
+        if (bloom_query_word_hash(static_cast<uint8_t>(t), w, len, &h)) p->hashes[t][p->n[t]++] = h;
+    }
+    ++p->n_words;
+    assert(p->n_words <= p->cap);
+    return true;
+}
+
+// May a page whose filter has tag `tag` hold every required word? True unless
+// proven no: an unknown tag, or no word the tag answers for, admits the page.
+BOLT_FORCE_INLINE bool bloom_probe_page(const BloomProbe& p, uint8_t tag, const SbbfBlock* blocks,
+                                        uint32_t num_blocks) noexcept {
+    assert(blocks != nullptr && num_blocks >= 1u);
+    if (tag == kBloomWordAlgoNone || tag > kBloomWordAlgoMax || !bloom_algo_known(tag)) return true;
+    if (p.n[tag] == 0u) return true;
+    assert(p.hashes[tag] != nullptr && p.n[tag] <= p.cap);
+    return bloom_has_all(blocks, num_blocks, p.hashes[tag], p.n[tag]);
+}
+
+// May a page that holds no word at all under `tag` hold every required word?
+// Only when the tag answers for none of them (a word it cannot answer for may
+// still be in the page's text: v1 keeps no non-ASCII word).
+BOLT_FORCE_INLINE bool bloom_probe_empty_page(const BloomProbe& p, uint8_t tag) noexcept {
+    assert(p.n_words <= p.cap);
+    if (tag == kBloomWordAlgoNone || tag > kBloomWordAlgoMax || !bloom_algo_known(tag)) return true;
+    return p.n[tag] == 0u;
 }
 
 }  // namespace text
