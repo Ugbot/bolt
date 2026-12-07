@@ -878,6 +878,37 @@ std::string ref146(const std::string& x) {
     return nfs(NormForm::kNFKD, folds(nfs(NormForm::kNFKD, folds(nfs(NormForm::kNFD, x)))));
 }
 
+// Strict D145 / D146 with no stream-safe step, for the documented
+// deviations: each code point is decomposed on its own (one code point never
+// has 30 non-starters, so nf_normalize inserts no CGJ), then canonically
+// ordered here. Valid UTF-8 input only.
+Cps dec_all(const std::string& s) {
+    Cps out;
+    for (uint32_t i = 0; i < s.size();) {
+        const Decoded d = utf8_decode(s.data(), uint32_t(s.size()), i);
+        EXPECT_TRUE(d.ok);
+        out.push_back(d.cp);
+        i += d.len;
+    }
+    return out;
+}
+std::string strict_nfd(bool compat, const std::string& s) {
+    Cps out;
+    for (uint32_t cp : dec_all(s)) {
+        for (uint32_t x : dec_all(nfs(compat ? NormForm::kNFKD : NormForm::kNFD, enc1(cp)))) out.push_back(x);
+    }
+    for (size_t i = 1; i < out.size(); ++i) {   // stable insertion sort inside non-starter runs
+        for (size_t j = i; j > 0 && props(out[j]).ccc != 0 && props(out[j - 1]).ccc > props(out[j]).ccc; --j) {
+            std::swap(out[j], out[j - 1]);
+        }
+    }
+    return enc(out);
+}
+std::string strict145(const std::string& x) { return strict_nfd(false, folds(strict_nfd(false, x))); }
+std::string strict146(const std::string& x) {
+    return strict_nfd(true, folds(strict_nfd(true, folds(strict_nfd(false, x)))));
+}
+
 bool ceq_nf(const std::string& a, const std::string& b, Caseless k) {
     const bool r = caseless_equal_nf(a.data(), uint32_t(a.size()), b.data(), uint32_t(b.size()), k);
     EXPECT_EQ(r, caseless_equal_nf(b.data(), uint32_t(b.size()), a.data(), uint32_t(a.size()), k)) << "symmetry";
@@ -1082,6 +1113,46 @@ TEST(UnicodeCase, CaselessNfLongMarkRuns) {
     EXPECT_TRUE(ceq_nf(h, j, Caseless::kCanonical));
     EXPECT_TRUE(ceq_nf(h, "DŽ" + j.substr(2), Caseless::kCompatibility));
     EXPECT_FALSE(ceq_nf(h, "DŽ" + j.substr(2), Caseless::kCanonical));
+
+    // Documented stream-safe deviations (header comment): strict D145/D146
+    // (the whole-string reference, no stream-safe step) says equal, and
+    // caseless_equal_nf says not equal, because the CGJ goes only into one
+    // side's stream or lands in different places on the two sides.
+    std::string ypo, iota;   // U+0345 x40 vs U+03B9 x40: only the U+0345 side has non-starters
+    for (int i = 0; i < 40; ++i) ypo += "\xCD\x85", iota += "\xCE\xB9";
+    std::string dia = "a", dec = "A";   // canonically equivalent up to case
+    for (int i = 0; i < 29; ++i) dia += "\xCC\x81", dec += "\xCC\x81";
+    dia += "\xCD\x84";          // U+0344 = U+0308 U+0301
+    dec += "\xCC\x88\xCC\x81";  // U+0308 U+0301
+    std::string um1 = "\xC2\xA8", um2 = "\xC2\xA8";   // U+00A8: NFD starter, NFKD 0020 0308
+    for (int i = 0; i < 15; ++i) um1 += "\xCC\xA3\xCC\x81", um2 += "\xCC\x81\xCC\xA3";
+    EXPECT_EQ(strict_nfd(false, dia), strict_nfd(false, "a" + dec.substr(1)));
+    for (Caseless k : {Caseless::kCanonical, Caseless::kCompatibility}) {
+        const bool cmp = k == Caseless::kCompatibility;
+        EXPECT_EQ(cmp ? strict146(ypo) : strict145(ypo), cmp ? strict146(iota) : strict145(iota));
+        EXPECT_FALSE(ceq_nf(ypo, iota, k));
+        EXPECT_EQ(cmp ? strict146(dia) : strict145(dia), cmp ? strict146(dec) : strict145(dec));
+        EXPECT_FALSE(ceq_nf(dia, dec, k));
+        // The stream-safe answer is the whole-string stream-safe reference's.
+        EXPECT_EQ(ceq_nf(ypo, iota, k), cmp ? ref146(ypo) == ref146(iota) : ref145(ypo) == ref145(iota));
+        EXPECT_EQ(ceq_nf(dia, dec, k), cmp ? ref146(dia) == ref146(dec) : ref145(dia) == ref145(dec));
+    }
+    EXPECT_EQ(strict145(um1), strict145(um2));   // strict NFD run is 30: A8 + 0323 x15 + 0301 x15
+    EXPECT_NE(ref145(um1), ref145(um2));         // but NFKD(A8) adds a trailing non-starter: a CGJ
+    EXPECT_FALSE(ceq_nf(um1, um2, Caseless::kCanonical));
+}
+
+TEST(UnicodeCase, CaselessDefaultAsciiShortcut) {
+    // caseless_equal (and caseless_equal_nf kDefault) on two all-ASCII
+    // inputs is the byte fold compare; a non-ASCII side still folds (U+212A
+    // KELVIN SIGN folds to 'k').
+    EXPECT_TRUE(caseless_equal("Hello, World", 12, "hELLO, wORLD", 12));
+    EXPECT_FALSE(caseless_equal("Hello", 5, "Hellp", 5));
+    EXPECT_FALSE(caseless_equal("Hello", 5, "Hello!", 6));
+    EXPECT_TRUE(caseless_equal("k", 1, "\xE2\x84\xAA", 3));
+    EXPECT_TRUE(ceq_nf("[@`{]", "[@`{]", Caseless::kDefault));
+    EXPECT_FALSE(ceq_nf("@", "`", Caseless::kDefault));   // 0x40 vs 0x60: not letters
+    EXPECT_TRUE(ceq_nf("MiXeD_42", "mIxEd_42", Caseless::kDefault));
 }
 
 }  // namespace

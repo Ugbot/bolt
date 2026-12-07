@@ -112,9 +112,16 @@ bool caseless_equal(const char* BOLT_RESTRICT a, uint32_t alen,
 // buffers (generator-proven: kLongestCaselessStarterCp + kNfStreamSafeRun *
 // kLongestCaselessNonStarterCp <= kCaselessSegCp). The two output streams are
 // compared code point by code point, holding at most one segment per side.
-// Inputs with a run of more than 30 non-starters are compared in stream-safe
-// form (a CGJ is part of both streams), so the answer can differ from strict
-// D145/D146 only on such inputs. Invalid subparts compare as U+FFFD.
+// Stream-safe deviation: a side's stream gets a CGJ (U+034F) only where that
+// side's own input has a run of more than 30 non-starters counted in NFKD
+// terms (UAX #15 §13), and where the CGJ lands depends on how that input is
+// spelled. So when either input has such a run, the answer can differ from
+// strict D145/D146, and even canonically equivalent inputs can compare
+// unequal (U+0345 x40 vs U+03B9 x40; a + 29 x U+0301 + U+0344 vs
+// A + 29 x U+0301 + U+0308 U+0301; U+00A8 + 15 x (U+0323 U+0301) vs
+// U+00A8 + 15 x (U+0301 U+0323), whose NFD runs are only 30 long but whose
+// U+00A8 adds an NFKD trailing non-starter). On inputs with no such run the
+// answer is exactly D145/D146. Invalid subparts compare as U+FFFD.
 bool caseless_equal_nf(const char* BOLT_RESTRICT a, uint32_t alen, const char* BOLT_RESTRICT b, uint32_t blen,
                        Caseless k) noexcept;
 

@@ -742,6 +742,9 @@ bool caseless_equal(const char* BOLT_RESTRICT a, uint32_t alen, const char* BOLT
     assert(a != nullptr || alen == 0);
     assert(b != nullptr || blen == 0);
     if (alen == blen && (alen == 0 || memcmp(a, b, alen) == 0)) return true;
+    // Both sides all ASCII: every code point folds to one ASCII byte. (One
+    // ASCII side alone is not enough: U+212A folds to 'k'.)
+    if (utf8_is_ascii(a, alen) && utf8_is_ascii(b, blen)) return alen == blen && ascii_caseless_equal(a, b, alen);
     FoldCursor ca{a, alen, 0, 0, 0, {}};
     FoldCursor cb{b, blen, 0, 0, 0, {}};
     const uint64_t steps = (static_cast<uint64_t>(alen) + blen) * kCaseFullCp + 1;
