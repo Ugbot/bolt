@@ -29,6 +29,7 @@
 #include <string>
 #include <vector>
 
+#include "bolt/kernels/bolt_text_search.h"
 #include "bolt/kernels/bolt_text_tokenize.h"
 #include "bolt/unicode/bolt_unicode.h"
 
@@ -767,6 +768,76 @@ TEST(TextTokenize, InvalidUtf8IsReplacementChar) {
         ASSERT_EQ(t.size(), 1u);
         EXPECT_EQ(t[0].text, u(0xFFFD) + u(0x200D) + u(0x2139));
         EXPECT_EQ(t, reference(s, o));
+    }
+    // U+FF9E/U+FF9F are gc Lm and WB Extend: WB4 attaches them to FFFD, giving a
+    // word segment that starts with an invalid subpart.
+    for (uint32_t cp : {0xFF9Eu, 0xFF9Fu}) {
+        const std::string x = "a \xFF" + u(cp) + " b";
+        for (TokenizerOptions o : {opts(TokenFold::kNone), opts(TokenFold::kFull)}) {
+            for (bool general : {false, true}) {
+                const std::vector<Tok> t = run(x, o, general);
+                ASSERT_EQ(t.size(), 3u);
+                EXPECT_EQ(t[1].text, u(0xFFFD) + u(cp));
+                EXPECT_EQ(t[1].b, 2u);
+                EXPECT_EQ(t[1].e, 6u);
+                EXPECT_EQ(t, reference(x, o));
+            }
+        }
+    }
+}
+
+// ---- single-needle prefilter (header SINGLE-NEEDLE MATCHING) ---------------------------
+
+// Rule 1: the row holds a token equal to the needle's single token.
+bool rule1_has_word(const std::string& needle, const std::string& row, const TokenizerOptions& o) {
+    const std::vector<Tok> n = run(needle, o, false);
+    if (n.size() != 1) return false;
+    for (const Tok& t : run(row, o, false))
+        if (t.text == n[0].text) return true;
+    return false;
+}
+
+bool prefilter(const std::string& needle, const std::string& row, const TokenizerOptions& o) {
+    TokenPattern p;
+    EXPECT_TRUE(token_compile(needle.data(), static_cast<uint32_t>(needle.size()), o.fold != TokenFold::kNone, &p));
+    return token_match_one(&p, row.data(), static_cast<uint32_t>(row.size()));
+}
+
+TEST(TextTokenize, SingleNeedlePrefilterExactness) {
+    // Exact inside the stated conditions: one [A-Za-z0-9_]+ run, shorter than
+    // max_token_bytes, ASCII row, ci = (fold != kNone). Seeded differential.
+    std::mt19937 rng(1351u);
+    const char alpha[] = "aAbB_09 .:=-'\"xX";
+    for (TokenFold f : {TokenFold::kNone, TokenFold::kSimple, TokenFold::kFull}) {
+        for (uint32_t max : {4u, 8u, 64u}) {
+            const TokenizerOptions o = opts(f, TokenNorm::kNone, false, max);
+            for (int it = 0; it < 4000; ++it) {
+                std::string row;
+                const int rl = static_cast<int>(rng() % 24u);
+                for (int i = 0; i < rl; ++i) row += alpha[rng() % (sizeof(alpha) - 1)];
+                std::string needle;
+                const uint32_t nl = 1u + rng() % (max - 1u);   // 1 .. max-1
+                for (uint32_t i = 0; i < nl; ++i) needle += "aAbB_09xX"[rng() % 9u];
+                if (rng() % 3u == 0 && row.size() >= nl) needle = row.substr(rng() % (row.size() - nl + 1), nl);
+                bool one_run = true;
+                for (char ch : needle) one_run = one_run && tokenize_detail::ascii_word_byte(static_cast<uint8_t>(ch));
+                if (!one_run) continue;
+                EXPECT_EQ(prefilter(needle, row, o), rule1_has_word(needle, row, o))
+                    << "needle '" << needle << "' row '" << row << "' max " << max;
+            }
+        }
+    }
+    const TokenizerOptions o64 = opts(TokenFold::kFull, TokenNorm::kNone, false, 64);
+    // Outside the conditions it is not exact. Truncation: a needle of
+    // max_token_bytes bytes is a token of any longer run of the same prefix.
+    const std::string x64(64, 'x'), x65(65, 'x');
+    EXPECT_TRUE(rule1_has_word(x64, x65, o64));
+    EXPECT_FALSE(prefilter(x64, x65, o64));
+    // Punctuated needles tokenize to 2 tokens; token_match_one takes them as a phrase.
+    for (const char* n : {"e.g.", "latency ms", "user_id=4711"}) {
+        EXPECT_EQ(run(n, o64, false).size(), 2u) << n;
+        EXPECT_TRUE(prefilter(n, std::string("see ") + n + " here", o64)) << n;
+        EXPECT_FALSE(rule1_has_word(n, std::string("see ") + n + " here", o64)) << n;
     }
 }
 

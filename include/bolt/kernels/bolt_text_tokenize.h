@@ -29,8 +29,11 @@
 //   max_token_bytes < 4: max 1 drops "ą" and "中", max 2 drops "中". ASCII is
 //   never affected. Every real consumer uses 64 or 255.
 // - Invalid UTF-8: each maximal subpart is U+FFFD (gc So, WB Other), never a
-//   word character, though WB4 attaches following marks to it. Any invalid
-//   subpart that reaches a token's output is written as EF BF BD.
+//   word character, though WB4 attaches following marks to it. An invalid
+//   subpart reaches a token only when a word character joins its segment
+//   after it: WB4 Extend letters (U+FF9E, U+FF9F are gc Lm, WB Extend) or
+//   WB4 ZWJ + WB3c Extended_Pictographic letters (U+2139 is Ll). It is then
+//   written as EF BF BD (tests: InvalidUtf8IsReplacementChar).
 //
 // ASCII INVARIANT: for all-ASCII input the tokens are exactly those of word
 // rule 0 ("ascii-word-v0": the [A-Za-z0-9_] runs of bolt_text_search.h and
@@ -98,14 +101,24 @@
 // "LATENCY_MS=3"; "strasse" is not in "x Straße y"). Rule-1 word boundaries
 // cannot be confirmed locally around a hit either (WB4 skips Extend/Format
 // backwards, RI pairs count from the run start, and WB6/7/11/12 hold a
-// candidate for unbounded bytes), and no API does it. The one valid
-// prefilter today: when the needle and the row are both ASCII, rule 1 equals
-// rule 0, so an ASCII case-insensitive word search (token_match_one) decides
-// the row exactly when fold != kNone; any other row is tokenized. Cost of
-// tokenizing every row (bench_text_tokenize, Release, Apple M-series):
-// ~0.7 ns/B on the ASCII path and ~3.8 ns/B on the general path, against
-// ~0.17 ns/B for token_match_one, which is ASCII-ci only and so not the same
-// semantics.
+// candidate for unbounded bytes), and no API does it.
+//
+// The one valid prefilter today: the ASCII word search token_match_one
+// (bolt_text_search.h, compiled with ci = (fold != kNone)) decides an ASCII
+// row exactly only when ALL of these hold: the needle is one [A-Za-z0-9_]+
+// run (so it tokenizes to exactly one token), its length is
+// < o.max_token_bytes and <= kTokenMaxNeedle. It is not exact otherwise:
+// "e.g.", "latency ms" and "user_id=4711" tokenize to 2 tokens, which
+// token_match_one matches as a bounded phrase; and a needle of max_token_bytes
+// or more bytes matches a longer row word that truncates to the same bytes
+// (max 64: "x"*64 is a token of "x"*65), which token_match_one rejects. Any
+// other row, or any other needle, is tokenized. has_word defines a needle as
+// exactly one token; a needle that tokenizes to 0 or 2+ tokens is the
+// consumer's to define (phrase or AND semantics) in its own ticket. Tests:
+// SingleNeedlePrefilterExactness. Cost of tokenizing every row
+// (bench_text_tokenize, Release, Apple M-series, 96 B rows; varies with host
+// load): about 0.7-1.1 ns/B on the ASCII path and ~3.8 ns/B on the general
+// path, against ~0.17 ns/B for token_match_one.
 //
 // RULES: no exceptions, no heap, all fns noexcept, bounded loops, caller-owned
 // output. Kernels may include the core; the core never includes kernels.
@@ -116,6 +129,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #include "bolt/bolt_kernel_limits.h"
 #include "bolt/bolt_port.h"
@@ -240,8 +254,11 @@ static_assert(tokenizer_options_valid(TokenizerOptions{}, token_scratch_bound(To
 BOLT_FORCE_INLINE void token_cursor_init(TokenCursor* c) noexcept {
     static_assert(offsetof(TokenCursor, b) + sizeof(TokenCursor::b) == sizeof(TokenCursor),
                   "b[] is the last member of TokenCursor");
+    static_assert(std::is_standard_layout_v<TokenCursor>, "offsetof(TokenCursor, b) needs a standard-layout type");
     assert(c != nullptr);
-    std::memset(c, 0, offsetof(TokenCursor, b));
+    // void*: TokenizerOptions has member initializers, so GCC's -Wclass-memaccess
+    // would flag a typed pointer.
+    std::memset(static_cast<void*>(c), 0, offsetof(TokenCursor, b));
     ::bolt::unicode::segment_init(&c->seg, ::bolt::unicode::BreakKind::kWord, &kSearchWordTailoringV1);
     assert(c->bound == 0 && c->finished == 0 && c->ib == 0 && c->nb == 0);
 }
@@ -312,6 +329,7 @@ BOLT_FORCE_INLINE uint32_t copy_replacing(const char* BOLT_RESTRICT src, uint32_
         const uint32_t w = d.ok ? d.len : 3u;   // U+FFFD is 3 bytes
         if (o + w > lim) break;
         if (d.ok) std::memcpy(dst + o, src + i, d.len);
+        // Reachable: FFFD + WB4 Extend U+FF9E/FF9F (Lm), or FFFD ZWJ U+2139 (WB3c).
         else (void)uc::utf8_encode(uc::kReplacementChar, dst + o);
         o += w;
         i += d.len;
