@@ -92,24 +92,33 @@ std::string substr(const std::string& s, uint32_t start1, uint32_t len) {
     return s.substr(b, e - b);
 }
 
-TEST(Utf8Cp, CaseMapMatchesDuckDB) {
+// Answers are the UCD 16.0.0 simple mappings (bolt::unicode core, G2CHK-1362). Changed from
+// the retired DuckDB tables: ß upper is ß (UnicodeData has no simple upper; DuckDB gave ẞ),
+// and code points outside DuckDB's old dense ranges (U+0000..058F, U+1E00..1FFF) now map.
+TEST(Utf8Cp, CaseMapIsUcdSimpleMapping) {
     struct C { const char* in; bool up; const char* want; } cases[] = {
-        {"İi", false, "ii"}, {"ß", true, "ẞ"}, {"ẞ", false, "ß"},
+        {"İi", false, "ii"}, {"ß", true, "ß"}, {"ẞ", false, "ß"},
         {"Ω≈ç√", false, "ω≈ç√"}, {"ay-aé'é_-", true, "AY-AÉ'É_-"},
         {"é日acz", true, "É日ACZ"}, {"ÉCOLE", false, "école"},
         {"ı", true, "I"}, {"ſ", true, "S"}, {"\xE2\x84\xAA", false, "k"},
         {"ǅ", true, "Ǆ"}, {"ǅ", false, "ǆ"}, {"ς", true, "Σ"}, {"Σ", false, "σ"},
         {"Привет МИР", true, "ПРИВЕТ МИР"}, {"Привет МИР", false, "привет мир"},
-        {"ÿ", true, "Ÿ"}, {"Ÿ", false, "ÿ"}, {"straße", true, "STRAẞE"},
+        {"ÿ", true, "Ÿ"}, {"Ÿ", false, "ÿ"}, {"straße", true, "STRAßE"},
         {"Hello", true, "HELLO"}, {"日本語", true, "日本語"}, {"ɐ", true, "Ɐ"},
+        {"ƛ", true, "\xEA\x9F\x9C"}, {"ɤ", true, "\xEA\x9F\x8B"},          // Unicode 16: U+A7DC, U+A7CB
+        {"\xE2\x92\xB6", false, "\xE2\x93\x90"},                          // Ⓐ -> ⓐ
+        {"\xEF\xBC\xA1\xEF\xBD\x82", true, "\xEF\xBC\xA1\xEF\xBC\xA2"},     // fullwidth ａｂ
+        {"\xF0\x90\x90\x80", false, "\xF0\x90\x90\xA8"},                // Deseret U+10400 -> U+10428
+        {"\xE1\x83\x90", true, "\xE1\xB2\x90"},                          // Georgian U+10D0 -> U+1C90
+        {"\xE2\x85\xA0", false, "\xE2\x85\xB0"},                          // Roman numeral U+2160 -> U+2170
     };
     for (const C& c : cases) {
         EXPECT_EQ(case_map(c.in, c.up), c.want) << c.in << (c.up ? " upper" : " lower");
     }
 }
 
-TEST(Utf8Cp, CaseMapBoundHoldsForEveryTableEntry) {
-    for (uint32_t cp = 0; cp < 0x2200; ++cp) {
+TEST(Utf8Cp, CaseMapBoundHoldsForEveryCodePoint) {
+    for (uint32_t cp = 0; cp < 0x110000; ++cp) {
         if (cp >= 0xD800 && cp <= 0xDFFF) continue;
         char enc[4];
         const uint32_t n = ku::utf8_cp_encode(cp, enc);
@@ -263,14 +272,14 @@ TEST(Utf8Cp, UpperLowerColumnKernelsGrowAndShrink) {
     StringView up[3], lo[3];
     ku::utf8_upper(in, 3, up, &arena, anchor);
     ku::utf8_lower(in, 3, lo, &arena, anchor);
-    EXPECT_EQ(std::string(up[0].prefix, up[0].length), "STRAẞE");
+    EXPECT_EQ(std::string(up[0].prefix, up[0].length), "STRAßE");   // UCD: ß has no simple upper
     EXPECT_EQ(std::string(lo[1].prefix, lo[1].length), "iiiiii");
     EXPECT_EQ(std::string(lo[2].prefix, lo[2].length), "école");
-    // "ßßßßßß" (12 bytes inline) upper-cases to 18 bytes: spilled output.
-    StringView g = ku::sv_make_inline("ßßßßßß", 12);
+    // "ɐɐɐɐɐɐ" (12 bytes inline) upper-cases to "ⱯⱯⱯⱯⱯⱯ", 18 bytes: spilled output.
+    StringView g = ku::sv_make_inline("ɐɐɐɐɐɐ", 12);
     ku::utf8_upper(&g, 1, up, &arena, anchor);
     ASSERT_EQ(up[0].length, 18u);
-    EXPECT_EQ(std::string(anchor + up[0].ref.offset, 18), "ẞẞẞẞẞẞ");
+    EXPECT_EQ(std::string(anchor + up[0].ref.offset, 18), "ⱯⱯⱯⱯⱯⱯ");
 }
 
 TEST(Utf8Cp, RegexDotIsOneCharacter) {
@@ -339,6 +348,11 @@ TEST(Utf8Cp, SpecialCasingFlagsFullMappingDivergence) {
     EXPECT_TRUE(ku::utf8_has_special_casing("ΟΔΟΣ", 8));
     EXPECT_FALSE(ku::utf8_has_special_casing("ÉCOLE école Ω日", 17));
     EXPECT_FALSE(ku::utf8_has_special_casing("plain", 5));
+    // G2CHK-1362: the set is the core's has_special_casing (UCD 16.0.0). New: the ligatures
+    // U+FB00..FB06, U+FB13..FB17 ("ﬁ" -> "FI"). Gone: U+019B and U+0264, which Unicode 16
+    // gave simple upper-case mappings.
+    EXPECT_TRUE(ku::utf8_has_special_casing("\xEF\xAC\x81", 3));
+    EXPECT_FALSE(ku::utf8_has_special_casing("\xC6\x9B\xC9\xA4", 4));
 }
 
 TEST(Utf8Cp, AsciiCheckAndAdvance) {

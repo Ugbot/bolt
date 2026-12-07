@@ -146,13 +146,33 @@ TEST(BoltTextSpark, LevenshteinSoundexMask) {
     EXPECT_EQ(tx::soundex("123", 3, sx), -1);
     EXPECT_EQ(std::string(sx, 4).size(), 4u);
     EXPECT_EQ(mask("AbCd123-@$#", 'X', 'x', 'n', tx::kMaskKeep), "XxXxnnn-@$#");
-    EXPECT_EQ(mask("\xF0\x9D\x90\x80", 'X', 'x', 'n', tx::kMaskKeep), "\xF0\x9D\x90\x80");
-    EXPECT_EQ(mask("\xF0\x9D\x90\x80", 'X', 'x', 'n', '*'), "**");
-    // Spark classes by Character.getType (Lu / Ll / Nd), not isUpperCase / isLowerCase: U+00AA and
-    // U+2167 carry Other_Lowercase / Other_Uppercase only, so they are "other".
+    // G2CHK-1362: classes are the bolt::unicode core's General_Category (UCD 16.0.0) over all
+    // planes, one replacement per code point. Changed from the JDK 21 / Spark per-UTF-16-unit
+    // answers: U+1D400 MATHEMATICAL BOLD CAPITAL A is Lu, so it becomes one 'X' (was kept as
+    // "other" / "**"); U+A7CB and U+10D50 (Lu, new in Unicode 16) become 'X' (were "other");
+    // a supplementary replacement is encoded whole (was its high surrogate, '?').
+    EXPECT_EQ(mask("\xF0\x9D\x90\x80", 'X', 'x', 'n', tx::kMaskKeep), "X");
+    EXPECT_EQ(mask("\xF0\x9D\x90\x80", 'X', 'x', 'n', '*'), "X");
+    EXPECT_EQ(mask("\xF0\x9F\x98\x80", 'X', 'x', 'n', '*'), "*");                  // U+1F600 So
+    EXPECT_EQ(mask("\xF0\x9D\x9F\x8E", 'X', 'x', 'n', 'o'), "n");                 // U+1D7CE Nd
+    EXPECT_EQ(mask("\xEA\x9F\x8B\xF0\x90\xB5\x90", 'X', 'x', 'n', 'o'), "XX");    // U+A7CB, U+10D50
+    EXPECT_EQ(mask("Ab", 0x1F600u, tx::kMaskKeep, 'n', 'o'), "\xF0\x9F\x98\x80" "b");
+    EXPECT_EQ(mask("a\xC3(", 'X', 'x', 'n', 'o'), "xoo");                              // ill-formed unit
+    // Classes are gc Lu / Ll / Nd, not Uppercase / Lowercase: U+00AA and U+2167 carry
+    // Other_Lowercase / Other_Uppercase only, so they are "other".
     EXPECT_EQ(mask("\xC2\xAA\xE2\x85\xA7", 'X', 'x', 'n', 'o'), "oo");
     EXPECT_EQ(mask("\xD9\xA3", 'X', 'x', 'n', 'o'), "n");
 }
+
+#ifdef NDEBUG
+// A replacement that is not a scalar value is caller error: debug builds assert, release
+// builds write U+FFFD (G2CHK-1362). Runs in test_bolt_text_spark_ndebug.
+TEST(BoltTextSpark, MaskInvalidReplacementIsFffdInRelease) {
+    EXPECT_EQ(mask("Ab", 0xD800u, 'x', 'n', 'o'), "\xEF\xBF\xBD" "x");           // surrogate
+    EXPECT_EQ(mask("Ab", 0x110000u, tx::kMaskKeep, 'n', 'o'), "\xEF\xBF\xBD" "b");  // > U+10FFFF
+    EXPECT_EQ(mask("1", 'X', 'x', 0xDFFFu, 'o'), "\xEF\xBF\xBD");
+}
+#endif
 
 TEST(BoltTextSpark, Utf8Validation) {
     EXPECT_TRUE(tx::utf8_is_valid("h\xC3\xA9llo", 6));
@@ -198,6 +218,13 @@ TEST(BoltTextNumfmt, ToCharAndToNumber) {
     EXPECT_EQ(to_number("99PR", "<12>"), "-12");
     EXPECT_EQ(to_number("$99.99", "$78.12"), "7812");
     EXPECT_EQ(to_number("00", "1"), "<mismatch>");
+    // G2CHK-1362: digits are Unicode 16.0.0 Nd (decimal_digit_value) over all planes.
+    EXPECT_EQ(to_number("9", "\xD9\xA3"), "3");                           // U+0663 ARABIC-INDIC THREE
+    EXPECT_EQ(to_number("99", "\xEF\xBC\x91\xEF\xBC\x92"), "12");       // fullwidth 1 2
+    EXPECT_EQ(to_number("9", "\xF0\x9D\x9F\x8E"), "0");                   // U+1D7CE MATHEMATICAL BOLD DIGIT ZERO
+    EXPECT_EQ(to_number("9", "\xF0\x91\x81\xA7"), "1");                   // U+11067 BRAHMI ONE
+    EXPECT_EQ(to_number("9", "\xF0\x9D\x90\x80"), "<mismatch>");          // U+1D400 Lu, not a digit
+    EXPECT_EQ(to_number("9", "\xE2\x85\xA0"), "<mismatch>");               // U+2160 Nl, no decimal value
     tx::NumFmt f;
     EXPECT_EQ(tx::numfmt_parse("", 0, &f), tx::NumFmtErr::Empty);
     EXPECT_EQ(tx::numfmt_parse("9,", 2, &f), tx::NumFmtErr::ContThousandsSeps);
