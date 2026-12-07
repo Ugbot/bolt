@@ -9,9 +9,14 @@
 //   - checks py_isspace over every code point against an independent reader
 //     of the pinned UnicodeData.txt (CPython's rule: Bidi_Class WS/B/S or
 //     General_Category Zs);
+//   - checks lower()'s Final_Sigma choice over every scalar X in 'A'+X+'Σ',
+//     'A'+'Σ'+X and X+'A'+'Σ' against CPython's handle_capital_sigma rule over
+//     an independent DerivedCoreProperties.txt reader (Cased, Case_Ignorable);
 //   - pins the Python examples (SpecialCasing expansions, Final_Sigma as
 //     CPython's handle_capital_sigma applies it, invalid-unit copy-through,
 //     strip) and the answers that changed with Unicode 16.0.
+// test_bolt_unicode_cpython_oracle checks the same kernels against CPython 3.14
+// itself (tests/oracle/cpython-3.14-unicode-16.0.0-str.tsv).
 // Test code may use std::string / std::vector / std::ifstream (contract §0).
 
 #include <gtest/gtest.h>
@@ -66,6 +71,8 @@ std::string strip(const std::string& s, u8::PyStrip mode, const char* chars = nu
     EXPECT_LE(lo, hi);
     return s.substr(lo, hi - lo);
 }
+
+std::string data_path(const char* rel) { return std::string(BOLT_UNICODE_DATA_DIR) + "/" + rel; }
 
 // ---- every scalar value against the core full mappings ----
 
@@ -141,6 +148,90 @@ TEST(PyCase, InvalidUnitsCopiedThrough) {
     const std::string S = enc(0x03A3);
     EXPECT_EQ(lower("\xFF" + S), "\xFF" + enc(0x03C3));          // invalid is not cased
     EXPECT_EQ(lower("A" + S + "\xFF"), "a" + enc(0x03C2) + "\xFF");   // invalid is not cased after
+    // A stray continuation byte after an ASCII letter is its own invalid unit
+    // looking back too (CPython with surrogateescape): not cased, so not final.
+    EXPECT_EQ(lower("A\x80" + S), "a\x80" + enc(0x03C3));
+    EXPECT_EQ(lower("A\x85\xCC\x81" + S), "a\x85\xCC\x81" + enc(0x03C3));   // U+0301 skipped, then 0x85
+    EXPECT_EQ(lower("\xC3\xA9\x80" + S), "\xC3\xA9\x80" + enc(0x03C3));       // é plus extra cont: one invalid unit
+    EXPECT_EQ(lower("\x80" + S), "\x80" + enc(0x03C3));
+    EXPECT_EQ(lower("A\xCC\x81" + S), "a\xCC\x81" + enc(0x03C2));             // valid control case
+}
+
+// ---- Final_Sigma: CPython's rule over every scalar, from the UCD ----
+
+// Independent reader of DerivedCoreProperties.txt: the code points with
+// property `name` (ranges expanded; @missing defaults are No for binary
+// properties).
+std::vector<bool> derived_core(const char* name) {
+    std::vector<bool> out(uc::kLastCodePoint + 1u, false);
+    std::ifstream in(data_path("DerivedCoreProperties.txt"));
+    EXPECT_TRUE(in.good()) << "missing " << data_path("DerivedCoreProperties.txt");
+    std::string line;
+    uint32_t hits = 0;
+    while (std::getline(in, line)) {
+        const size_t hash = line.find('#');
+        if (hash != std::string::npos) line.resize(hash);
+        const size_t semi = line.find(';');
+        if (semi == std::string::npos) continue;
+        std::string range = line.substr(0, semi), prop = line.substr(semi + 1);
+        prop.erase(0, prop.find_first_not_of(' '));
+        prop.erase(prop.find_last_not_of(' ') + 1);
+        if (prop != name) continue;
+        const size_t dots = range.find("..");
+        const uint32_t lo = static_cast<uint32_t>(std::stoul(range.substr(0, dots), nullptr, 16));
+        const uint32_t hi = dots == std::string::npos
+                                ? lo : static_cast<uint32_t>(std::stoul(range.substr(dots + 2), nullptr, 16));
+        for (uint32_t c = lo; c <= hi; ++c) out[c] = true;
+        ++hits;
+    }
+    EXPECT_GT(hits, 100u) << name;
+    return out;
+}
+
+// CPython's handle_capital_sigma (Objects/unicodeobject.c) on a code point
+// sequence: skip case-ignorable code points backwards from i; final iff that
+// stops on a cased one and, skipping forwards from i+1, it does not.
+bool cpython_final_sigma(const std::vector<uint32_t>& s, size_t i, const std::vector<bool>& cased,
+                         const std::vector<bool>& ignorable) {
+    size_t j = i;
+    uint32_t c = 0;
+    bool any = false;
+    while (j > 0) {
+        c = s[--j];
+        if (!ignorable[c]) { any = true; break; }
+    }
+    if (!any || !cased[c]) return false;
+    for (j = i + 1; j < s.size(); ++j) {
+        if (!ignorable[s[j]]) return !cased[s[j]];
+    }
+    return true;
+}
+
+TEST(PyCase, FinalSigmaRuleEveryScalarInThreeContexts) {
+    const std::vector<bool> cased = derived_core("Cased");
+    const std::vector<bool> ignorable = derived_core("Case_Ignorable");
+    uint32_t finals = 0;
+    for (uint32_t slot = 0; slot < 3; ++slot) {   // X+'A'+Σ, 'A'+X+Σ, 'A'+Σ+X
+        for (uint32_t x = 0; x <= uc::kLastCodePoint; ++x) {
+            if (x >= 0xD800 && x <= 0xDFFF) continue;
+            std::vector<uint32_t> in = slot == 0 ? std::vector<uint32_t>{x, 'A', 0x03A3}
+                                     : slot == 1 ? std::vector<uint32_t>{'A', x, 0x03A3}
+                                                 : std::vector<uint32_t>{'A', 0x03A3, x};
+            std::string want;
+            for (size_t i = 0; i < in.size(); ++i) {
+                if (in[i] == 0x03A3) {
+                    const bool fin = cpython_final_sigma(in, i, cased, ignorable);
+                    finals += fin;
+                    want += enc(fin ? 0x03C2u : 0x03C3u);
+                } else {
+                    uint32_t m[uc::kCaseFullCp];
+                    want += enc(std::vector<uint32_t>(m, m + uc::full_lower(in[i], m)));
+                }
+            }
+            ASSERT_EQ(lower(enc(in)), want) << "slot " << slot << std::hex << " X=U+" << x;
+        }
+    }
+    EXPECT_GT(finals, 1000000u);
 }
 
 TEST(PyCase, BoundHoldsForWorstExpansions) {
@@ -177,8 +268,6 @@ TEST(PyCase, Unicode16Additions) {
 }
 
 // ---- str.isspace / str.strip ----
-
-std::string data_path(const char* rel) { return std::string(BOLT_UNICODE_DATA_DIR) + "/" + rel; }
 
 // Independent reader: UnicodeData.txt fields 2 (gc) and 4 (Bidi_Class),
 // First/Last ranges expanded.
@@ -228,6 +317,18 @@ TEST(PyStr, Strip) {
     EXPECT_EQ(strip("xyxhixyx", PyStrip::Both, "xy"), "hi");
     EXPECT_EQ(strip("\xC3\xA9" "a\xC3\xA9", PyStrip::Both, "\xC3\xA9"), "a");
     EXPECT_EQ(strip(" \xFF ", PyStrip::Both), "\xFF");            // invalid units stop the strip
+    // Both ends see the forward units: a stray continuation byte after a
+    // space is its own invalid unit, so it stops the strip from either side.
+    EXPECT_EQ(strip("a \x85", PyStrip::Both), "a \x85");
+    EXPECT_EQ(strip("a \x85", PyStrip::Right), "a \x85");
+    EXPECT_EQ(strip("\x85 a", PyStrip::Left), "\x85 a");
+    // A lead takes every continuation byte after it (bolt_utf8_cp.h units), so
+    // U+2028 plus 0x85 is one invalid 4-byte unit and nothing strips; CPython's
+    // surrogateescape would strip U+2028 and keep 0x85.
+    EXPECT_EQ(strip(enc(0x2028) + "\x85" "aa", PyStrip::Left), enc(0x2028) + "\x85" "aa");
+    EXPECT_EQ(strip("a\x85 \t", PyStrip::Right), "a\x85");
+    // nbsp plus an extra continuation byte is one invalid 3-byte unit from both sides.
+    EXPECT_EQ(strip(" " + nbsp + "\x80" + nbsp + " ", PyStrip::Both), nbsp + "\x80");
 }
 
 }  // namespace

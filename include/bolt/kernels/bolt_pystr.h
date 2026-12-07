@@ -60,9 +60,9 @@ BOLT_FORCE_INLINE void py_strip(const char* p, uint32_t len, PyStrip mode, const
     }
     if (mode != PyStrip::Left) {
         while (b > a) {   // bounded by len
-            uint32_t q = b - 1;
-            uint32_t steps = 0;
-            while (q > a && steps < 3 && (static_cast<uint8_t>(p[q]) & 0xC0u) == 0x80u) { --q; ++steps; }
+            // The unit ending at b in the forward partition (a and b are both
+            // boundaries of it), so both ends strip the same units.
+            const uint32_t q = utf8_unit_start_before(p, a, b);
             uint32_t cp;
             (void)utf8_cp_decode(p, len, q, &cp);
             if (cp == kUtf8Invalid || !strip(cp)) break;

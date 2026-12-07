@@ -39,24 +39,19 @@ BOLT_FORCE_INLINE bool cased(uint32_t cp) noexcept {
     return bolt::unicode::has(cp, bolt::unicode::BinProp::Cased);
 }
 
-// Start of the unit before `pos` (pos > 0).
-BOLT_FORCE_INLINE uint32_t prev_unit(const char* p, uint32_t pos) noexcept {
-    assert(pos > 0);
-    uint32_t q = pos - 1u;
-    uint32_t steps = 0;
-    while (q > 0 && steps < 3u && (static_cast<uint8_t>(p[q]) & 0xC0u) == 0x80u) { --q; ++steps; }
-    return q;
-}
-
 // CPython's handle_capital_sigma: final when, skipping case-ignorable code
 // points, the nearest code point before is cased and the nearest after is not
-// (or there is none). An invalid unit is neither ignorable nor cased.
+// (or there is none). An invalid unit is neither ignorable nor cased. Both
+// scans step over the same units as the forward pass (utf8_unit_len /
+// utf8_unit_start_before), so a stray continuation byte after an ASCII
+// letter is its own invalid unit in either direction ("A\x80\u03A3" lowers
+// to "a\x80\u03C3", as CPython with surrogateescape).
 BOLT_FORCE_INLINE bool final_sigma(const char* p, uint32_t len, uint32_t at, uint32_t after) noexcept {
     uint32_t cp = kUtf8Invalid;
     uint32_t pos = at;
     bool found = false;
     while (pos > 0) {   // bounded by `at` units
-        pos = prev_unit(p, pos);
+        pos = utf8_unit_start_before(p, 0, pos);
         (void)utf8_cp_decode(p, len, pos, &cp);
         if (cp == kUtf8Invalid || !case_ignorable(cp)) { found = true; break; }
     }
