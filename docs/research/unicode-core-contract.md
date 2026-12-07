@@ -818,3 +818,32 @@ No issue was rejected.
 - The DuckDB oracle (`tests/oracle/`) stores only rows where DuckDB's answer is not the input
   (2,880 rows); the expected-diff list has 55 rows: U+00DF upper, and Unicode 16 additions DuckDB
   1.5.5 does not know (U+019B, U+0264, U+1C89/1C8A, U+A7CB..A7DC pairs, Garay U+10D50..10D85).
+- §11 deviation: besides registering `test_bolt_unicode_duckdb_oracle`, 1362 edits
+  tests/CMakeLists.txt twice more. It adds `test_bolt_text_spark_ndebug` (the same source built
+  with `NDEBUG`, so the release-mode U+FFFD guard in `mask()` runs in Debug and sanitizer builds,
+  where `test_bolt_text_spark` hits the debug assert instead). It also labels both spark targets
+  `unicode`, so `ctest -L unicode` covers them. In a Release build the two binaries are the same.
+- `utf8_cp_upper`/`utf8_cp_lower` assert the §9 byte-growth invariant per mapping
+  (`utf8_cp_case_growth_ok`), as well as the range check. The generator proves the same invariant
+  offline, and the per-call assert also catches a table/generator mismatch.
+- Performance (review of c6b6dcd, `bench_unicode_case`, Release, 1 thread, bench lock, shared
+  box, 5 runs each). On mixed non-ASCII input, `kernels::utf8_case_map upper` gave 765, 592,
+  780, 720 and 660 MB/s on main `63cd190`, and 642, 616, 678, 580 and 578 MB/s on the branch,
+  about 10-15% slower. ASCII rows did not change (about 1.1-1.19 GB/s on both): the per-byte path
+  is the same code. The cost is the two-stage `case_rec` lookup plus `apply_delta`, which replace
+  the old dense-array index. That buys coverage of every plane, and main gave wrong answers for
+  part of the bench buffer (Deseret). If it matters, a follow-up can add a Latin-1/BMP direct-index
+  fast path in `utf8_cp_upper`/`utf8_cp_lower`. G2CHK-1363 copies these numbers into
+  docs/BOLT_PERFORMANCE.md.
+- Not verified on the macOS host: the MSVC (or clang-cl) build and `ctest -L unicode` on MSVC.
+  The lander runs them before landing (`bolt_unicode`, `bolt_unicode_header_check`,
+  `test_bolt_unicode_duckdb_oracle`, `test_bolt_text_spark`, `test_bolt_text_spark_ndebug`). The
+  oracle TSV is read at run time, not compiled, so the MSVC literal and initializer limits do not
+  apply to it.
+- Cross-repo landing: the case and `mask()` answers change chukonu's expectations (chukonu
+  `tests/test_g2chk294_utf8_strings.cpp` "STRAẞE" -> "STRAßE", and the `mask()` rows). bolt and
+  chukonu `feat/g2chk-1362-unicode-profiles` land together, bottom-up, in one landing. Do not bump
+  a chukonu or Gestalt2 bolt pin to this branch without the chukonu commit.
+- The CPython 3.13 / Unicode 15.1 pycase tables (`bolt_utf8_pycase_tables.h`) are outside 1362's
+  greps. G2CHK-1370 removes them (§9), and until then bolt carries a second Unicode version for
+  Python `str` case mapping.

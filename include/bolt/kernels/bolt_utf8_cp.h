@@ -165,10 +165,27 @@ BOLT_FORCE_INLINE uint32_t utf8_cp_encode(uint32_t cp, char* out) noexcept {
 
 // Simple upper/lower mapping of a scalar value (core simple_upper/simple_lower).
 // A value above U+10FFFF maps to itself.
+// Encoded UTF-8 length of a scalar value (1..4); used only by the case-map
+// growth asserts below.
+BOLT_FORCE_INLINE uint32_t utf8_cp_encoded_len(uint32_t cp) noexcept {
+    assert(cp <= ::bolt::unicode::kLastCodePoint);
+    return cp < 0x80u ? 1u : cp < 0x800u ? 2u : cp < 0x10000u ? 3u : 4u;
+}
+
+// The growth invariant utf8_case_map_bound relies on (proved for all of UCD
+// 16.0.0 by gen_unicode.py): a mapping never lengthens the encoding, except a
+// 2-byte unit may become 3 bytes.
+BOLT_FORCE_INLINE bool utf8_cp_case_growth_ok(uint32_t cp, uint32_t m) noexcept {
+    const uint32_t a = utf8_cp_encoded_len(cp);
+    const uint32_t b = utf8_cp_encoded_len(m);
+    return b <= a || (a == 2u && b == 3u);
+}
+
 BOLT_FORCE_INLINE uint32_t utf8_cp_upper(uint32_t cp) noexcept {
     if (cp > ::bolt::unicode::kLastCodePoint) return cp;
     const uint32_t m = ::bolt::unicode::simple_upper(cp);
     assert(m <= ::bolt::unicode::kLastCodePoint);
+    assert(utf8_cp_case_growth_ok(cp, m));
     return m;
 }
 
@@ -176,6 +193,7 @@ BOLT_FORCE_INLINE uint32_t utf8_cp_lower(uint32_t cp) noexcept {
     if (cp > ::bolt::unicode::kLastCodePoint) return cp;
     const uint32_t m = ::bolt::unicode::simple_lower(cp);
     assert(m <= ::bolt::unicode::kLastCodePoint);
+    assert(utf8_cp_case_growth_ok(cp, m));
     return m;
 }
 
