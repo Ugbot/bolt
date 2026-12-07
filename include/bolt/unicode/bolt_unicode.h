@@ -2,8 +2,8 @@
 //
 // One Unicode core generated from the pinned Unicode Character Database
 // 16.0.0 (THIRD_PARTY/unicode, tools/gen_unicode.py). Link bolt::unicode.
-// Profiles (bolt_unicode_profile_*.h) are not included here; kernels that
-// need one include it directly.
+// There are no runtime profiles (contract rev 3 §9): every bolt kernel uses
+// this core, and DuckDB answers live only in tests/oracle/ as test data.
 //
 // Layering: nothing under bolt/unicode includes a bolt/kernels header.
 

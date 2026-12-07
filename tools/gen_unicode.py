@@ -14,7 +14,7 @@ Outputs (deterministic, LF, no timestamps):
     include/bolt/unicode/bolt_unicode_data.h   constants, enums, records, extern tables
     src/unicode/bolt_unicode_data.cpp          table definitions
 
-The contract is docs/research/unicode-core-contract.md rev 2 (G2CHK-1358), sections 2 and 4.
+The contract is docs/research/unicode-core-contract.md rev 3 (G2CHK-1358), sections 2, 4 and 9.
 """
 
 import argparse
@@ -720,6 +720,7 @@ class Tables:
         self._decomposition()
         self._nonstarters()
         self._case()
+        self._kernel_case()
         self._caseless()
         self._composition()
         self._expansion()
@@ -839,6 +840,31 @@ class Tables:
         self.case_stage1, self.case_blocks = two_stage(idx, "case")
         self.turkic = sorted((cp, m[0]) for cp, m in cf["T"].items())
         self.consts["kLongestCaseMappingCp"] = longest
+
+    def _kernel_case(self):
+        """G2CHK-1362 (contract rev 3, section 9): the kernel case-map proof and has_special_casing.
+
+        bolt_utf8_cp.h's utf8_case_map applies the simple upper/lower mappings and promises
+        utf8_case_map_bound(len) = len + len/2, which holds only if no mapping grows a code
+        point's UTF-8 length except 2 -> 3. If a UCD version breaks that, generation stops:
+        the bound is the owner's decision, not the generator's.
+        """
+        u = self.ucd
+        special = []
+        for cp in range(NCP):
+            if 0xD800 <= cp <= 0xDFFF:
+                continue
+            n = utf8_len(cp)
+            su, sl = u.simple_upper(cp), u.simple_lower(cp)
+            for m in (su, sl):
+                k = utf8_len(m)
+                if not (k <= n or (n == 2 and k == 3)):
+                    raise GenError("U+%04X -> U+%04X: simple case mapping grows UTF-8 %d -> %d bytes, "
+                                   "breaking utf8_case_map_bound = len + len/2 (stop and ask the owner)"
+                                   % (cp, m, n, k))
+            if u.full_case(cp, "upper") != [su] or u.full_case(cp, "lower") != [sl] or cp == 0x03A3:
+                special.append(cp)
+        self.special_casing = special
 
     def _caseless(self):
         """caseless_boundary bit and the segment-size proof (contract §8)."""
@@ -1213,6 +1239,8 @@ class Emitter:
             "inline constexpr uint32_t kCaseRecordCount = %d;" % len(t.case_recs),
             "inline constexpr uint32_t kCasePoolSize = %d;" % len(t.case_pool),
             "inline constexpr uint32_t kFoldTurkicCount = %d;" % len(t.turkic),
+            "inline constexpr uint32_t kSpecialCasingCount = %d;   // code points has_special_casing() accepts"
+            % len(t.special_casing),
             "inline constexpr uint32_t kDecompStage2Parts = %d;" % n_parts(t.decomp_blocks),
             "inline constexpr uint32_t kDecompRecordCount = %d;" % len(t.decomp_recs),
             "inline constexpr uint32_t kDecompPoolSize = %d;" % len(t.decomp_pool),

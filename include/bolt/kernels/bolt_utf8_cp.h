@@ -8,11 +8,11 @@
 // a well-formed sequence), and it is the same rule utf8_count_codepoints
 // uses, so LENGTH and SUBSTRING agree on every input.
 //
-// Case mapping is Unicode simple (1:1 code point) mapping, table-driven from
-// DuckDB's upper()/lower() (bolt_utf8_case_tables.h), covering U+0000..U+058F,
-// U+1E00..U+1FFF and the Kelvin/Ohm/Angstrom signs. Code points outside those
-// blocks map to themselves. Mapping can change a unit's byte length (ß ->
-// ẞ grows 2 -> 3, İ -> i shrinks 2 -> 1); the output never exceeds
+// Case mapping is the Unicode simple (1:1 code point) mapping, UnicodeData
+// fields 12/13, from the bolt::unicode core (UCD 16.0.0, all planes;
+// G2CHK-1362). Mapping can change a unit's byte length (Ⱥ -> ⱥ grows
+// 2 -> 3, İ -> i shrinks 2 -> 1); tools/gen_unicode.py proves that no simple
+// mapping grows a code point except 2 -> 3, so the output never exceeds
 // utf8_case_map_bound(len). A unit that is not well-formed UTF-8 is copied
 // through unchanged.
 //
@@ -25,7 +25,7 @@
 #include <cstring>
 
 #include "bolt/bolt_port.h"
-#include "bolt/kernels/bolt_utf8_case_tables.h"
+#include "bolt/unicode/bolt_unicode_props.h"
 
 namespace bolt {
 namespace kernels {
@@ -145,37 +145,48 @@ BOLT_FORCE_INLINE uint32_t utf8_cp_encode(uint32_t cp, char* out) noexcept {
     return 4;
 }
 
+// Simple upper/lower mapping of a scalar value (core simple_upper/simple_lower).
+// A value above U+10FFFF maps to itself.
+// Encoded UTF-8 length of a scalar value (1..4); used only by the case-map
+// growth asserts below.
+BOLT_FORCE_INLINE uint32_t utf8_cp_encoded_len(uint32_t cp) noexcept {
+    assert(cp <= ::bolt::unicode::kLastCodePoint);
+    return cp < 0x80u ? 1u : cp < 0x800u ? 2u : cp < 0x10000u ? 3u : 4u;
+}
+
+// The growth invariant utf8_case_map_bound relies on (proved for all of UCD
+// 16.0.0 by gen_unicode.py): a mapping never lengthens the encoding, except a
+// 2-byte unit may become 3 bytes.
+BOLT_FORCE_INLINE bool utf8_cp_case_growth_ok(uint32_t cp, uint32_t m) noexcept {
+    const uint32_t a = utf8_cp_encoded_len(cp);
+    const uint32_t b = utf8_cp_encoded_len(m);
+    return b <= a || (a == 2u && b == 3u);
+}
+
 BOLT_FORCE_INLINE uint32_t utf8_cp_upper(uint32_t cp) noexcept {
-    namespace t = case_tables;
-    if (cp < t::kAHi) return t::kUpperA[cp];
-    if (cp >= t::kBLo && cp < t::kBHi) return t::kUpperB[cp - t::kBLo];
-    return cp;
+    if (cp > ::bolt::unicode::kLastCodePoint) return cp;
+    const uint32_t m = ::bolt::unicode::simple_upper(cp);
+    assert(m <= ::bolt::unicode::kLastCodePoint);
+    assert(utf8_cp_case_growth_ok(cp, m));
+    return m;
 }
 
 BOLT_FORCE_INLINE uint32_t utf8_cp_lower(uint32_t cp) noexcept {
-    namespace t = case_tables;
-    if (cp < t::kAHi) return t::kLowerA[cp];
-    if (cp >= t::kBLo && cp < t::kBHi) return t::kLowerB[cp - t::kBLo];
-    for (uint32_t i = 0; i < sizeof(t::kLowerSparse) / sizeof(t::kLowerSparse[0]); ++i) {
-        if (t::kLowerSparse[i][0] == cp) return t::kLowerSparse[i][1];
-    }
-    return cp;
+    if (cp > ::bolt::unicode::kLastCodePoint) return cp;
+    const uint32_t m = ::bolt::unicode::simple_lower(cp);
+    assert(m <= ::bolt::unicode::kLastCodePoint);
+    assert(utf8_cp_case_growth_ok(cp, m));
+    return m;
 }
 
 // True when the code point's full Unicode case mapping (SpecialCasing: ß ->
-// SS, İ -> i̇, final sigma, Greek iota subscripts, ...) differs from the
-// simple mapping utf8_case_map applies. Callers whose reference semantics
-// are the full mapping (XPath fn:lower-case) refuse such input.
+// SS, İ -> i̇, ligatures, Greek iota subscripts, ...) differs from the simple
+// mapping utf8_case_map applies, or it is U+03A3 (final sigma). Callers whose
+// reference semantics are the full mapping (XPath fn:lower-case) refuse such
+// input. Forwards to the core's has_special_casing.
 BOLT_FORCE_INLINE bool utf8_cp_has_special_casing(uint32_t cp) noexcept {
-    namespace t = case_tables;
-    constexpr uint32_t n = sizeof(t::kSpecialCasing) / sizeof(t::kSpecialCasing[0]);
-    uint32_t lo = 0, hi = n;
-    while (lo < hi) {
-        const uint32_t mid = (lo + hi) / 2;
-        if (t::kSpecialCasing[mid] < cp) lo = mid + 1; else hi = mid;
-    }
-    assert(lo <= n);
-    return lo < n && t::kSpecialCasing[lo] == cp;
+    if (cp > ::bolt::unicode::kLastCodePoint) return false;
+    return ::bolt::unicode::has_special_casing(cp);
 }
 
 BOLT_FORCE_INLINE bool utf8_has_special_casing(const char* BOLT_RESTRICT p,

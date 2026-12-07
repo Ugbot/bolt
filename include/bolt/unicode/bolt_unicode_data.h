@@ -445,6 +445,7 @@ inline constexpr uint32_t kCaseStage2Parts = 1;
 inline constexpr uint32_t kCaseRecordCount = 286;
 inline constexpr uint32_t kCasePoolSize = 535;
 inline constexpr uint32_t kFoldTurkicCount = 2;
+inline constexpr uint32_t kSpecialCasingCount = 104;   // code points has_special_casing() accepts
 inline constexpr uint32_t kDecompStage2Parts = 1;
 inline constexpr uint32_t kDecompRecordCount = 3805;
 inline constexpr uint32_t kDecompPoolSize = 6764;

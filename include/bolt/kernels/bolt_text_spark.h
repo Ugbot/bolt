@@ -23,8 +23,8 @@
 #include <cstring>
 
 #include "bolt/kernels/bolt_text_fn.h"
-#include "bolt/kernels/bolt_unicode_class.h"
 #include "bolt/kernels/bolt_utf8_cp.h"
+#include "bolt/unicode/bolt_unicode_props.h"
 
 namespace bolt {
 namespace kernels {
@@ -208,46 +208,49 @@ inline int64_t overlay(const char* s, uint32_t slen, const char* r, uint32_t rle
 
 // ---- mask -----------------------------------------------------------------
 
-// A 1-byte character can become 4 bytes; a 4-byte one becomes two replacements of 4.
-constexpr uint64_t mask_bound(uint32_t slen) noexcept { return static_cast<uint64_t>(slen) * 8u; }
+// Every input unit (>= 1 byte) becomes at most one 4-byte replacement.
+constexpr uint64_t mask_bound(uint32_t slen) noexcept { return static_cast<uint64_t>(slen) * 4u; }
 
 // mask(s, upper, lower, digit, other): each replacement is a code point, or kMaskKeep to
-// leave that class unchanged. Classes are Java's Character.getType UPPERCASE_LETTER / LOWERCASE_LETTER / DECIMAL_DIGIT_NUMBER,
-// applied per UTF-16 unit as Spark does: a supplementary character is two surrogate units,
-// neither of which is a letter or a digit, so it is "other" twice over; a supplementary
-// replacement character is its high surrogate alone, which encodes as '?'.
+// leave that class unchanged. Classes are Unicode 16.0.0 General_Category Lu (upper),
+// Ll (lower) and Nd (digit) from the bolt::unicode core, over all planes: a supplementary
+// code point is classified like any other and is replaced by ONE replacement character
+// (G2CHK-1362; Spark's per-UTF-16-unit behaviour is not reproduced). An ill-formed unit
+// is "other". A replacement that is not a Unicode scalar value (a surrogate, or above
+// U+10FFFF, other than kMaskKeep) is caller error: debug builds assert, release builds
+// write U+FFFD so the output stays well-formed UTF-8.
 constexpr uint32_t kMaskKeep = 0xFFFFFFFFu;
 
 inline int64_t mask(const char* s, uint32_t slen, uint32_t up, uint32_t lo, uint32_t dg,
                     uint32_t ot, char* out, uint32_t cap) noexcept {
     assert(s != nullptr || slen == 0);
     assert(out != nullptr);
-    auto put = [&](uint32_t cp, uint32_t* w) noexcept -> bool {
-        if (cp > 0xFFFFu) cp = '?';
-        if (*w + 4u > cap) return false;
-        *w += utf8::utf8_cp_encode(cp, out + *w);
-        return true;
-    };
+    namespace uc = ::bolt::unicode;
     uint32_t w = 0;
     for (uint32_t i = 0; i < slen;) {                            // bounded: slen
         uint32_t cp = 0;
         const uint32_t u = utf8::utf8_cp_decode(s, slen, i, &cp);
         uint32_t to = ot;
-        if (cp == utf8::kUtf8Invalid) to = ot;
-        else if (cp > 0xFFFFu) to = ot;
-        else if (unicode::is_upper(cp)) to = up;
-        else if (unicode::is_lower(cp)) to = lo;
-        else if (unicode::is_digit(cp)) to = dg;
+        if (cp != utf8::kUtf8Invalid) {
+            const uc::GeneralCategory gc = uc::general_category(cp);
+            if (gc == uc::GeneralCategory::Lu) to = up;
+            else if (gc == uc::GeneralCategory::Ll) to = lo;
+            else if (gc == uc::GeneralCategory::Nd) to = dg;
+        }
         if (to == kMaskKeep) {
             if (w + u > cap) return kTextOverflow;
             std::memcpy(out + w, s + i, u);
             w += u;
         } else {
-            if (!put(to, &w)) return kTextOverflow;
-            if (cp != utf8::kUtf8Invalid && cp > 0xFFFFu && !put(to, &w)) return kTextOverflow;
+            const bool scalar = to <= uc::kLastCodePoint && !(to >= 0xD800u && to <= 0xDFFFu);
+            assert(scalar);
+            if (!scalar) to = 0xFFFDu;
+            if (w + 4u > cap) return kTextOverflow;
+            w += utf8::utf8_cp_encode(to, out + w);
         }
         i += u;
     }
+    assert(w <= cap);
     return w;
 }
 

@@ -20,8 +20,8 @@
 #include "bolt/kernels/bolt_float_chars.h"
 #include "bolt/kernels/bolt_text_fn.h"
 #include "bolt/kernels/bolt_text_spark.h"
-#include "bolt/kernels/bolt_unicode_class.h"
 #include "bolt/kernels/bolt_utf8_cp.h"
+#include "bolt/unicode/bolt_unicode_props.h"
 
 namespace bolt {
 namespace kernels {
@@ -377,20 +377,6 @@ inline int64_t to_char(const NumFmt& f, const NumDigits& v, char* out, uint32_t 
 constexpr int64_t kNumMismatch = kTextInvalid;   // the input does not match the format
 
 namespace detail {
-// Java's Character.digit value of a code point that isDigit, or -1.
-inline int digit_cp_value(uint32_t cp) noexcept {
-    if (cp >= '0' && cp <= '9') return static_cast<int>(cp - '0');
-    if (cp < 0x80u) return -1;
-    uint32_t lo = 0, hi = unicode::kDigitCount;
-    for (uint32_t it = 0; it < 16u && lo < hi; ++it) {
-        const uint32_t mid = (lo + hi) >> 1;
-        if (cp < unicode::kDigit[mid].lo) hi = mid;
-        else if (cp > unicode::kDigit[mid].hi) lo = mid + 1u;
-        else return static_cast<int>((cp - unicode::kDigit[mid].lo) % 10u);
-    }
-    return -1;
-}
-
 struct Group { uint32_t min, max; };
 struct Runs {
     uint8_t  dig[96];      // all integer digits, in order
@@ -475,7 +461,9 @@ inline int64_t to_number(const NumFmt& f, const char* s, uint32_t len, bool* neg
         }
         uint32_t cp = c, u = 1;
         if (c >= 0x80u) u = utf8::utf8_cp_decode(s, e, i, &cp);
-        const int v = cp == utf8::kUtf8Invalid ? -1 : detail::digit_cp_value(cp);
+        // Decimal digit value (Nd, UnicodeData field 6) from the bolt::unicode core (UCD 16.0.0,
+        // all planes; G2CHK-1362), -1 for anything else.
+        const int v = cp == utf8::kUtf8Invalid ? -1 : static_cast<int>(::bolt::unicode::decimal_digit_value(cp));
         if (v < 0) return kNumMismatch;
         if (in_frac) {
             if (nfrac >= f.n_frac || nfrac >= sizeof(fd)) return kNumMismatch;

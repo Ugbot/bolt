@@ -295,6 +295,49 @@ class Caps(unittest.TestCase):
             t._check_caps()
 
 
+class KernelCase(unittest.TestCase):
+    """G2CHK-1362 (contract §9): byte-growth proof and has_special_casing."""
+
+    class Stub:
+        def __init__(self, upper=None, lower=None, special=None):
+            self.upper, self.lower, self.special = upper or {}, lower or {}, special or {}
+
+        def simple_upper(self, cp):
+            return self.upper.get(cp, cp)
+
+        def simple_lower(self, cp):
+            return self.lower.get(cp, cp)
+
+        def full_case(self, cp, which):
+            sp = self.special.get(cp)
+            if sp is not None and which in sp:
+                return sp[which]
+            return [self.simple_upper(cp) if which == "upper" else self.simple_lower(cp)]
+
+    def run_stub(self, stub):
+        t = object.__new__(gen.Tables)
+        t.ucd = stub
+        t._kernel_case()
+        return t.special_casing
+
+    def test_special_set_definition(self):
+        stub = self.Stub(upper={0x61: 0x41, 0x250: 0x2C6F}, lower={0x41: 0x61},
+                         special={0xDF: {"upper": [0x53, 0x53]}, 0x130: {"lower": [0x69, 0x307]},
+                                  0x1C5: {"title": [0x1C5]}})
+        self.assertEqual(self.run_stub(stub), [0xDF, 0x130, 0x3A3])   # title-only is not special
+
+    def test_growth_2_to_3_allowed_other_growth_fails(self):
+        self.run_stub(self.Stub(upper={0x250: 0x2C6F}))
+        with self.assertRaisesRegex(gen.GenError, "grows UTF-8 1 -> 2 bytes"):
+            self.run_stub(self.Stub(upper={0x61: 0xC0}))
+        with self.assertRaisesRegex(gen.GenError, "grows UTF-8 3 -> 4 bytes"):
+            self.run_stub(self.Stub(lower={0x2C00: 0x10400}))
+
+    def test_emitted_count(self):
+        header = gen.generate()[gen.OUT_HEADER]
+        self.assertIn("inline constexpr uint32_t kSpecialCasingCount = 104;", header)
+
+
 class Attribution(unittest.TestCase):
     def test_notice(self):
         notice = (ROOT / "NOTICE").read_text(encoding="utf-8")
@@ -303,6 +346,8 @@ class Attribution(unittest.TestCase):
         self.assertNotIn("No third-party source is vendored into this repository.", notice)
         for rel in gen.REQUIRED:
             self.assertIn("THIRD_PARTY/unicode/16.0.0/" + rel, notice)
+        # G2CHK-1362: no bolt Unicode data comes from DuckDB (it is a test oracle only).
+        self.assertNotRegex(notice, r"(?i)duckdb[^\n]*case|case[^\n]*duckdb")
 
     def test_licence_hash(self):
         self.assertEqual(gen.sha256(ROOT / gen.LICENSE_FILE), gen.LICENSE_SHA256)
