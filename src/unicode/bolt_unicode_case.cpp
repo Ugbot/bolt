@@ -416,7 +416,7 @@ static_assert(ascii_wb('@') == AsciiWb::kOther && ascii_wb('[') == AsciiWb::kOth
 // WB3..WB999 restricted to all-ASCII text: true when a word boundary falls
 // between s[i-1] (class p) and s[i] (class c). pp is the class of s[i-2]
 // (kOther before sot), nx that of s[i+1] (kOther at eot).
-BOLT_FORCE_INLINE bool ascii_wb_break(AsciiWb pp, AsciiWb p, AsciiWb c, AsciiWb nx) noexcept {
+constexpr bool ascii_wb_break(AsciiWb pp, AsciiWb p, AsciiWb c, AsciiWb nx) noexcept {
     using W = AsciiWb;
     if (p == W::kCR && c == W::kLF) return false;                             // WB3
     if (p == W::kCR || p == W::kLF || p == W::kNewline) return true;          // WB3a
@@ -438,24 +438,84 @@ BOLT_FORCE_INLINE bool ascii_wb_break(AsciiWb pp, AsciiWb p, AsciiWb c, AsciiWb 
     return true;                                                              // WB999
 }
 
-// Whole-input ASCII to_title: the rules above with title_ascii. Final_Sigma
+inline constexpr uint32_t kAsciiWbClasses = 11;   // AsciiWb::kOther .. kMidNum
+static_assert(static_cast<uint32_t>(AsciiWb::kMidNum) + 1 == kAsciiWbClasses, "kAsciiWbClasses: one per AsciiWb");
+
+// Byte -> word class, for the 128 ASCII bytes.
+struct AsciiWbClassTable {
+    AsciiWb v[128];
+};
+constexpr AsciiWbClassTable make_ascii_wb_class() noexcept {
+    AsciiWbClassTable t{};
+    for (uint32_t c = 0; c < 128; ++c) t.v[c] = ascii_wb(static_cast<uint8_t>(c));   // bounded: 128
+    return t;
+}
+inline constexpr AsciiWbClassTable kAsciiWbClass = make_ascii_wb_class();
+
+// Pair (p, c) -> kAsciiBreak / kAsciiKeep when ascii_wb_break(pp, p, c, nx)
+// does not depend on pp or nx, else kAsciiCtx (only WB6/7/11/12 look past
+// the pair: a letter or digit next to a Mid* class).
+inline constexpr uint8_t kAsciiBreak = 0;
+inline constexpr uint8_t kAsciiKeep = 1;
+inline constexpr uint8_t kAsciiCtx = 2;
+struct AsciiWbPairTable {
+    uint8_t v[kAsciiWbClasses * kAsciiWbClasses];
+};
+constexpr AsciiWbPairTable make_ascii_wb_pair() noexcept {
+    using W = AsciiWb;
+    AsciiWbPairTable t{};
+    for (uint32_t pi = 0; pi < kAsciiWbClasses; ++pi) {     // bounded: 11
+        for (uint32_t ci = 0; ci < kAsciiWbClasses; ++ci) { // bounded: 11
+            const W p = static_cast<W>(pi);
+            const W c = static_cast<W>(ci);
+            const bool p_mid_l = p == W::kMidLetter || p == W::kMidNumLetQ;
+            const bool c_mid_l = c == W::kMidLetter || c == W::kMidNumLetQ;
+            const bool p_mid_n = p == W::kMidNum || p == W::kMidNumLetQ;
+            const bool c_mid_n = c == W::kMidNum || c == W::kMidNumLetQ;
+            const bool ctx = (p == W::kLetter && c_mid_l) || (p_mid_l && c == W::kLetter) ||
+                             (p == W::kNumeric && c_mid_n) || (p_mid_n && c == W::kNumeric);
+            t.v[pi * kAsciiWbClasses + ci] =
+                ctx ? kAsciiCtx : (ascii_wb_break(W::kOther, p, c, W::kOther) ? kAsciiBreak : kAsciiKeep);
+        }
+    }
+    return t;
+}
+inline constexpr AsciiWbPairTable kAsciiWbPair = make_ascii_wb_pair();
+static_assert(kAsciiWbPair.v[static_cast<uint32_t>(AsciiWb::kLetter) * kAsciiWbClasses +
+                             static_cast<uint32_t>(AsciiWb::kLetter)] == kAsciiKeep &&
+                  kAsciiWbPair.v[static_cast<uint32_t>(AsciiWb::kLetter) * kAsciiWbClasses +
+                                 static_cast<uint32_t>(AsciiWb::kWSeg)] == kAsciiBreak,
+              "kAsciiWbPair: letter-letter keeps, letter-space breaks");
+
+// Whole-input ASCII to_title: the rules above with the title_ascii mapping,
+// branch-free except for the rare WB6/7/11/12 context pairs. Final_Sigma
 // cannot apply and every byte maps to one byte, so the output is len bytes.
 int64_t title_ascii_all(const char* BOLT_RESTRICT s, uint32_t len, char* BOLT_RESTRICT dst, uint32_t cap) noexcept {
     assert(s != nullptr || len == 0);
     if (dst == nullptr && cap == 0) return len;
     if (cap < len) return kUnicodeOverflow;
     assert(dst != nullptr || len == 0);
+    const uint8_t* BOLT_RESTRICT u = reinterpret_cast<const uint8_t*>(s);
     AsciiWb pp = AsciiWb::kOther;
     AsciiWb p = AsciiWb::kOther;
-    AsciiWb c = len > 0 ? ascii_wb(static_cast<uint8_t>(s[0])) : AsciiWb::kOther;
     bool seen = false;
     for (uint32_t i = 0; i < len; ++i) {   // bounded: len
-        const AsciiWb nx = i + 1 < len ? ascii_wb(static_cast<uint8_t>(s[i + 1])) : AsciiWb::kOther;
-        if (i > 0 && ascii_wb_break(pp, p, c, nx)) seen = false;
-        dst[i] = title_ascii(static_cast<uint8_t>(s[i]), &seen);
+        const uint8_t ch = u[i];
+        assert(ch < 0x80u);
+        const AsciiWb c = kAsciiWbClass.v[ch];
+        const uint8_t r = kAsciiWbPair.v[static_cast<uint32_t>(p) * kAsciiWbClasses + static_cast<uint32_t>(c)];
+        bool brk = r == kAsciiBreak;
+        if (r == kAsciiCtx) {
+            const AsciiWb nx = i + 1 < len ? kAsciiWbClass.v[u[i + 1]] : AsciiWb::kOther;
+            brk = ascii_wb_break(pp, p, c, nx);
+        }
+        seen = seen && !brk;   // at i == 0 seen is already false (sot)
+        const bool letter = static_cast<uint8_t>((ch | 0x20u) - 'a') < 26u;
+        const uint8_t m = letter ? 0x20u : 0u;
+        dst[i] = static_cast<char>((ch & static_cast<uint8_t>(~m)) | (seen ? m : 0u));
+        seen = seen || letter;
         pp = p;
         p = c;
-        c = nx;
     }
     return len;
 }
