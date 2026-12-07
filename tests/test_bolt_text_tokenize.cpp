@@ -60,7 +60,8 @@ struct Tok {
 
 std::ostream& operator<<(std::ostream& os, const Tok& t) {
     os << "{\"";
-    for (unsigned char c : t.text) {
+    for (char ch : t.text) {
+        const auto c = static_cast<unsigned char>(ch);
         if (c >= 0x20 && c < 0x7F) os << c;
         else os << "\\x" << std::hex << static_cast<int>(c) << std::dec;
     }
@@ -507,7 +508,11 @@ TEST(TextTokenize, WordBreakTestB_TailoredSegmentsOnUntouchedLines) {
             EXPECT_EQ(got, reference(c.text, opts(f))) << "line " << c.line;
         }
     }
-    EXPECT_GT(used, 1000u);
+    // UCD 16.0.0 WordBreakTest.txt: 1,826 cases, 609 of them hold no
+    // MidLetter/MidNum/MidNumLet/Single_Quote code point (counted independently
+    // from WordBreakProperty.txt). Exact, so a reader regression that skips
+    // lines cannot pass silently; a UCD bump updates this number.
+    EXPECT_EQ(used, 609u);
 }
 
 TEST(TextTokenize, WordBreakTestC_RemappedClassesHandTable) {
