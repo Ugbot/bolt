@@ -2612,6 +2612,13 @@ target_link_libraries(test_bolt_text_search
 bolt_apply_hardening(test_bolt_text_search)
 add_test(NAME test_bolt_text_search COMMAND test_bolt_text_search)
 
+# Per-page word filter: algorithm-tag dispatch, v1 never skips on a non-ASCII word (G2CHK-1353).
+add_executable(test_bolt_text_bloom test_bolt_text_bloom.cpp)
+target_link_libraries(test_bolt_text_bloom
+    PRIVATE bolt::bolt GTest::gtest GTest::gtest_main)
+bolt_apply_hardening(test_bolt_text_bloom)
+add_test(NAME test_bolt_text_bloom COMMAND test_bolt_text_bloom)
+
 add_executable(test_bolt_regex_re2 test_bolt_regex_re2.cpp)
 target_link_libraries(test_bolt_regex_re2
     PRIVATE bolt::bolt GTest::gtest GTest::gtest_main)
