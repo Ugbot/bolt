@@ -365,4 +365,32 @@ TEST(Utf8Cp, AsciiCheckAndAdvance) {
     EXPECT_EQ(ku::utf8_unit_back(s.data(), 0, 38), 36u);
 }
 
+// G2CHK-1370: utf8_unit_start_before walks back over exactly the boundaries
+// utf8_unit_len walks forward over, on any bytes (ASCII, leads, stray
+// continuations), from any forward boundary as floor.
+TEST(Utf8Cp, UnitStartBeforeInvertsForwardUnits) {
+    EXPECT_EQ(ku::utf8_unit_start_before("A\x80", 0, 2), 1u);   // the stray byte is its own unit
+    EXPECT_EQ(ku::utf8_unit_back("A\x80", 0, 2), 0u);           // utf8_unit_back merges it back
+    EXPECT_EQ(ku::utf8_unit_start_before("\x80\x80", 0, 2), 0u);
+    EXPECT_EQ(ku::utf8_unit_start_before("\xC3\xA9\x80", 0, 3), 0u);
+    const uint8_t alpha[] = {0x41, 0x80, 0xBF, 0xC3, 0xE2, 0xF0, 0xFF};
+    uint32_t seed = 12345u;
+    for (uint32_t trial = 0; trial < 20000u; ++trial) {
+        char buf[12];
+        const uint32_t len = 1u + trial % 12u;
+        for (uint32_t i = 0; i < len; ++i) {
+            seed = seed * 1103515245u + 12345u;
+            buf[i] = static_cast<char>(alpha[(seed >> 16) % sizeof alpha]);
+        }
+        std::vector<uint32_t> bounds{0};
+        while (bounds.back() < len) bounds.push_back(bounds.back() + ku::utf8_unit_len(buf, len, bounds.back()));
+        for (size_t f = 0; f + 1 < bounds.size(); ++f) {
+            for (size_t i = bounds.size() - 1; i > f; --i) {
+                ASSERT_EQ(ku::utf8_unit_start_before(buf, bounds[f], bounds[i]), bounds[i - 1])
+                    << "trial " << trial << " floor " << bounds[f] << " pos " << bounds[i];
+            }
+        }
+    }
+}
+
 }  // namespace

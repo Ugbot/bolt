@@ -66,7 +66,9 @@ BOLT_FORCE_INLINE uint32_t utf8_unit_len(const char* BOLT_RESTRICT p,
 }
 
 // Byte offset of the unit start before `pos` (pos > floor). Mirrors
-// utf8_unit_len so forward and backward stepping visit the same boundaries.
+// utf8_unit_len so forward and backward stepping visit the same boundaries,
+// except that continuation bytes after an ASCII byte merge back into it here;
+// utf8_unit_start_before is the exact inverse.
 BOLT_FORCE_INLINE uint32_t utf8_unit_back(const char* BOLT_RESTRICT p,
                                           uint32_t floor, uint32_t pos) noexcept {
     assert(p != nullptr);
@@ -74,6 +76,22 @@ BOLT_FORCE_INLINE uint32_t utf8_unit_back(const char* BOLT_RESTRICT p,
     uint32_t k = pos - 1u;
     while (k > floor && utf8_is_cont(static_cast<uint8_t>(p[k]))) --k;
     return k;
+}
+
+// Exact inverse of forward stepping: the start of the unit that ends at `pos`,
+// where `floor` and `pos` (pos > floor) are both boundaries of the forward
+// partition. Unlike utf8_unit_back it honours the ASCII rule of
+// utf8_unit_len: an ASCII byte is a one-byte unit, so continuation bytes after
+// it form their own (invalid) unit instead of merging back into it
+// ("A\x80" is the units "A" and "\x80"). Bounded by pos - floor.
+BOLT_FORCE_INLINE uint32_t utf8_unit_start_before(const char* BOLT_RESTRICT p,
+                                                  uint32_t floor, uint32_t pos) noexcept {
+    assert(p != nullptr);
+    assert(pos > floor);
+    const uint32_t k = utf8_unit_back(p, floor, pos);
+    const uint32_t start = (static_cast<uint8_t>(p[k]) < 0x80u && k + 1u < pos) ? k + 1u : k;
+    assert(start >= floor && start < pos);
+    return start;
 }
 
 // Byte offset reached by advancing `n` units from byte offset `pos`,

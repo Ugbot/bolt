@@ -338,6 +338,56 @@ class KernelCase(unittest.TestCase):
         self.assertIn("inline constexpr uint32_t kSpecialCasingCount = 104;", header)
 
 
+class PySpace(unittest.TestCase):
+    """G2CHK-1370: Python str.isspace() set, CPython's rule over the pinned UnicodeData.txt."""
+
+    def run_stub(self, gc, bidi):
+        class Stub:
+            pass
+        u = Stub()
+        u.enums = {"GeneralCategory": gen.EnumSpec("GeneralCategory", gen.ENUMS["GeneralCategory"][1],
+                                                   [(m, m) for m in gen.ENUMS["GeneralCategory"][1]])}
+        cn = u.enums["GeneralCategory"].canon("Cn", "t")
+        u.gc = [cn] * gen.NCP
+        u.bidi = [""] * gen.NCP
+        for cp, v in gc.items():
+            u.gc[cp] = u.enums["GeneralCategory"].canon(v, "t")
+        for cp, v in bidi.items():
+            u.bidi[cp] = v
+        t = object.__new__(gen.Tables)
+        t.ucd = u
+        t._py_space()
+        return t.py_space
+
+    def test_rule(self):
+        got = self.run_stub({0x9: "Cc", 0x20: "Zs", 0x1C: "Cc", 0x41: "Lu", 0x1680: "Zs", 0x200B: "Cf"},
+                            {0x9: "S", 0x20: "WS", 0x1C: "B", 0x41: "L", 0x1680: "WS", 0x200B: "BN"})
+        self.assertEqual(got, [0x9, 0x1C, 0x20, 0x1680])
+
+    def test_unlisted_space_fails(self):
+        with self.assertRaisesRegex(gen.GenError, "listed scalar value"):
+            self.run_stub({0x9: "Cc", 0x20: "Zs", 0xE000: "Zs"}, {0x9: "S", 0x20: "WS"})
+
+    def test_bidi_field_and_ranges(self):
+        row = "%s;%s;Lo;0;%s;;;;;N;;;;;\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "UnicodeData.txt"
+            p.write_text(row % ("0020", "SPACE", "WS") + row % ("3400", "<X, First>", "L") +
+                         row % ("3402", "<X, Last>", "L"), encoding="utf-8")
+            bidi = gen.unicode_data(p)[-1]
+        self.assertEqual(bidi[0x20], "WS")
+        self.assertEqual(bidi[0x3400:0x3404], ["L", "L", "L", ""])
+
+    def test_emitted_set(self):
+        header = (ROOT / gen.OUT_HEADER).read_text(encoding="utf-8")   # current: see Outputs
+        self.assertIn("inline constexpr uint32_t kPySpaceCount = 29;", header)
+        body = header.split("kPySpace[kPySpaceCount] = {", 1)[1].split("};", 1)[0]
+        cps = [int(x, 16) for x in re.findall(r"0x[0-9A-F]+", body)]
+        want = [0x9, 0xA, 0xB, 0xC, 0xD, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x85, 0xA0, 0x1680] + \
+            list(range(0x2000, 0x200B)) + [0x2028, 0x2029, 0x202F, 0x205F, 0x3000]
+        self.assertEqual(cps, want)
+
+
 class Attribution(unittest.TestCase):
     def test_notice(self):
         notice = (ROOT / "NOTICE").read_text(encoding="utf-8")

@@ -448,7 +448,7 @@ The earlier `caseless_scratch_bound` and the scratch-taking `caseless_equal_nf` 
   - Deleted: `bolt_unicode_class.h` and `tools/GenUnicodeClass.java`.
   - The test expectations in `test_bolt_text_spark.cpp` are updated, and the changed code points are listed (Unicode 15 → 16, BMP → all planes).
   - Chukonu callers built against the branch must pass.
-- **Not touched by this epic:** `bolt_utf8_pycase*.h` and `tools/gen_pycase_tables.py` (CPython 3.13, Unicode 15.1, used by `bolt_pystr.h`). See the open questions.
+- **pycase is removed (G2CHK-1370, owner decision 2026-12-07).** The CPython-derived tables (`bolt_utf8_pycase_tables.h`, Unicode 15.1) and their generator `tools/gen_pycase_tables.py` are deleted; bolt main was tagged `before-removal/2026-12-07/pycase` first. Python's *rules* stay, on the core's UCD 16.0.0 *data*: `utf8_case_map_python` (same name, signature, `utf8_pycase_bound = 6*len` and invalid-unit copy-through) applies `full_upper` / `full_lower` and, in lower() only, Final_Sigma for U+03A3 as CPython's `handle_capital_sigma` evaluates it (skip Case_Ignorable, then test Cased). `py_isspace` / `py_strip` in `bolt_pystr.h` read `bolt::unicode::kPySpace`, which `gen_unicode.py` derives from UnicodeData.txt with CPython's rule (Bidi_Class WS, B or S, or gc Zs; 29 code points in 16.0.0). Answers follow `bolt::unicode::kUnicodeVersion` (16.0.0); against a Unicode 15.1 interpreter they differ only through Unicode 16.0 changes (54 case mappings, 200 Final_Sigma context code points, no whitespace change), listed in the G2CHK-1370 commit.
 
 ## 10. Search tokenizer (G2CHK-1351, include/bolt/kernels/bolt_text_tokenize.h, namespace bolt::kernels::text)
 
@@ -734,7 +734,7 @@ No issue was rejected.
 
 ## Appendix B: open questions (for the owner)
 
-1. Should `bolt_utf8_pycase*.h` (CPython 3.13 / Unicode 15.1, used by `bolt_pystr.h`) move onto the core in a follow-up ticket? It is kept out of this epic.
+1. ~~Should the CPython-derived pycase tables move onto the core?~~ Resolved 2026-12-07 (owner): pycase is removed and Python str.lower/upper/isspace/strip run on the core (G2CHK-1370, §9).
 2. Should a Windows run be mandatory before landing even when no Windows host is free? This contract says yes: the lander waits.
 3. `TokenizerOptions` defaults (`kFull` fold, no norm, `max_token_bytes` 255): should the Bloom consumer (1353) fix `max_token_bytes = kBloomWordMaxBytes` = 64 as part of its tag-2 definition?
 

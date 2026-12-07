@@ -20,7 +20,7 @@ inline constexpr char     kUnicodeVersion[] = "16.0.0";
 inline constexpr uint32_t kUnicodeVersionMajor = 16;
 inline constexpr uint32_t kUnicodeVersionMinor = 0;
 inline constexpr uint32_t kUnicodeVersionUpdate = 0;
-inline constexpr uint32_t kUnicodeTableVersion = 1;   // bumped on layout/derivation change
+inline constexpr uint32_t kUnicodeTableVersion = 2;   // bumped on layout/derivation change
 inline constexpr char     kUnicodeManifestSha256[] = "c9578633c44e74a2ca66a8379c2ee07dd936a8bae172e0b4a1c9f8237a293263";
 inline constexpr uint32_t kLastCodePoint = 0x10FFFF;
 inline constexpr uint32_t kReplacementChar = 0xFFFD;
@@ -446,6 +446,7 @@ inline constexpr uint32_t kCaseRecordCount = 286;
 inline constexpr uint32_t kCasePoolSize = 535;
 inline constexpr uint32_t kFoldTurkicCount = 2;
 inline constexpr uint32_t kSpecialCasingCount = 104;   // code points has_special_casing() accepts
+inline constexpr uint32_t kPySpaceCount = 29;   // Python str.isspace() code points
 inline constexpr uint32_t kDecompStage2Parts = 1;
 inline constexpr uint32_t kDecompRecordCount = 3805;
 inline constexpr uint32_t kDecompPoolSize = 6764;
@@ -475,6 +476,15 @@ extern const ScxRange kScxRanges[kScxRangeCount];
 extern const uint8_t kScxPool[kScxPoolSize];
 extern const char* const kScriptNames[kScriptCount];   // PropertyValueAliases long names
 extern const char* const kScriptCodes[kScriptCount];   // ISO 15924 codes
+
+// Python str.isspace(), ascending (G2CHK-1370): UnicodeData Bidi_Class WS/B/S or gc Zs,
+// CPython's makeunicodedata rule over this UCD version. bolt_pystr.h py_isspace reads it.
+inline constexpr uint32_t kPySpace[kPySpaceCount] = {
+    0x0009, 0x000A, 0x000B, 0x000C, 0x000D, 0x001C, 0x001D, 0x001E,
+    0x001F, 0x0020, 0x0085, 0x00A0, 0x1680, 0x2000, 0x2001, 0x2002,
+    0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A,
+    0x2028, 0x2029, 0x202F, 0x205F, 0x3000,
+};
 
 // ---- proofs: every data-derived bound against its cap (bolt_unicode_limits.h) ----
 static_assert(kLongestDecompositionCp <= kNfDecompCp, "kLongestDecompositionCp <= kNfDecompCp");

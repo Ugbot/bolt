@@ -3016,7 +3016,8 @@ set_tests_properties(bolt_unicode_gen_check bolt_unicode_gen_selftest PROPERTIES
 
 # Official UCD files are read at run time from the pinned, checked-in copies.
 foreach(_bolt_ut IN ITEMS test_bolt_unicode_props test_bolt_unicode_segment test_bolt_unicode_normalize
-                          test_bolt_unicode_case test_bolt_unicode_fuzz test_bolt_text_tokenize)
+                          test_bolt_unicode_case test_bolt_unicode_fuzz test_bolt_text_tokenize
+                          test_bolt_pystr)
     add_executable(${_bolt_ut} ${_bolt_ut}.cpp)
     target_link_libraries(${_bolt_ut} PRIVATE bolt::kernels bolt::unicode GTest::gtest_main)
     target_compile_definitions(${_bolt_ut} PRIVATE
@@ -3036,6 +3037,18 @@ target_compile_definitions(test_bolt_unicode_duckdb_oracle PRIVATE
 bolt_apply_hardening(test_bolt_unicode_duckdb_oracle)
 add_test(NAME test_bolt_unicode_duckdb_oracle COMMAND test_bolt_unicode_duckdb_oracle)
 set_tests_properties(test_bolt_unicode_duckdb_oracle PROPERTIES LABELS unicode)
+
+# G2CHK-1370: CPython 3.14 (Unicode 16.0.0) is the oracle for the Python str
+# kernels (utf8_case_map_python, py_isspace), from the checked-in dump
+# tools/gen_unicode_cpython_oracle.py writes. No expected-diff list: every
+# answer must match.
+add_executable(test_bolt_unicode_cpython_oracle test_bolt_unicode_cpython_oracle.cpp)
+target_link_libraries(test_bolt_unicode_cpython_oracle PRIVATE bolt::kernels bolt::unicode GTest::gtest_main)
+target_compile_definitions(test_bolt_unicode_cpython_oracle PRIVATE
+    BOLT_ORACLE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/oracle")
+bolt_apply_hardening(test_bolt_unicode_cpython_oracle)
+add_test(NAME test_bolt_unicode_cpython_oracle COMMAND test_bolt_unicode_cpython_oracle)
+set_tests_properties(test_bolt_unicode_cpython_oracle PROPERTIES LABELS unicode)
 
 # Header check: every bolt/unicode header compiles on its own (one TU each,
 # globbed, so headers added later are covered), plus both include orders of

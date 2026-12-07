@@ -5,6 +5,9 @@
 // to_title (D139) and caseless_equal_nf (D145/D146). The ASCII rows
 // put to_upper / to_lower beside today's kernels::utf8::utf8_case_map (the
 // regression reference, contract §12). Output goes to a case_bound buffer.
+// The pycase rows time Python str.upper / str.lower (utf8_case_map_python,
+// G2CHK-1370) on the same buffers, so changes to the core's case lookup show
+// up for the Python path too.
 
 #include <chrono>
 #include <cstdint>
@@ -13,6 +16,7 @@
 
 #include "bolt/kernels/bolt_text_fn.h"
 #include "bolt/kernels/bolt_utf8_cp.h"
+#include "bolt/kernels/bolt_utf8_pycase.h"
 #include "bolt/unicode/bolt_unicode.h"
 
 namespace {
@@ -28,6 +32,7 @@ char g_mixed[kBufBytes];
 char g_out[kBufBytes * kCaseExpansion];
 char g_upper[kBufBytes * kCaseExpansion];
 char g_ascii_lower[kBufBytes];
+char g_py[kBufBytes * 6u];   // utf8_pycase_bound(kBufBytes)
 char g_polish[kBufBytes];
 char g_polish_upper[kBufBytes * kCaseExpansion];
 uint32_t g_bounds[kBufBytes + 1];
@@ -84,6 +89,12 @@ int main() {
     });
     run_bytes("ascii  unicode::to_lower full", g_ascii, kBufBytes,
               [](const char* s, uint32_t n) { return to_lower(s, n, g_out, kOut); });
+    run_bytes("ascii  pycase utf8_case_map_python upper", g_ascii, kBufBytes, [](const char* s, uint32_t n) {
+        return bolt::kernels::utf8::utf8_case_map_python(s, n, true, g_py);
+    });
+    run_bytes("ascii  pycase utf8_case_map_python lower", g_ascii, kBufBytes, [](const char* s, uint32_t n) {
+        return bolt::kernels::utf8::utf8_case_map_python(s, n, false, g_py);
+    });
     run_bytes("ascii  unicode::case_fold full", g_ascii, kBufBytes,
               [](const char* s, uint32_t n) { return case_fold(s, n, g_out, kOut); });
     // Against a lower-cased copy: never byte-equal, so the fold stream runs
@@ -116,6 +127,12 @@ int main() {
     });
     run_bytes("mixed  unicode::to_lower full (Final_Sigma)", g_mixed, mixed,
               [](const char* s, uint32_t n) { return to_lower(s, n, g_out, kOut); });
+    run_bytes("mixed  pycase utf8_case_map_python upper", g_mixed, mixed, [](const char* s, uint32_t n) {
+        return bolt::kernels::utf8::utf8_case_map_python(s, n, true, g_py);
+    });
+    run_bytes("mixed  pycase utf8_case_map_python lower", g_mixed, mixed, [](const char* s, uint32_t n) {
+        return bolt::kernels::utf8::utf8_case_map_python(s, n, false, g_py);
+    });
     run_bytes("mixed  unicode::case_fold full", g_mixed, mixed,
               [](const char* s, uint32_t n) { return case_fold(s, n, g_out, kOut); });
     run_bytes("mixed  unicode::case_fold simple turkic", g_mixed, mixed, [](const char* s, uint32_t n) {
