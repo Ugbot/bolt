@@ -1132,6 +1132,23 @@ endif()
 if(BOLT_PREFER_STATIC_DEPS)
     set(OPENSSL_USE_STATIC_LIBS TRUE)
 endif()
+# A build tree outlives the OpenSSL it was configured against: Homebrew keeps
+# only the newest keg, so an upgrade (openssl@4 4.0.3 -> 4.1.0) deletes the
+# Cellar path FindOpenSSL cached. FindOpenSSL trusts its cached variables, so
+# OpenSSL_FOUND stays TRUE, but it creates OpenSSL::SSL / OpenSSL::Crypto only
+# when the library file EXISTS, and every link site below then fails with
+# "target was not found". That refused the G2CHK-1350 marbledb pin bump on a
+# landing clone. Drop a cached path that is gone so the search runs again.
+foreach(_bolt_ossl_var OPENSSL_INCLUDE_DIR OPENSSL_CRYPTO_LIBRARY OPENSSL_SSL_LIBRARY)
+    if(DEFINED CACHE{${_bolt_ossl_var}} AND NOT "$CACHE{${_bolt_ossl_var}}" STREQUAL ""
+       AND NOT "$CACHE{${_bolt_ossl_var}}" MATCHES "-NOTFOUND$"
+       AND NOT EXISTS "$CACHE{${_bolt_ossl_var}}")
+        message(STATUS "bolt: cached ${_bolt_ossl_var}=$CACHE{${_bolt_ossl_var}} "
+                       "no longer exists; searching for OpenSSL again")
+        unset(${_bolt_ossl_var} CACHE)
+    endif()
+endforeach()
+unset(_bolt_ossl_var)
 find_package(OpenSSL 3.0 QUIET)
 # Report what was RESOLVED, not what was requested. Saying "STATIC" merely
 # because the preference is on is a lie whenever only a .so exists (EPEL's
