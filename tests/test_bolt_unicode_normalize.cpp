@@ -623,6 +623,60 @@ TEST(UnicodeNormalize, ResumptionAfterEarlyDecomposedChar) {
     EXPECT_TRUE(nf_is_normalized(NormForm::kNFD, in.data(), static_cast<uint32_t>(in.size())));
 }
 
+// The ASCII fast path hands over at the word holding the first non-ASCII
+// byte and restarts at the ASCII byte before it, which may compose with what
+// follows ('e' + U+0301). Positions cover the first 32-byte block, the short
+// tail (overlapping 4/8-byte loads), the 4 KiB check points and beyond, with
+// the output buffer at nf_bound (the copy-prefix path) and at the exact size.
+TEST(UnicodeNormalize, AsciiPrefixHandover) {
+    const uint32_t lens[] = {1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 4095, 4096, 4097, 4127,
+                             4128, 4129, 8191, 8192, 8200, 9000};
+    const std::string tails[] = {"e\xCC\x81", "\xC3\xA9", "\xCC\x81", "\x80", "\xC5\x82"};
+    uint32_t failures = 0;
+    for (uint32_t L : lens) {
+        for (uint32_t at = 0; at <= L; at += (L < 70 ? 1 : (at + 40 < L && at > 40 ? (L - 80) / 7 + 1 : 1))) {
+            for (const std::string& t : tails) {
+                std::string in(L, 'x');
+                in.insert(at, t);
+                const uint32_t len = static_cast<uint32_t>(in.size());
+                for (int fi = 0; fi < 4; ++fi) {
+                    // Reference: the ASCII prefix is inert, so normalise the rest
+                    // from the last ASCII byte and prepend.
+                    const uint32_t cut = at == 0 ? 0 : at - 1;
+                    const std::string want = in.substr(0, cut) + nf(kForms[fi], in.substr(cut));
+                    const uint64_t bound = nf_bound(kForms[fi], len);
+                    std::string out(static_cast<size_t>(bound) + 8, '\xAA');
+                    const int64_t w = nf_normalize(kForms[fi], in.data(), len, &out[0], static_cast<uint32_t>(bound));
+                    const bool ok = w >= 0 && out.substr(0, static_cast<size_t>(w)) == want &&
+                                    out.substr(static_cast<size_t>(bound)) == std::string(8, '\xAA') &&
+                                    nf(kForms[fi], in) == want;
+                    if (!ok && ++failures <= 5) {
+                        ADD_FAILURE() << kFormNames[fi] << " L=" << L << " at=" << at << " tail " << hexs(t);
+                    }
+                }
+            }
+        }
+    }
+    EXPECT_EQ(failures, 0u);
+}
+
+// The cp-level decoders in bolt_unicode_normalize.h (detail) read the same
+// record bits as the props.h accessors, on every code point.
+TEST(UnicodeNormalize, RecordDecodersMatchProps) {
+    uint32_t failures = 0;
+    for (uint32_t cp = 0; cp < kN; ++cp) {
+        const CharProps& p = props(cp);
+        const bool ok = detail::nf_record_qc(p, NormForm::kNFC) == nfc_qc(cp) &&
+                        detail::nf_record_qc(p, NormForm::kNFD) == nfd_qc(cp) &&
+                        detail::nf_record_qc(p, NormForm::kNFKC) == nfkc_qc(cp) &&
+                        detail::nf_record_qc(p, NormForm::kNFKD) == nfkd_qc(cp) &&
+                        detail::nf_record_lead_ns(p) == nfkd_leading_nonstarters(cp) &&
+                        detail::nf_record_trail_ns(p) == nfkd_trailing_nonstarters(cp);
+        if (!ok && ++failures <= 20) ADD_FAILURE() << "record decoders U+" << std::hex << cp;
+    }
+    EXPECT_EQ(failures, 0u);
+}
+
 // detail::nf_decompose_ordered (shared with caseless_equal_nf, G2CHK-1361)
 // agrees with nf_normalize NFD / NFKD on stream-safe code point sequences.
 TEST(UnicodeNormalize, DecomposeOrderedMatchesNormalize) {

@@ -87,8 +87,7 @@ BOLT_FORCE_INLINE bool form_compat(NormForm f) noexcept { return f == NormForm::
 BOLT_FORCE_INLINE bool form_compose(NormForm f) noexcept { return f == NormForm::kNFC || f == NormForm::kNFKC; }
 
 BOLT_FORCE_INLINE QcValue form_qc(NormForm f, const CharProps& p) noexcept {
-    assert(static_cast<uint32_t>(f) <= static_cast<uint32_t>(NormForm::kNFKD));
-    return quick_check_value(p, static_cast<uint32_t>(f));
+    return detail::nf_record_qc(p, f);
 }
 
 // A restart point: a code point with ccc 0 and QC Yes for the form. Nothing
@@ -303,9 +302,14 @@ Scan qc_scan(NormForm f, const char* BOLT_RESTRICT s, uint32_t len, uint32_t sta
 // ---------------------------------------------------------------------------
 
 // Backoff for resumptions that gain little (dense decomposed text): the next
-// resumption waits this many bytes past the stop, doubling up to
-// kNfResumeBackoffMax (bolt_unicode_limits.h).
+// resumption waits this many bytes past the stop, starting at kResumeMinGain
+// and doubling up to kResumeBackoffCeiling. Private tuning, not data-derived
+// and not a capacity (it sizes no buffer and bounds no loop; it only delays a
+// retry of the quick-check scan), so it lives here rather than in
+// bolt_unicode_limits.h (G2CHK-1360 review, contract §11 ownership).
 constexpr uint32_t kResumeMinGain = 32;
+constexpr uint32_t kResumeBackoffCeiling = 4096;
+static_assert(kResumeMinGain <= kResumeBackoffCeiling, "backoff starts below its ceiling");
 
 int64_t nf_run(NormForm f, const char* BOLT_RESTRICT s, uint32_t len, uint32_t start, uint32_t ss,
                uint32_t resume_from, InvalidUtf8 inv, NfOverlong ol, Sink* BOLT_RESTRICT k) noexcept {
@@ -322,11 +326,14 @@ int64_t nf_run(NormForm f, const char* BOLT_RESTRICT s, uint32_t len, uint32_t s
     for (uint32_t guard = start; guard < len && pos < len; ++guard) {   // bounded: each step consumes >= 1 byte
         uint32_t c0 = static_cast<uint8_t>(s[pos]);
         bool resume = false;
+        bool have_d = false;   // d already holds the decode of s[pos]
+        Decoded d{};
         if (pos >= resume_from) {
             resume = c0 < 0x80u;   // ASCII: ccc 0, QC Yes in every form
             if (!resume) {
-                const Decoded d0 = utf8_decode(s, len, pos);
-                resume = d0.ok && restart_point(f, props(d0.cp));
+                d = utf8_decode(s, len, pos);
+                have_d = true;
+                resume = d.ok && restart_point(f, props(d.cp));
             }
         }
         if (resume) {
@@ -338,11 +345,15 @@ int64_t nf_run(NormForm f, const char* BOLT_RESTRICT s, uint32_t len, uint32_t s
             if (!sink_put(k, s + pos, sc.restart - pos)) return kUnicodeOverflow;
             const uint32_t gain = sc.restart - pos;
             backoff = gain >= kResumeMinGain ? 0 : (backoff == 0 ? kResumeMinGain : backoff * 2u);
-            if (backoff > kNfResumeBackoffMax) backoff = kNfResumeBackoffMax;
-            resume_from = sc.stop + 1u + backoff;   // > sc.restart: no second scan at the restart
+            if (backoff > kResumeBackoffCeiling) backoff = kResumeBackoffCeiling;
+            // > sc.restart: no second scan at the restart. Saturated at len:
+            // stop + 1 + backoff can exceed UINT32_MAX for a ~4 GiB input.
+            const uint64_t next = uint64_t(sc.stop) + 1u + backoff;
+            resume_from = next > len ? len : static_cast<uint32_t>(next);
             pos = sc.restart;
             ss = sc.ss;
             c0 = static_cast<uint8_t>(s[pos]);
+            have_d = false;
         }
         bool ok;
         if (c0 < 0x80u) {
@@ -350,7 +361,8 @@ int64_t nf_run(NormForm f, const char* BOLT_RESTRICT s, uint32_t len, uint32_t s
             ok = buf_push(&b, c0);
             ++pos;
         } else {
-            const Decoded d = utf8_decode(s, len, pos);
+            if (!have_d) d = utf8_decode(s, len, pos);
+            assert(d.len >= 1 && pos + d.len <= len);
             if (!d.ok) {
                 if (inv == InvalidUtf8::kReject) return kUnicodeInvalid;
                 ss = 0;   // U+FFFD: a starter with no decomposition
@@ -371,26 +383,88 @@ int64_t nf_run(NormForm f, const char* BOLT_RESTRICT s, uint32_t len, uint32_t s
     return buf_flush(&b) ? 0 : kUnicodeOverflow;
 }
 
-// ASCII fast path, one pass: copies s to dst while OR-reducing the bytes.
-// Returns true iff s is all ASCII (dst then holds the copy; otherwise its
-// contents are scratch that the slow path overwrites).
-bool copy_if_ascii(const char* BOLT_RESTRICT s, uint32_t len, char* BOLT_RESTRICT dst) noexcept {
+BOLT_FORCE_INLINE uint64_t load8(const char* BOLT_RESTRICT p) noexcept {
+    uint64_t w;
+    memcpy(&w, p, 8);
+    return w;
+}
+
+constexpr uint64_t kHighBits = 0x8080808080808080ull;
+
+// Offset of the first 8-byte word at or after from (stepping by 8) that holds
+// a byte >= 0x80, or of the first such byte in a final partial word; len if
+// none. Every byte before the result is ASCII.
+uint32_t first_non_ascii_word(const char* BOLT_RESTRICT s, uint32_t len, uint32_t from) noexcept {
+    assert(s != nullptr && from <= len);
+    uint32_t i = from;
+    for (; i + 8u <= len; i += 8u) {   // bounded: (len - from) / 8 iterations
+        if ((load8(s + i) & kHighBits) != 0) return i;
+    }
+    for (; i < len; ++i) {   // bounded: < 8 iterations
+        if (static_cast<uint8_t>(s[i]) >= 0x80u) return i;
+    }
+    return len;
+}
+
+// Copies p[0..n) to d, n < 32, with word loads and stores (overlapping at the
+// end, so no libc call for short column values), and returns the OR of the
+// bytes; only the 0x80 bit of each byte lane is meaningful.
+BOLT_FORCE_INLINE uint64_t copy_or_short(const char* BOLT_RESTRICT p, uint32_t n, char* BOLT_RESTRICT d) noexcept {
+    assert(n < 32u && (p != nullptr || n == 0) && (d != nullptr || n == 0));
+    if (n >= 8u) {
+        const uint64_t last = load8(p + n - 8u);
+        uint64_t acc = last;
+        for (uint32_t j = 0; j + 8u <= n; j += 8u) {   // bounded: < 4 iterations
+            const uint64_t w = load8(p + j);
+            memcpy(d + j, &w, 8);
+            acc |= w;
+        }
+        memcpy(d + n - 8u, &last, 8);
+        return acc;
+    }
+    if (n >= 4u) {
+        uint32_t a, b;
+        memcpy(&a, p, 4);
+        memcpy(&b, p + n - 4u, 4);
+        memcpy(d, &a, 4);
+        memcpy(d + n - 4u, &b, 4);
+        return a | b;
+    }
+    uint64_t acc = 0;
+    for (uint32_t j = 0; j < n; ++j) {   // bounded: < 4 iterations
+        d[j] = p[j];
+        acc |= static_cast<uint8_t>(p[j]);
+    }
+    return acc;
+}
+
+// ASCII fast path, one pass: copies s to dst while OR-reducing the bytes, with
+// an early out per 4 KiB. Returns a with s[0..a) all ASCII and already in
+// dst[0..a); a == len iff s is all ASCII. On a non-ASCII byte, a is the start
+// of the 8-byte word that holds it (relative to the last clean 4 KiB check),
+// so the caller resumes there and nothing is copied or scanned twice beyond
+// that word. dst[a..len) is scratch that the caller overwrites.
+uint32_t copy_ascii_prefix(const char* BOLT_RESTRICT s, uint32_t len, char* BOLT_RESTRICT dst) noexcept {
     assert(s != nullptr || len == 0);
     assert(dst != nullptr || len == 0);
     uint64_t acc = 0;
+    uint32_t clean = 0;   // s[0..clean) checked ASCII
     uint32_t i = 0;
     for (; i + 32u <= len; i += 32u) {   // bounded: len / 32 iterations
         uint64_t w[4];
         memcpy(w, s + i, 32);
         memcpy(dst + i, w, 32);
         acc |= w[0] | w[1] | w[2] | w[3];
-        if ((i & 0xFFFu) == 0 && (acc & 0x8080808080808080ull) != 0) return false;   // early out per 4 KiB
+        if (i == 0 || (i & 0xFFFu) == 0xFE0u) {   // first block, then the end of each 4 KiB chunk
+            if ((acc & kHighBits) != 0) return first_non_ascii_word(s, len, clean);
+            clean = i + 32u;
+        }
     }
-    for (; i < len; ++i) {   // bounded: < 32 iterations
-        dst[i] = s[i];
-        acc |= static_cast<uint8_t>(s[i]);
-    }
-    return (acc & 0x8080808080808080ull) == 0;
+    if (i < len) acc |= copy_or_short(s + i, len - i, dst + i);
+    if ((acc & kHighBits) == 0) return len;
+    const uint32_t a = first_non_ascii_word(s, len, clean);
+    assert(a < len);
+    return a;
 }
 
 }  // namespace
@@ -422,13 +496,23 @@ int64_t nf_normalize(NormForm f, const char* BOLT_RESTRICT s, uint32_t len, char
     assert(dst != nullptr || cap == 0);
     assert(static_cast<uint32_t>(f) <= static_cast<uint32_t>(NormForm::kNFKD));
     const bool measure = dst == nullptr;
-    if (!measure && len <= cap && copy_if_ascii(s, len, dst)) return len;
-    if (measure && utf8_is_ascii(s, len)) return len;
-    if (!measure && len > cap && utf8_is_ascii(s, len)) return kUnicodeOverflow;
-    Sink k{dst, nullptr, 0, cap, measure ? SinkMode::kMeasure : SinkMode::kWrite, 0};
-    const Scan sc = qc_scan(f, s, len, 0, 0, true);
+    // ASCII prefix already copied to dst (write mode with room for the input).
+    uint32_t ascii = 0;
+    if (!measure && len <= cap) {
+        ascii = copy_ascii_prefix(s, len, dst);
+        if (ascii == len) return len;
+    } else if (utf8_is_ascii(s, len)) {
+        return measure ? static_cast<int64_t>(len) : kUnicodeOverflow;
+    }
+    // The last ASCII byte before the first non-ASCII one is a restart point
+    // (ccc 0, QC Yes, stream-safe count 0 after it); dst[0..start) holds s[0..start).
+    const uint32_t start = ascii == 0 ? 0 : ascii - 1u;
+    assert(start <= len && (measure || start <= cap));
+    Sink k{dst, nullptr, start, cap, measure ? SinkMode::kMeasure : SinkMode::kWrite, 0};
+    const Scan sc = qc_scan(f, s, len, start, 0, true);
     const uint32_t prefix = sc.qc == QcValue::Yes ? len : sc.restart;
-    if (!sink_put(&k, s, prefix)) return kUnicodeOverflow;
+    assert(prefix >= start);
+    if (!sink_put(&k, s + start, prefix - start)) return kUnicodeOverflow;
     if (prefix != len) {
         const int64_t rc = nf_run(f, s, len, sc.restart, sc.ss, sc.stop + 1u, inv, ol, &k);
         if (rc < 0) return rc;

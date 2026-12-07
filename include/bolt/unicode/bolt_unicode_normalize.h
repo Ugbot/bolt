@@ -100,13 +100,27 @@ int64_t nf_normalize(NormForm f, const char* BOLT_RESTRICT s, uint32_t len, char
 
 namespace detail {
 
+// Decoders for a record the caller already holds (one fetch per code point).
+// They mirror the qc / digit_ns layout that bolt_unicode_props.h decodes in
+// nf*_qc and nfkd_leading/trailing_nonstarters (G2CHK-1350 owns that header,
+// contract §11); UnicodeNormalize.RecordDecodersMatchProps checks that both
+// agree on every code point, so a layout change cannot drift silently.
+BOLT_FORCE_INLINE QcValue nf_record_qc(const CharProps& p, NormForm f) noexcept {
+    assert(static_cast<uint32_t>(f) <= static_cast<uint32_t>(NormForm::kNFKD));
+    return static_cast<QcValue>((p.qc >> (2u * static_cast<uint32_t>(f))) & 3u);
+}
+BOLT_FORCE_INLINE uint32_t nf_record_lead_ns(const CharProps& p) noexcept { return (p.digit_ns >> 4) & 3u; }
+BOLT_FORCE_INLINE uint32_t nf_record_trail_ns(const CharProps& p) noexcept {
+    return static_cast<uint32_t>(p.digit_ns >> 6);
+}
+
 // True iff cp's full NFKD consists only of non-starters (lead == NFKD length).
 // One record read: on the generated tables lead != 0 and lead == trail holds
 // exactly for these code points (proved over every code point by
 // UnicodeNormalize.TablePropertiesBehindTheProofs).
 BOLT_FORCE_INLINE bool nfkd_all_nonstarters(const CharProps& p) noexcept {
-    const uint32_t lead = nfkd_leading_nonstarters(p);
-    return lead != 0 && lead == nfkd_trailing_nonstarters(p);
+    const uint32_t lead = nf_record_lead_ns(p);
+    return lead != 0 && lead == nf_record_trail_ns(p);
 }
 
 // Stream-Safe Text Process (UAX #15 §13), contract §7 pseudo-code, NFKD terms.
@@ -118,13 +132,13 @@ BOLT_FORCE_INLINE bool nf_stream_safe_step(uint32_t cp, uint32_t* BOLT_RESTRICT 
     assert(cp <= kLastCodePoint);
     const CharProps& p = props(cp);
     if (nfkd_all_nonstarters(p)) {
-        const uint32_t lead = nfkd_leading_nonstarters(p);
+        const uint32_t lead = nf_record_lead_ns(p);
         const bool cgj = *count + lead > kNfStreamSafeRun;
         if (cgj) *count = 0;
         *count += lead;
         return cgj;
     }
-    *count = nfkd_trailing_nonstarters(p);
+    *count = nf_record_trail_ns(p);
     return false;
 }
 
