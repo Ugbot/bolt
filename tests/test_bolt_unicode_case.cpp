@@ -1,5 +1,5 @@
-// test_bolt_unicode_case.cpp — bolt::unicode case mapping, folding and D144
-// caseless matching (G2CHK-1361; contract §8, §12).
+// test_bolt_unicode_case.cpp — bolt::unicode case mapping, title casing,
+// folding and D144/D145/D146 caseless matching (G2CHK-1361; contract §8, §12).
 //
 // An independent reader of the pinned UnicodeData.txt, CaseFolding.txt and
 // SpecialCasing.txt (BOLT_UNICODE_DATA_DIR) builds the expected mappings and
@@ -7,8 +7,9 @@
 // no code with tools/gen_unicode.py. A missing data file fails the test.
 // Test code may use std::string / std::vector / std::ifstream (contract §0).
 //
-// Slice 1: to_upper, to_lower, case_fold, caseless_equal. The to_title (needs
-// G2CHK-1359) and caseless_equal_nf (needs G2CHK-1360) tests land with them.
+// to_title is checked against a reference D139 built from segment_boundaries
+// and the reader; caseless_equal_nf against D145/D146 composed from the
+// whole-string nf_normalize and case_fold.
 
 #include <gtest/gtest.h>
 
@@ -305,7 +306,7 @@ TEST(UnicodeCase, SpecialCasingUnconditionalEntries) {
     for (const auto& e : u.sc_upper) {
         EXPECT_EQ(run(upper_f(CaseMapping::kFull), enc1(e.first)), enc(e.second)) << std::hex << e.first;
         EXPECT_EQ(run(lower_f(CaseMapping::kFull), enc1(e.first)), enc(u.sc_lower.at(e.first))) << std::hex << e.first;
-        // Title: checked through the 1350 accessor until to_title (G2CHK-1359 slice) lands.
+        // Title: the accessor here, the string API in TitleSpecialCasingEntries.
         uint32_t out[kCaseFullCp];
         const uint32_t n = full_title(e.first, out);
         EXPECT_EQ(Cps(out, out + n), u.sc_title.at(e.first)) << std::hex << e.first;
@@ -573,6 +574,392 @@ TEST(UnicodeCase, CaselessEqualAgreesWithFold) {
         const bool want = run(fold_f(CaseFolding::kFull, false), a) == run(fold_f(CaseFolding::kFull, false), b);
         ASSERT_EQ(ceq(a, b), want) << a << " vs " << b;
     }
+}
+
+// ---------------------------------------------------------------------------
+// to_title (D139)
+// ---------------------------------------------------------------------------
+
+auto title_f(CaseMapping m, InvalidUtf8 inv = InvalidUtf8::kReplace) {
+    return [=](const char* s, uint32_t n, char* d, uint32_t c) { return to_title(s, n, d, c, m, inv); };
+}
+
+Cps exp_title(uint32_t cp, bool full) {
+    const Ucd& u = ucd();
+    if (full && u.sc_title.count(cp)) return u.sc_title.at(cp);
+    return {u.title[cp]};
+}
+
+// Reference D139 over valid UTF-8, written from the definition: word
+// boundaries from segment_boundaries (checked against WordBreakTest by
+// G2CHK-1359), mappings from the reader, Final_Sigma over the whole string
+// with the literal Table 3-17 reading (Cased is tested before Case_Ignorable).
+std::string ref_title(const std::string& s, bool full) {
+    Cps cps;
+    std::vector<uint32_t> at;   // byte offset of each code point
+    for (uint32_t p = 0; p < s.size();) {
+        const Decoded d = utf8_decode(s.data(), uint32_t(s.size()), p);
+        EXPECT_TRUE(d.ok) << "ref_title takes valid UTF-8";
+        cps.push_back(d.cp);
+        at.push_back(p);
+        p += d.len;
+    }
+    std::vector<uint32_t> bnd(s.size() + 1);
+    const uint32_t nb = segment_boundaries(BreakKind::kWord, nullptr, s.data(), uint32_t(s.size()), bnd.data(),
+                                           uint32_t(bnd.size()));
+    std::vector<bool> is_bnd(s.size() + 1, false);
+    is_bnd[0] = true;
+    for (uint32_t i = 0; i < nb; ++i) is_bnd[bnd[i]] = true;
+    auto cased = [](uint32_t c) { return has(c, BinProp::Cased); };
+    auto ign = [](uint32_t c) { return has(c, BinProp::Case_Ignorable); };
+    auto final_sigma = [&](size_t i) {
+        bool before = false;
+        for (size_t j = i; j > 0; --j) {
+            if (cased(cps[j - 1])) {
+                before = true;
+                break;
+            }
+            if (!ign(cps[j - 1])) break;
+        }
+        if (!before) return false;
+        for (size_t k = i + 1; k < cps.size(); ++k) {
+            if (cased(cps[k])) return false;
+            if (!ign(cps[k])) return true;
+        }
+        return true;
+    };
+    Cps out;
+    bool seen = false;
+    for (size_t i = 0; i < cps.size(); ++i) {
+        if (is_bnd[at[i]]) seen = false;
+        const uint32_t c = cps[i];
+        if (!seen) {
+            if (cased(c)) {
+                seen = true;
+                const Cps t = exp_title(c, full);
+                out.insert(out.end(), t.begin(), t.end());
+            } else {
+                out.push_back(c);
+            }
+            continue;
+        }
+        if (full && c == 0x3A3 && final_sigma(i)) {
+            out.push_back(0x3C2);
+            continue;
+        }
+        const Cps l = exp_lower(c, full);
+        out.insert(out.end(), l.begin(), l.end());
+    }
+    return enc(out);
+}
+
+TEST(UnicodeCase, TitleEveryCodePoint) {
+    // A single code point is a single word.
+    for (uint32_t cp = 0; cp < kN; ++cp) {
+        if (is_surrogate(cp)) continue;
+        const std::string in = enc1(cp);
+        const bool c = has(cp, BinProp::Cased);
+        ASSERT_EQ(quick(title_f(CaseMapping::kFull), in), c ? enc(exp_title(cp, true)) : in) << std::hex << cp;
+        ASSERT_EQ(quick(title_f(CaseMapping::kSimple), in), c ? enc(exp_title(cp, false)) : in) << std::hex << cp;
+        // In a word after a Cased letter, a letter is lowered.
+        if (c && word_break(cp) == WordBreak::ALetter && cp != 0x3A3) {   // "AΣ" is final: FinalSigma tests
+            ASSERT_EQ(quick(title_f(CaseMapping::kFull), "A" + in), "A" + enc(exp_lower(cp, true))) << std::hex << cp;
+            ASSERT_EQ(quick(title_f(CaseMapping::kSimple), "A" + in), "A" + enc(exp_lower(cp, false)))
+                << std::hex << cp;
+        }
+    }
+}
+
+TEST(UnicodeCase, TitleSpecialCasingEntries) {
+    const Ucd& u = ucd();
+    uint32_t checked = 0;
+    for (const auto& e : u.sc_title) {
+        if (!has(e.first, BinProp::Cased)) continue;   // left unchanged by D139
+        EXPECT_EQ(run(title_f(CaseMapping::kFull), enc1(e.first)), enc(e.second)) << std::hex << e.first;
+        ++checked;
+    }
+    EXPECT_GT(checked, 80u);
+}
+
+TEST(UnicodeCase, TitleContractExamples) {
+    const auto tf = title_f(CaseMapping::kFull);
+    const auto ts = title_f(CaseMapping::kSimple);
+    EXPECT_EQ(run(tf, "ǆemal"), "ǅemal");
+    EXPECT_EQ(run(tf, "’hello"), "’Hello");
+    EXPECT_EQ(run(tf, "ΌΣΟΣ ΣΑΣ"), "Όσος Σας");
+    EXPECT_EQ(run(tf, "ŉ"), "ʼN");
+    EXPECT_EQ(run(ts, "ŉ"), "ŉ");
+    EXPECT_EQ(run(tf, "123abc"), "123Abc");
+    EXPECT_EQ(run(tf, ""), "");
+    EXPECT_EQ(run(tf, "hello WORLD"), "Hello World");
+    EXPECT_EQ(run(tf, "can't stop"), "Can't Stop");     // WB6/7: one word
+    EXPECT_EQ(run(tf, "e.g. 3.14x"), "E.g. 3.14X");      // "3.14x" is one word (WB11/12, WB10)
+    EXPECT_EQ(run(tf, "straße STRASSE"), "Straße Strasse");
+    EXPECT_EQ(run(tf, "ßa"), "Ssa");                     // ß titlecases to "Ss"
+    EXPECT_EQ(run(ts, "ßa"), "ßa");
+    EXPECT_EQ(run(tf, "ﬁne"), "Fine");
+    EXPECT_EQ(run(ts, "ΣΑΣ"), "Σασ");                    // kSimple: no Final_Sigma
+    EXPECT_EQ(run(tf, "ΣΑΣ"), "Σας");
+    EXPECT_EQ(run(tf, "ΑΣ'"), "Ας'");
+    EXPECT_EQ(run(tf, "ΑΣ Β"), "Ας Β");
+    EXPECT_EQ(run(tf, "İSTANBUL"), "İstanbul");          // locale-independent
+    EXPECT_EQ(run(tf, "ISTANBUL"), "Istanbul");
+    EXPECT_EQ(run(tf, "東京 tokyo"), "東京 Tokyo");
+    EXPECT_EQ(run(tf, "\xF0\x90\x90\xA8\xF0\x90\x90\xA8"), "\xF0\x90\x90\x80\xF0\x90\x90\xA8");   // Deseret
+    EXPECT_EQ(run(tf, "áb"), "Áb");           // WB4: the mark stays in the word
+    EXPECT_EQ(run(tf, "ǈUBLJANA"), "ǈubljana");          // a titlecase digraph is Cased
+}
+
+TEST(UnicodeCase, TitleFinalSigmaWholeString) {
+    const auto tf = title_f(CaseMapping::kFull);
+    EXPECT_EQ(run(tf, "ΑΣ ΑΣ"), "Ας Ας");
+    EXPECT_EQ(run(tf, "αΣ.Β"), "Ασ.β");    // one word (WB6/7 MidNumLet): Σ followed by CI then Cased
+    EXPECT_EQ(run(tf, "αΣ. Β"), "Ας. Β");
+    // The first Cased character of a word is titled even when it is a Σ.
+    EXPECT_EQ(run(tf, "ΑΣ Σ"), "Ας Σ");
+    // The look-back crosses a word boundary: "Α'" then a new word "Σα"? No:
+    // "'" between letters joins them (WB6/7), so "Α'ΣΑ" is one word.
+    EXPECT_EQ(run(tf, "Α'ΣΑ"), "Α'σα");
+    // "ΑΣ" then ":" + space: Σ is final; context crosses into the next word.
+    EXPECT_EQ(run(tf, "ΑΣ: ΑΣ:Β"), "Ας: Ασ:β");
+}
+
+TEST(UnicodeCase, TitleNextToInvalidByte) {
+    // 0x80 is U+FFFD: not Cased, not Case_Ignorable, never the first Cased.
+    const std::string in = "Α\x80ΣΑ \x80σΑΣ";
+    EXPECT_EQ(run(title_f(CaseMapping::kFull, InvalidUtf8::kReplace), in), "Α\xEF\xBF\xBDΣα \xEF\xBF\xBDΣας");
+    EXPECT_EQ(run(title_f(CaseMapping::kFull, InvalidUtf8::kCopy), in), "Α\x80Σα \x80Σας");
+    EXPECT_EQ(to_title(in.data(), uint32_t(in.size()), nullptr, 0, CaseMapping::kFull, InvalidUtf8::kReject),
+              kUnicodeInvalid);
+    char buf[64];
+    EXPECT_EQ(to_title(in.data(), uint32_t(in.size()), buf, sizeof buf, CaseMapping::kFull, InvalidUtf8::kReject),
+              kUnicodeInvalid);
+    EXPECT_EQ(run(title_f(CaseMapping::kFull, InvalidUtf8::kCopy), "ΑΣ\x80"), "Ας\x80");   // FFFD ends the look-ahead
+    // An invalid subpart followed by a mark (WB4 attaches it), then letters.
+    EXPECT_EQ(run(title_f(CaseMapping::kFull, InvalidUtf8::kCopy), "\x80\xCC\x81" "ab"), "\x80\xCC\x81" "Ab");
+}
+
+TEST(UnicodeCase, TitleAgreesWithReference) {
+    std::mt19937 rng(1361);
+    const uint32_t pool[] = {'a', 'B', ' ', '\'', '.', ',', ':', '1', '_', '-', 0x3A3, 0x3C3, 0x391, 0x3B1,
+                             0xDF, 0x149, 0x1C4, 0x1C5, 0x1C6, 0x130, 0x301, 0x345, 0x2B0, 0x2019, 0xB7,
+                             0x5D0, 0x5F3, 0x30A2, 0x4E00, 0x10400, 0x1F600, 0x200D, 0xFB01, 0x1F88, 0x390,
+                             0x3000, '\n', 0x0E01, 0x1E9E, 0x1F1E6};
+    const uint32_t np = sizeof pool / sizeof pool[0];
+    for (int it = 0; it < 20000; ++it) {
+        Cps x;
+        for (uint32_t i = rng() % 12; i > 0; --i) x.push_back(pool[rng() % np]);
+        const std::string in = enc(x);
+        ASSERT_EQ(run(title_f(CaseMapping::kFull), in), ref_title(in, true)) << in;
+        ASSERT_EQ(run(title_f(CaseMapping::kSimple), in), ref_title(in, false)) << in;
+    }
+}
+
+TEST(UnicodeCase, TitleAcrossChunks) {
+    // Words, Σ contexts and pending WB6/7 candidates that straddle the
+    // kCaseTitleChunkBytes feed chunks, including a word held pending across
+    // thousands of bytes (an Extend run between a MidLetter and the letter).
+    std::mt19937 rng(29);
+    const char* const words[] = {"ΌΣΟΣ ", "ΣΑΣ ", "can't ", "e.g. ", "3.14 ", "STRASSE ", "ǆemal ", "ŉ ",
+                                 "東京 ", "\xF0\x90\x90\xA8\xF0\x90\x90\x80 ", "á́b ", "x'y ", "Ὰͅ "};
+    for (int it = 0; it < 200; ++it) {
+        std::string in;
+        const uint32_t n = 50 + rng() % 400;
+        for (uint32_t i = 0; i < n; ++i) in += words[rng() % (sizeof words / sizeof words[0])];
+        ASSERT_EQ(run(title_f(CaseMapping::kFull), in), ref_title(in, true));
+        ASSERT_EQ(run(title_f(CaseMapping::kSimple), in), ref_title(in, false));
+    }
+    std::string marks;
+    for (int i = 0; i < 3000; ++i) marks += "\xCC\x88";   // U+0308, Extend
+    const std::string pend = "AB:" + marks + "CD EF";      // WB6/7: "AB:..CD" is one word through the marks
+    EXPECT_EQ(run(title_f(CaseMapping::kFull), pend), "Ab:" + marks + "cd Ef");
+    EXPECT_EQ(run(title_f(CaseMapping::kFull), pend), ref_title(pend, true));
+    const std::string split = "AB:" + marks + " CD";       // no letter after: the ':' breaks
+    EXPECT_EQ(run(title_f(CaseMapping::kFull), split), "Ab:" + marks + " Cd");
+}
+
+TEST(UnicodeCase, TitleOverflowAndBound) {
+    const std::string ins[] = {"hello world", "ΌΣΟΣ ΣΑΣ ŉ İ ß", "\xFF\xFF abc", std::string(600, 'x') + " ßa",
+                               "ΑΣ\x80Σ' İΐ\xE1\x80Σ ISTANBUL \xF1\x80\x80ΑΣ"};
+    for (const std::string& in : ins) {
+        for (InvalidUtf8 inv : {InvalidUtf8::kReplace, InvalidUtf8::kCopy}) {
+            for (CaseMapping m : {CaseMapping::kFull, CaseMapping::kSimple}) sweep_overflow(title_f(m, inv), in, "title ");
+        }
+    }
+    const std::string bad(64, '\xFF');   // invalid bytes under kReplace: 1 -> 3 bytes, exactly case_bound
+    EXPECT_EQ(uint64_t(run(title_f(CaseMapping::kFull), bad).size()), case_bound(64));
+    std::string g;
+    for (int i = 0; i < 20; ++i) g += "\xCE\x90";   // ΐΐ...: one word, first titles to 0399 0308 0301
+    EXPECT_LE(uint64_t(run(title_f(CaseMapping::kFull), g).size()), case_bound(uint32_t(g.size())));
+    for (uint32_t cp = 0x80; cp < kN; ++cp) {
+        if (is_surrogate(cp)) continue;
+        const std::string in = enc1(cp);
+        ASSERT_LE(quick(title_f(CaseMapping::kFull), in).size(), case_bound(uint32_t(in.size()))) << std::hex << cp;
+    }
+    EXPECT_EQ(to_title(nullptr, 0, nullptr, 0), 0);
+}
+
+// ---------------------------------------------------------------------------
+// caseless_equal_nf (D144 / D145 / D146)
+// ---------------------------------------------------------------------------
+
+std::string nfs(NormForm f, const std::string& s) {
+    std::vector<char> buf(static_cast<size_t>(nf_bound(f, uint32_t(s.size()))) + 1);
+    const int64_t w = nf_normalize(f, s.data(), uint32_t(s.size()), buf.data(), uint32_t(buf.size()));
+    EXPECT_GE(w, 0);
+    return w < 0 ? "<err>" : std::string(buf.data(), static_cast<size_t>(w));
+}
+std::string folds(const std::string& s) {
+    std::vector<char> buf(static_cast<size_t>(case_bound(uint32_t(s.size()))) + 1);
+    const int64_t w = case_fold(s.data(), uint32_t(s.size()), buf.data(), uint32_t(buf.size()));
+    EXPECT_GE(w, 0);
+    return w < 0 ? "<err>" : std::string(buf.data(), static_cast<size_t>(w));
+}
+
+// D145 / D146 composed from the whole-string public operations (no segments).
+std::string ref145(const std::string& x) { return nfs(NormForm::kNFD, folds(nfs(NormForm::kNFD, x))); }
+std::string ref146(const std::string& x) {
+    return nfs(NormForm::kNFKD, folds(nfs(NormForm::kNFKD, folds(nfs(NormForm::kNFD, x)))));
+}
+
+bool ceq_nf(const std::string& a, const std::string& b, Caseless k) {
+    const bool r = caseless_equal_nf(a.data(), uint32_t(a.size()), b.data(), uint32_t(b.size()), k);
+    EXPECT_EQ(r, caseless_equal_nf(b.data(), uint32_t(b.size()), a.data(), uint32_t(a.size()), k)) << "symmetry";
+    return r;
+}
+
+TEST(UnicodeCase, CaselessNfContractExamples) {
+    const Caseless D144 = Caseless::kDefault, D145 = Caseless::kCanonical, D146 = Caseless::kCompatibility;
+    // U+0345 (ccc 240, folds to ι, a starter).
+    EXPECT_TRUE(ceq_nf("ᾼ", "αι", D145));
+    EXPECT_TRUE(ceq_nf("ᾼ", "ΑΙ", D146));
+    EXPECT_TRUE(ceq_nf("ᾳ", "ᾼ", D145));
+    EXPECT_TRUE(ceq_nf("ᾳ", "αι", D145));
+    EXPECT_TRUE(ceq_nf("ͅ", "ι", D144));
+    EXPECT_TRUE(ceq_nf("ͅ", "Ι", D145));
+    // U+0390 vs its decomposition and its canonical singleton U+1FD3.
+    EXPECT_TRUE(ceq_nf("ΐ", "ΐ", D145));
+    EXPECT_TRUE(ceq_nf("ΐ", "ΐ", D145));
+    EXPECT_TRUE(ceq_nf("ΐ", "Ϊ́", D145));
+    EXPECT_TRUE(ceq_nf("ΐ", "Ϊ́", D146));
+    for (Caseless k : {D144, D145, D146}) EXPECT_TRUE(ceq_nf("ﬁ", "FI", k));
+    EXPECT_TRUE(ceq_nf("Å", "å", D145));
+    EXPECT_TRUE(ceq_nf("Å", "å", D145));
+    EXPECT_FALSE(ceq_nf("Å", "å", D144));
+    EXPECT_TRUE(ceq_nf("㎒", "mhz", D146));
+    EXPECT_TRUE(ceq_nf("㎒", "MHZ", D146));
+    EXPECT_FALSE(ceq_nf("㎒", "mhz", D145));
+    EXPECT_FALSE(ceq_nf("㎒", "mhz", D144));
+    for (Caseless k : {D144, D145, D146}) {
+        EXPECT_TRUE(ceq_nf("Straße", "STRASSE", k));
+        EXPECT_TRUE(ceq_nf("ΣΑΣ", "σας", k));
+        EXPECT_FALSE(ceq_nf("Straße", "STRASS", k));
+        EXPECT_TRUE(ceq_nf("", "", k));
+        EXPECT_FALSE(ceq_nf("", "a", k));
+        EXPECT_TRUE(ceq_nf("\x80", "\xFF", k));   // both U+FFFD
+        EXPECT_TRUE(ceq_nf("a\x80" "b", "A\xEF\xBF\xBD" "B", k));
+        EXPECT_FALSE(ceq_nf("İ", "i", k));         // no T entries
+        EXPECT_TRUE(ceq_nf("İ", "i̇", k));
+        EXPECT_TRUE(ceq_nf("Hello, World", "hELLO, wORLD", k));   // ASCII path
+        EXPECT_FALSE(ceq_nf("Hello", "Hell", k));
+        EXPECT_FALSE(ceq_nf("Hello", "Hellp", k));
+    }
+    EXPECT_TRUE(ceq_nf("ạ́", "Ạ́", D145));   // canonical reordering
+    EXPECT_FALSE(ceq_nf("ạ́", "Ạ́", D144));
+    EXPECT_TRUE(ceq_nf("ǰ", "J̌", D145));
+    EXPECT_TRUE(ceq_nf("ﬃ", "FFI", D146));
+    EXPECT_TRUE(ceq_nf("①", "1", D146));
+    EXPECT_FALSE(ceq_nf("①", "1", D145));
+}
+
+TEST(UnicodeCase, CaselessNfEveryCodePointAgainstReference) {
+    // Every code point against its full uppercase, full lowercase, NFD and
+    // NFKC, under D145 and D146, against the whole-string reference.
+    for (uint32_t cp = 0; cp < kN; ++cp) {
+        if (is_surrogate(cp)) continue;
+        const std::string x = enc1(cp);
+        const std::string others[] = {enc(exp_upper(cp, true)), enc(exp_lower(cp, true)), nfs(NormForm::kNFD, x),
+                                      nfs(NormForm::kNFKC, x)};
+        const std::string r145 = ref145(x), r146 = ref146(x);
+        for (const std::string& y : others) {
+            ASSERT_EQ(caseless_equal_nf(x.data(), uint32_t(x.size()), y.data(), uint32_t(y.size()),
+                                        Caseless::kCanonical),
+                      r145 == ref145(y))
+                << std::hex << "D145 U+" << cp;
+            ASSERT_EQ(caseless_equal_nf(x.data(), uint32_t(x.size()), y.data(), uint32_t(y.size()),
+                                        Caseless::kCompatibility),
+                      r146 == ref146(y))
+                << std::hex << "D146 U+" << cp;
+        }
+    }
+}
+
+TEST(UnicodeCase, CaselessNfAgreesWithReference) {
+    std::mt19937 rng(1346);
+    const uint32_t pool[] = {'a', 'A', 'i', 'I', 's', 'S', 'm', 'H', 'z', 0xDF, 0x1E9E, 0x3A3, 0x3C3, 0x3C2,
+                             0x3B9, 0x399, 0x345, 0x390, 0x1FD3, 0x3AA, 0x1FBC, 0x1FB3, 0x1F88, 0x130, 0x307,
+                             0x308, 0x301, 0x323, 0x30A, 0x212B, 0xC5, 0xE5, 0xFB01, 0xFB03, 0x3392, 0x2460,
+                             0x1F0, 0x30C, 'J', 0xAC00, 0x1100, 0x1161, 0x11A8, 0x344, 0x1D15E, 0x10400};
+    const uint32_t np = sizeof pool / sizeof pool[0];
+    for (int it = 0; it < 30000; ++it) {
+        Cps x, y;
+        for (uint32_t i = rng() % 6; i > 0; --i) x.push_back(pool[rng() % np]);
+        if (rng() % 2) {
+            y = x;   // a near copy: change the case of some characters
+            for (uint32_t& c : y) {
+                if (rng() % 3 == 0) c = exp_upper(c, false)[0];
+            }
+        } else {
+            for (uint32_t i = rng() % 6; i > 0; --i) y.push_back(pool[rng() % np]);
+        }
+        const std::string a = enc(x);
+        std::string b = enc(y);
+        if (rng() % 4 == 0) b = nfs(rng() % 2 ? NormForm::kNFD : NormForm::kNFC, b);
+        ASSERT_EQ(ceq_nf(a, b, Caseless::kCanonical), ref145(a) == ref145(b)) << a << " | " << b;
+        ASSERT_EQ(ceq_nf(a, b, Caseless::kCompatibility), ref146(a) == ref146(b)) << a << " | " << b;
+        ASSERT_EQ(ceq_nf(a, b, Caseless::kDefault), folds(a) == folds(b)) << a << " | " << b;
+    }
+}
+
+TEST(UnicodeCase, CaselessNfSegmentSplitAtEveryPosition) {
+    // X composed; Y = NFD of a prefix of X + the uppercased suffix, so the
+    // caseless segments of the two sides fall in different places.
+    const Cps x = {0x1F88, 'a', 0x323, 0x301, 0x390, 0xC5, 0x1E69, 0x345, 'q', 0x1FB3, 0xDF, 0xAC00, 0x3A3, 0xFB01};
+    const std::string xs = enc(x);
+    for (size_t i = 0; i <= x.size(); ++i) {
+        const std::string pre = nfs(NormForm::kNFD, enc(Cps(x.begin(), x.begin() + long(i))));
+        const std::string suf = run(upper_f(CaseMapping::kFull), enc(Cps(x.begin() + long(i), x.end())));
+        const std::string y = pre + suf;
+        EXPECT_EQ(ceq_nf(xs, y, Caseless::kCanonical), ref145(xs) == ref145(y)) << i;
+        EXPECT_EQ(ceq_nf(xs, y, Caseless::kCompatibility), ref146(xs) == ref146(y)) << i;
+        EXPECT_TRUE(ceq_nf(xs, y, Caseless::kCompatibility)) << i;
+        const std::string z = pre + "\xEF\xBF\xBD" + suf;   // one extra character at the split
+        EXPECT_FALSE(ceq_nf(xs, z, Caseless::kCanonical)) << i;
+    }
+}
+
+TEST(UnicodeCase, CaselessNfLongMarkRuns) {
+    std::string a = "a", b = "A", c = "a", d = "A", e = "a";
+    for (int i = 0; i < 40; ++i) a += "\xCC\x81", b += "\xCC\x81";   // 40 x U+0301
+    for (int i = 0; i < 39; ++i) c += "\xCC\x81";
+    for (int i = 0; i < 20; ++i) d += "\xCC\xA3\xCC\x81";            // (0323 0301) x 20
+    for (int i = 0; i < 20; ++i) e += "\xCC\x81\xCC\xA3";            // (0301 0323) x 20
+    for (Caseless k : {Caseless::kCanonical, Caseless::kCompatibility}) {
+        EXPECT_TRUE(ceq_nf(a, b, k));
+        EXPECT_FALSE(ceq_nf(a, c, k));
+        EXPECT_TRUE(ceq_nf(d, e, k));   // each stream-safe run of 30 holds 15 of each mark on both sides
+    }
+    // 15 x U+0344 (30 non-starters, no CGJ) vs its decomposition.
+    std::string f = "ι", g = "Ι";
+    for (int i = 0; i < 15; ++i) f += "\xCD\x84", g += "\xCC\x88\xCC\x81";
+    EXPECT_TRUE(ceq_nf(f, g, Caseless::kCanonical));
+    EXPECT_EQ(ceq_nf(f, g, Caseless::kCanonical), ref145(f) == ref145(g));
+    // 300 marks after a letter: many CGJ-separated segments.
+    std::string h = "Ǆ", j = "ǆ";
+    for (int i = 0; i < 300; ++i) h += "\xCC\x81", j += "\xCC\x81";
+    EXPECT_TRUE(ceq_nf(h, j, Caseless::kCanonical));
+    EXPECT_TRUE(ceq_nf(h, "DŽ" + j.substr(2), Caseless::kCompatibility));
+    EXPECT_FALSE(ceq_nf(h, "DŽ" + j.substr(2), Caseless::kCanonical));
 }
 
 }  // namespace

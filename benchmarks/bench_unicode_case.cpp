@@ -1,7 +1,8 @@
 // bench_unicode_case.cpp — bolt::unicode case mapping / folding throughput (G2CHK-1361).
 //
 // 1 thread. MB/s of input for an ASCII buffer and a mixed-script buffer
-// (Latin-1, Polish, Greek with sigmas, Cyrillic, CJK, Deseret). The ASCII rows
+// (Latin-1, Polish, Greek with sigmas, Cyrillic, CJK, Deseret), including
+// to_title (D139) and caseless_equal_nf (D145/D146). The ASCII rows
 // put to_upper / to_lower beside today's kernels::utf8::utf8_case_map (the
 // regression reference, contract §12). Output goes to a case_bound buffer.
 
@@ -78,6 +79,11 @@ int main() {
     if (ascii_lower_len != int64_t(kBufBytes)) return 1;
     run_bytes("ascii  unicode::caseless_equal (vs lower)", g_ascii, kBufBytes,
               [](const char* s, uint32_t n) { return int64_t(caseless_equal(s, n, g_ascii_lower, n)); });
+    run_bytes("ascii  unicode::to_title full", g_ascii, kBufBytes,
+              [](const char* s, uint32_t n) { return to_title(s, n, g_out, kOut); });
+    run_bytes("ascii  unicode::caseless_equal_nf D145 (vs lower)", g_ascii, kBufBytes, [](const char* s, uint32_t n) {
+        return int64_t(caseless_equal_nf(s, n, g_ascii_lower, n, Caseless::kCanonical));
+    });
 
     run_bytes("mixed  kernels::utf8_case_map upper", g_mixed, mixed, [](const char* s, uint32_t n) {
         return bolt::kernels::utf8::utf8_case_map(s, n, true, g_out);
@@ -98,5 +104,18 @@ int main() {
     run_bytes("mixed  unicode::caseless_equal (vs upper)", g_mixed, mixed, [upper_len](const char* s, uint32_t n) {
         return int64_t(caseless_equal(s, n, g_upper, upper_len));
     });
+    run_bytes("mixed  unicode::to_title full", g_mixed, mixed,
+              [](const char* s, uint32_t n) { return to_title(s, n, g_out, kOut); });
+    run_bytes("mixed  unicode::to_title simple", g_mixed, mixed, [](const char* s, uint32_t n) {
+        return to_title(s, n, g_out, kOut, CaseMapping::kSimple);
+    });
+    run_bytes("mixed  unicode::caseless_equal_nf D145 (vs upper)", g_mixed, mixed,
+              [upper_len](const char* s, uint32_t n) {
+                  return int64_t(caseless_equal_nf(s, n, g_upper, upper_len, Caseless::kCanonical));
+              });
+    run_bytes("mixed  unicode::caseless_equal_nf D146 (vs upper)", g_mixed, mixed,
+              [upper_len](const char* s, uint32_t n) {
+                  return int64_t(caseless_equal_nf(s, n, g_upper, upper_len, Caseless::kCompatibility));
+              });
     return 0;
 }
