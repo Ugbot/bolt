@@ -77,7 +77,12 @@ std::vector<std::string> data_lines(const char* rel) {
     std::string line;
     while (std::getline(in, line)) {
         const size_t h = line.find('#');
-        if (h != std::string::npos) line = line.substr(0, h);
+        if (h != std::string::npos) {
+            // Contract §2: "# @missing:" lines are data, applied in file order
+            // before explicit entries. Keep them, marked with a leading '@'.
+            const size_t mi = line.find("@missing:", h);
+            line = mi != std::string::npos ? "@" + trim(line.substr(mi + 9)) : line.substr(0, h);
+        }
         line = trim(line);
         if (!line.empty()) out.push_back(line);
     }
@@ -97,20 +102,44 @@ void read_unicode_data(Ucd* u) {
     u->lower.resize(kN);
     u->title.resize(kN);
     for (uint32_t cp = 0; cp < kN; ++cp) u->upper[cp] = u->lower[cp] = u->title[cp] = cp;
-    // First/Last ranges have no case mappings, so expansion is not needed here.
+    // Contract §2: @missing lines apply in file order before explicit entries
+    // (UnicodeData.txt has none; any default this reader cannot apply fails),
+    // and <..., First>/<..., Last> pairs expand to every code point between.
+    uint32_t first = kN;   // pending <..., First> code point, kN when none
+    uint32_t ranges = 0;
     for (const std::string& line : data_lines("UnicodeData.txt")) {
+        ASSERT_NE(line[0], '@') << "UnicodeData @missing default not handled: " << line;
         const std::vector<std::string> f = split(line, ';');
         ASSERT_EQ(f.size(), 15u) << line;
         const uint32_t cp = hex(f[0]);
-        if (!f[12].empty()) u->upper[cp] = hex(f[12]);
-        if (!f[13].empty()) u->lower[cp] = hex(f[13]);
-        u->title[cp] = f[14].empty() ? u->upper[cp] : hex(f[14]);
+        const bool is_first = f[1].size() > 8 && f[1].compare(f[1].size() - 8, 8, ", First>") == 0;
+        const bool is_last = f[1].size() > 7 && f[1].compare(f[1].size() - 7, 7, ", Last>") == 0;
+        if (is_first) {
+            ASSERT_EQ(first, kN) << "nested First " << line;
+            first = cp;
+            continue;
+        }
+        uint32_t lo = cp;
+        if (is_last) {
+            ASSERT_LT(first, cp) << "Last without First " << line;
+            lo = first;
+            first = kN;
+            ++ranges;
+        }
+        for (uint32_t c = lo; c <= cp; ++c) {
+            if (!f[12].empty()) u->upper[c] = hex(f[12]);
+            if (!f[13].empty()) u->lower[c] = hex(f[13]);
+            u->title[c] = f[14].empty() ? u->upper[c] : hex(f[14]);
+        }
     }
+    EXPECT_EQ(first, kN) << "unterminated First";
+    EXPECT_GT(ranges, 10u);
 }
 
 void read_special_casing(Ucd* u) {
     uint32_t conditional = 0;
     for (const std::string& line : data_lines("SpecialCasing.txt")) {
+        ASSERT_NE(line[0], '@') << "SpecialCasing @missing default not handled: " << line;
         std::vector<std::string> f = split(line, ';');
         while (!f.empty() && f.back().empty()) f.pop_back();
         ASSERT_GE(f.size(), 4u) << line;
@@ -129,6 +158,7 @@ void read_special_casing(Ucd* u) {
 
 void read_case_folding(Ucd* u) {
     for (const std::string& line : data_lines("CaseFolding.txt")) {
+        ASSERT_NE(line[0], '@') << "CaseFolding @missing default not handled: " << line;
         const std::vector<std::string> f = split(line, ';');
         ASSERT_GE(f.size(), 3u) << line;
         const uint32_t cp = hex(f[0]);
@@ -365,6 +395,15 @@ TEST(UnicodeCase, FinalSigma) {
     EXPECT_EQ(run(lf, "a-'Σ"), "a-'σ");
     EXPECT_EQ(run(lf, "Σ:."), "σ:.");
     EXPECT_EQ(run(lf, "X:Σ:.1"), "x:ς:.1");
+    // Cased+Case_Ignorable (U+0345, U+02B0) counts as Cased on both sides: the
+    // literal Table 3-17 reading, as in Java. ICU/CPython give "aςͅ" and "ͅσ-".
+    EXPECT_EQ(run(lf, "AΣ\u0345"), "aσ\u0345");
+    EXPECT_EQ(run(lf, "AΣ\u02B0"), "aσ\u02B0");
+    EXPECT_EQ(run(lf, "AΣ'\u0345"), "aσ'\u0345");
+    EXPECT_EQ(run(lf, "\u0345Σ-"), "\u0345ς-");
+    EXPECT_EQ(run(lf, "\u02B0Σ"), "\u02B0ς");
+    EXPECT_EQ(run(lf, "\u02B0\u0301Σ"), "\u02B0\u0301ς");
+    EXPECT_EQ(run(lf, " \u0345Σ\u0345 "), " \u0345σ\u0345 ");
     EXPECT_EQ(run(lower_f(CaseMapping::kSimple), "ΣΑΣ"), "σασ");   // kSimple: no Final_Sigma
     EXPECT_EQ(run(upper_f(CaseMapping::kFull), "σας"), "ΣΑΣ");
     // Long Case_Ignorable runs on both sides.
@@ -429,21 +468,53 @@ TEST(UnicodeCase, BoundReachedAtWorstInputs) {
     }
 }
 
+// Sweeps every cap below the exact size for each op/policy: kUnicodeOverflow,
+// nothing written past cap, and the exact size (and case_bound) succeeds.
+template <typename F>
+void sweep_overflow(F f, const std::string& in, const char* what) {
+    const int64_t m = f(in.data(), uint32_t(in.size()), nullptr, 0);
+    ASSERT_GT(m, 0) << what;
+    for (int64_t cap = 0; cap < m; ++cap) {
+        std::vector<char> buf(static_cast<size_t>(cap) + kGuard, kGuardByte);
+        ASSERT_EQ(f(in.data(), uint32_t(in.size()), buf.data(), uint32_t(cap)), kUnicodeOverflow) << what << cap;
+        for (uint32_t i = 0; i < kGuard; ++i) ASSERT_EQ(buf[static_cast<size_t>(cap) + i], kGuardByte) << what << cap;
+    }
+    std::vector<char> exact(static_cast<size_t>(m) + kGuard, kGuardByte);
+    ASSERT_EQ(f(in.data(), uint32_t(in.size()), exact.data(), uint32_t(m)), m) << what;
+    for (uint32_t i = 0; i < kGuard; ++i) ASSERT_EQ(exact[static_cast<size_t>(m) + i], kGuardByte) << what;
+    std::vector<char> big(static_cast<size_t>(case_bound(uint32_t(in.size()))));
+    ASSERT_EQ(f(in.data(), uint32_t(in.size()), big.data(), uint32_t(big.size())), m) << what;
+}
+
 TEST(UnicodeCase, OverflowLeavesGuardIntact) {
-    const std::string ins[] = {"hello world", "Straße ΣΑΣ ŉ İ", "\xFF\xFF abc", std::string(300, 'x') + "ß"};
+    // Mixes Σ (Final_Sigma both ways), invalid subparts, U+0130, U+0390, ß, ŉ, 'I'.
+    const std::string ins[] = {"hello world",
+                               "Straße ΣΑΣ ŉ İ",
+                               "\xFF\xFF abc",
+                               std::string(300, 'x') + "ß",
+                               "ΑΣ\x80Σ' İΐ\xE1\x80Σ ISTANBUL \xF1\x80\x80ΑΣ",
+                               "ΐİΣ\xC0\xAFIıΣ'Β\xFF"};
     for (const std::string& in : ins) {
-        const int64_t m = to_upper(in.data(), uint32_t(in.size()), nullptr, 0);
-        ASSERT_GT(m, 0);
-        for (int64_t cap = 0; cap < m; ++cap) {
-            std::vector<char> buf(static_cast<size_t>(cap) + kGuard, kGuardByte);
-            EXPECT_EQ(to_upper(in.data(), uint32_t(in.size()), buf.data(), uint32_t(cap)), kUnicodeOverflow);
-            for (uint32_t i = 0; i < kGuard; ++i) ASSERT_EQ(buf[static_cast<size_t>(cap) + i], kGuardByte);
+        for (InvalidUtf8 inv : {InvalidUtf8::kReplace, InvalidUtf8::kCopy}) {
+            for (CaseMapping m : {CaseMapping::kFull, CaseMapping::kSimple}) {
+                sweep_overflow(upper_f(m, inv), in, "upper ");
+                sweep_overflow(lower_f(m, inv), in, "lower ");
+            }
+            for (CaseFolding f : {CaseFolding::kFull, CaseFolding::kSimple}) {
+                for (bool turkic : {false, true}) sweep_overflow(fold_f(f, turkic, inv), in, "fold ");
+            }
         }
-        std::vector<char> big(static_cast<size_t>(case_bound(uint32_t(in.size()))));
-        EXPECT_EQ(to_upper(in.data(), uint32_t(in.size()), big.data(), uint32_t(big.size())), m);
     }
     EXPECT_EQ(to_upper(nullptr, 0, nullptr, 0), 0);
     EXPECT_EQ(case_fold(nullptr, 0, nullptr, 0), 0);
+}
+
+TEST(UnicodeCase, CaseBoundFits) {
+    static_assert(case_bound_fits(0), "empty fits");
+    static_assert(case_bound_fits(UINT32_MAX / kCaseExpansion), "largest fitting length");
+    static_assert(!case_bound_fits(UINT32_MAX / kCaseExpansion + 1), "first length past uint32 cap");
+    EXPECT_EQ(case_bound(UINT32_MAX / kCaseExpansion), uint64_t(UINT32_MAX / kCaseExpansion) * kCaseExpansion);
+    EXPECT_GT(case_bound(UINT32_MAX), uint64_t(UINT32_MAX));
 }
 
 TEST(UnicodeCase, AsciiMatchesUtf8CaseMap) {

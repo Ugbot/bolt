@@ -25,6 +25,7 @@ char g_ascii[kBufBytes];
 char g_mixed[kBufBytes];
 char g_out[kBufBytes * kCaseExpansion];
 char g_upper[kBufBytes * kCaseExpansion];
+char g_ascii_lower[kBufBytes];
 
 template <typename F>
 void run_bytes(const char* name, const char* buf, uint32_t len, F f) {
@@ -71,8 +72,12 @@ int main() {
               [](const char* s, uint32_t n) { return to_lower(s, n, g_out, kOut); });
     run_bytes("ascii  unicode::case_fold full", g_ascii, kBufBytes,
               [](const char* s, uint32_t n) { return case_fold(s, n, g_out, kOut); });
-    run_bytes("ascii  unicode::caseless_equal (self)", g_ascii, kBufBytes,
-              [](const char* s, uint32_t n) { return int64_t(caseless_equal(s, n, g_ascii, n)); });
+    // Against a lower-cased copy: never byte-equal, so the fold stream runs
+    // (comparing g_ascii with itself would only measure the memcmp shortcut).
+    const int64_t ascii_lower_len = to_lower(g_ascii, kBufBytes, g_ascii_lower, kBufBytes);
+    if (ascii_lower_len != int64_t(kBufBytes)) return 1;
+    run_bytes("ascii  unicode::caseless_equal (vs lower)", g_ascii, kBufBytes,
+              [](const char* s, uint32_t n) { return int64_t(caseless_equal(s, n, g_ascii_lower, n)); });
 
     run_bytes("mixed  kernels::utf8_case_map upper", g_mixed, mixed, [](const char* s, uint32_t n) {
         return bolt::kernels::utf8::utf8_case_map(s, n, true, g_out);

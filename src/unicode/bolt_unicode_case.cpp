@@ -44,6 +44,13 @@ BOLT_FORCE_INLINE bool sink_put(Sink* BOLT_RESTRICT k, const char* BOLT_RESTRICT
 }
 
 BOLT_FORCE_INLINE bool sink_cp(Sink* BOLT_RESTRICT k, uint32_t cp) noexcept {
+    assert(k != nullptr);
+    if (!k->measure && k->n + 4 <= k->cap) {   // room for any scalar: encode in place
+        const uint32_t m = utf8_encode(cp, k->dst + k->n);
+        assert(m >= 1 && m <= 4);
+        k->n += m;
+        return true;
+    }
     char enc[4];
     const uint32_t m = utf8_encode(cp, enc);
     assert(m >= 1 && m <= 4);

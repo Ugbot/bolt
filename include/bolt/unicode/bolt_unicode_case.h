@@ -16,6 +16,11 @@
 //   more Case_Ignorable characters, and not followed by zero or more
 //   Case_Ignorable characters followed by a Cased character. The context is
 //   the whole input string, not a word. kSimple never applies it.
+//   The regex is read literally: a code point that is both Cased and
+//   Case_Ignorable (U+0345, U+02B0 and other Lm/Mn with Other_Lowercase)
+//   counts as Cased on both sides, as in Java. ICU and CPython skip it as
+//   ignorable first, so "a\u03A3\u0345" lowers to "a\u03C3\u0345" here and
+//   to "a\u03C2\u0345" there (pinned by the FinalSigma tests).
 // - case_fold: kSimple is CaseFolding C+S, kFull is C+F. turkic = true
 //   replaces only the two T entries (U+0049 -> U+0131, U+0130 -> U+0069).
 // - Invalid UTF-8: each maximal subpart IS U+FFFD for context (not Cased, not
@@ -25,8 +30,11 @@
 // Output convention (contract §5): returns bytes written (>= 0), or
 // kUnicodeOverflow when cap is too small (nothing is written past cap; dst
 // contents are then unspecified), or kUnicodeInvalid. dst == nullptr with
-// cap == 0 measures the exact size. cap >= case_bound(len) never overflows.
-// src and dst must not overlap.
+// cap == 0 measures the exact size. cap >= case_bound(len) never overflows;
+// cap is a uint32_t, so that guarantee is only reachable while
+// case_bound_fits(len) (len <= UINT32_MAX / kCaseExpansion, ~1.43 GB).
+// Above that, measure first or split the input at a code-point boundary;
+// never narrow case_bound(len) to uint32_t. src and dst must not overlap.
 //
 // RULES: No exceptions, no heap, all fns noexcept, bounded loops.
 // Layering: includes only bolt/bolt_*.h leaf headers and bolt/unicode/*.
@@ -55,6 +63,12 @@ BOLT_FORCE_INLINE uint64_t case_bound(uint32_t len) noexcept {
     const uint64_t b = static_cast<uint64_t>(len) * kCaseExpansion;
     assert(b >= len);
     return b;
+}
+
+// True when case_bound(len) fits a uint32_t cap, i.e. one call with
+// cap = uint32_t(case_bound(len)) can never return kUnicodeOverflow.
+BOLT_FORCE_INLINE constexpr bool case_bound_fits(uint32_t len) noexcept {
+    return static_cast<uint64_t>(len) * kCaseExpansion <= UINT32_MAX;
 }
 
 int64_t to_upper(const char* BOLT_RESTRICT s, uint32_t len, char* BOLT_RESTRICT dst, uint32_t cap,
