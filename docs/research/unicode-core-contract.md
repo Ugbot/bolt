@@ -476,8 +476,9 @@ struct TokenCursor {
     uint8_t  bound, ascii, finished, _pad;// bound: s/len latched; ascii: whole-value utf8_is_ascii result; finished: segment_finish done
     uint64_t b[kTokenizeChunkBytes + 2];  // segment_feed_bound(chunk) or segment_finish output
 };
-void     token_cursor_init(TokenCursor* c) noexcept;
+void     token_cursor_init(TokenCursor* c) noexcept;                  // zeroes the fields before b[] only (b[] is last)
 constexpr uint64_t token_scratch_bound(const TokenizerOptions& o) noexcept;   // exact formula below
+constexpr bool tokenizer_options_valid(const TokenizerOptions& o, uint64_t buf_cap) noexcept;   // 1 <= max_token_bytes <= kTokenMaxBytesCap && buf_cap >= token_scratch_bound(o)
 uint32_t tokenize_next(TokenCursor* BOLT_RESTRICT c, const char* BOLT_RESTRICT s, uint32_t len,
                        const TokenizerOptions& o, Token* out, char* buf, uint32_t buf_cap) noexcept; // 1 = token in buf[0..len), 0 = end
 bool     token_segment_is_word(const char* seg, uint32_t n) noexcept;   // the gc rule below; exposed for tests
@@ -488,16 +489,20 @@ bool     token_segment_is_word(const char* seg, uint32_t n) noexcept;   // the g
 - Every later call must pass the same `s` and `len`, which is asserted.
 - In the general path, the cursor feeds `kTokenizeChunkBytes` pieces from `pos`, consumes boundaries from `b[]`, and carries `seg_start` across chunks. At `pos == len` it calls `segment_finish` once (`finished = 1`), which yields any pending boundary and eot.
 - A return of 0 means end, and it is idempotent.
+- `token_cursor_init` zeroes only the fields before `b[]`: `b[]` is always written by a refill before it is read, and zeroing its ~2 KiB per row doubled the ASCII path's cost on short values.
+- In a release build `tokenize_next` also returns 0 when `tokenizer_options_valid(o, buf_cap)` fails, which reads as "no words". Consumers call `tokenizer_options_valid` once per column, before the row loop, and refuse the column when it is false.
+- For single-needle matching (has_word and similar), consumers fold the needle once with `tokenize_next`, search each haystack for its bytes and confirm a hit on rule-1 word boundaries. Tokenizing every row costs about 4x `token_match_one` on the ASCII path and 15x on the general path (bench_text_tokenize, G2CHK-1351).
 
 **Rule (persisted as word rule 1):**
 - Segments come from the UAX #29 word segmenter with `kSearchWordTailoringV1`.
 - A segment is a token iff it contains a code point with gc in {L*, Nd, Nl, No, Pc} (`token_segment_is_word`).
-- Each token's source is first cut to its longest grapheme-boundary prefix of at most S = `kTokenSrcFactor * max_token_bytes` bytes, using `grapheme_next`. Then, in order:
+- Each token's source is first cut to its longest grapheme-boundary prefix of at most S = `kTokenSrcFactor * max_token_bytes` bytes, using `grapheme_next` (the segment read as a string of its own). When the first grapheme alone is longer than S, so that prefix would be empty, the source is instead cut to its longest code-point-boundary prefix of at most S bytes (for example "a" + 700 x U+0301 at `max_token_bytes` = 64: the source is cut to "a" + 127 marks, 255 bytes, step 5 then keeps "a" + 31 marks, 63 bytes, and `truncated` is 1). Then, in order:
   1. If `norm != kNone` or `strip_diacritics`: NFD (NFKD when `kNFKC`).
   2. If `strip_diacritics`: drop every code point with gc = **Mn**, and only those. This is a documented part of rule v1: it also removes Mn vowel signs, viramas and other nonspacing marks in Indic, Thai and Hebrew text, not only Latin diacritics. Mc and Me are kept.
   3. Case fold (`kSimple` = C+S, `kFull` = C+F, `kNone` = no fold).
   4. If `norm != kNone` or `strip_diacritics`: a **full** `nf_normalize(kNFC, or kNFKC when norm == kNFKC)` of the folded text, not composition alone. Folding can break canonical order: U+0345 (ccc 240) folds to U+03B9 (ccc 0).
   5. Truncate to `max_token_bytes` at a code-point boundary, setting `truncated`.
+- A token whose output is empty after step 5 is dropped, so every emitted token has `len >= 1`. That happens exactly when the word's first output code point (or the EF BF BD of an invalid subpart) is wider than `max_token_bytes`, which needs `max_token_bytes < 4`: at 1, "ą" and "中" are dropped; at 2, "中" is. ASCII words are never dropped. Consumers use 64 or 255.
 - Invalid subparts are U+FFFD (§5): gc So, so they are not word characters, but WB4 may attach marks to them. In the output they are emitted as EF BF BD (kReplace).
 
 **Scratch.** `buf` is partitioned internally into two halves of H bytes each, ping-ponged between stages. The final token is copied to `buf[0..len)`.

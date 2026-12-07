@@ -8,7 +8,10 @@
 // - has_word: today's token_compile + token_match_one (ASCII, ci) beside a
 //   tokenizer scan comparing each token with the folded needle;
 // - non-ASCII rows (Polish, German, Greek, Cyrillic, CJK) through the general
-//   path with the default options and with NFC + strip_diacritics.
+//   path with the default options and with NFC + strip_diacritics;
+// - short ASCII rows (8, 16, 32 bytes) for words_add_bytes and the tokenizer's
+//   ASCII path, where the per-row fixed cost (cursor init, bind) dominates.
+// Every line reports ns/row as well as ns/byte.
 
 #include <chrono>
 #include <cstdint>
@@ -34,18 +37,23 @@ char g_ascii[kRows * kRowBytes];
 char g_mixed[kRows * kRowBytes];
 uint32_t g_ascii_len[kRows];
 uint32_t g_mixed_len[kRows];
+char g_short[kRows * kRowBytes];
+uint32_t g_short_len[kRows];
 uint64_t g_slots[kSetSlots];
 char g_scratch[1u << 20];
 
-void fill(char* dst, uint32_t* lens, const char* const* words, uint32_t nw) {
+// Rows of whole words up to row_bytes (<= kRowBytes); a word longer than
+// row_bytes is cut so that no row is empty.
+void fill(char* dst, uint32_t* lens, const char* const* words, uint32_t nw, uint32_t row_bytes = kRowBytes) {
     uint32_t w = 0;
     for (uint32_t r = 0; r < kRows; ++r) {
         char* row = dst + size_t(r) * kRowBytes;
         uint32_t n = 0;
-        for (;;) {   // bounded: stops when the next word does not fit kRowBytes
+        for (;;) {   // bounded: stops when the next word does not fit row_bytes
             const char* x = words[(w++ * 7u + r) % nw];
-            const uint32_t k = static_cast<uint32_t>(std::strlen(x));
-            if (n + k > kRowBytes) break;
+            uint32_t k = static_cast<uint32_t>(std::strlen(x));
+            if (n == 0 && k > row_bytes) k = row_bytes;
+            if (n + k > row_bytes) break;
             std::memcpy(row + n, x, k);
             n += k;
         }
@@ -68,8 +76,9 @@ void run_rows(const char* name, const char* col, const uint32_t* lens, F f) {
         for (uint32_t r = 0; r < kRows; ++r) sink += f(vcol + size_t(r) * kRowBytes, lens[r]);
     const double s = std::chrono::duration<double>(Clock::now() - t0).count();
     const double bytes = double(total(lens)) * kReps;
-    std::printf("%-52s %8.1f MB/s %7.2f ns/byte  (sink %llu)\n", name, bytes / s / 1e6, s * 1e9 / bytes,
-                static_cast<unsigned long long>(sink & 0xFF));
+    const double rows = double(kRows) * kReps;
+    std::printf("%-56s %8.1f MB/s %7.2f ns/byte %7.1f ns/row  (sink %llu)\n", name, bytes / s / 1e6,
+                s * 1e9 / bytes, s * 1e9 / rows, static_cast<unsigned long long>(sink & 0xFF));
 }
 
 WordSet g_set;
@@ -154,5 +163,21 @@ int main() {
     reset_set();
     run_rows("mixed  bloom: tokenizer NFC + strip_diacritics", g_mixed, g_mixed_len,
              [&](const char* s, uint32_t n) { return tokenize_into_set(s, n, folded, false); });
+
+    static const char* const kShortWords[] = {"user_id=4711 ok ", "GET ", "200 ", "level=INFO ", "id ", "ok ",
+                                              "latency_ms=12 ", "FOX, "};
+    for (uint32_t rb : {8u, 16u, 32u}) {
+        fill(g_short, g_short_len, kShortWords, sizeof kShortWords / sizeof kShortWords[0], rb);
+        char name[64];
+        std::snprintf(name, sizeof name, "short%-2u bloom: words_add_bytes (rule 0)", rb);
+        reset_set();
+        run_rows(name, g_short, g_short_len, [](const char* s, uint32_t n) {
+            return uint64_t(words_add_bytes(reinterpret_cast<const uint8_t*>(s), n, &g_set));
+        });
+        std::snprintf(name, sizeof name, "short%-2u bloom: tokenizer ASCII path + hash (rule 1)", rb);
+        reset_set();
+        run_rows(name, g_short, g_short_len,
+                 [&](const char* s, uint32_t n) { return tokenize_into_set(s, n, bloom, false); });
+    }
     return 0;
 }

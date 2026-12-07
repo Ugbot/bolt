@@ -23,8 +23,11 @@
 //        can break canonical order: U+0345, ccc 240, folds to U+03B9, ccc 0);
 //     5. truncate to max_token_bytes at a code-point boundary.
 //   Token::truncated is 1 when step 5 cut bytes or the source cut dropped any.
-//   A token whose transformed text is empty is dropped (not reachable with the
-//   16.0.0 tables; the guard keeps the len >= 1 promise for hashing consumers).
+//   A token whose output is empty is dropped, so every emitted token has
+//   len >= 1. This happens when the word's first code point (or the EF BF BD
+//   of an invalid subpart) is wider than max_token_bytes, which needs
+//   max_token_bytes < 4: max 1 drops "ą" and "中", max 2 drops "中". ASCII is
+//   never affected. Every real consumer uses 64 or 255.
 // - Invalid UTF-8: each maximal subpart is U+FFFD (gc So, WB Other), never a
 //   word character, though WB4 attaches following marks to it. Any invalid
 //   subpart that reaches a token's output is written as EF BF BD.
@@ -47,7 +50,10 @@
 // words; "Łódź" strips to "łodz" ("ł" has no decomposition).
 //
 // SCRATCH: tokenize_next takes buf[buf_cap], buf_cap >= token_scratch_bound(o)
-// (asserted; a release build returns 0 rather than write past buf_cap). It is
+// (asserted; a release build returns 0 rather than write past buf_cap, which
+// reads as "no tokens"). Consumers check tokenizer_options_valid(o, buf_cap)
+// once per column, before the row loop, and refuse the column when it fails;
+// otherwise a mis-sized arena silently indexes no words. It is
 // split into two halves of H bytes that the stages ping-pong between; the
 // token ends in buf[0..len). For the default options at max_token_bytes =
 // kBloomWordMaxBytes, cursor + scratch fit kTokenStackScratchBytes (the
@@ -61,7 +67,16 @@
 // utf8_is_ascii once over the value; every later call must pass the same s
 // and len (asserted; a release build keeps using the bound pair). The general
 // path feeds kTokenizeChunkBytes at a time to segment_feed and carries the
-// open segment's start across chunks.
+// open segment's start across chunks. token_cursor_init zeroes only the
+// fields before b[] (refill writes b[] before any read), so a cursor per short
+// row costs offsetof(TokenCursor, b) = 72 bytes of stores, not sizeof(TokenCursor).
+//
+// SINGLE-NEEDLE MATCHING (has_word and similar): do not tokenize every row.
+// Fold the needle once with tokenize_next, search each haystack for those
+// bytes, and confirm a hit by checking that it lies on rule-1 word boundaries
+// (segment the hit's neighbourhood with the same tailoring). Tokenizing whole
+// rows costs ~4x token_match_one on the ASCII path and ~15x on the general path
+// (bench_text_tokenize).
 //
 // RULES: no exceptions, no heap, all fns noexcept, bounded loops, caller-owned
 // output. Kernels may include the core; the core never includes kernels.
@@ -69,6 +84,7 @@
 #pragma once
 
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -122,7 +138,7 @@ struct TokenCursor {
     uint32_t nb, ib;             // boundaries in b[], next unread index
     uint32_t seg_start;          // start of the current, not yet closed segment (carried across chunks)
     uint8_t  bound, ascii, finished, _pad;   // bound: s/len latched; ascii: utf8_is_ascii(value); finished: segment_finish done
-    uint64_t b[::bolt::unicode::kTokenizeChunkBytes + 2];   // segment_feed_bound(chunk) or segment_finish output
+    uint64_t b[::bolt::unicode::kTokenizeChunkBytes + 2];   // segment_feed_bound(chunk) or segment_finish output; last member
 };
 
 namespace tokenize_detail {
@@ -167,11 +183,27 @@ static_assert(sizeof(TokenCursor) +
                   ::bolt::unicode::kTokenStackScratchBytes,
               "cursor + default scratch fit the stack budget of G2CHK-1353 add_bytes");
 
+// True iff tokenize_next accepts o with a buffer of buf_cap bytes. Check it
+// once per column before the row loop: a release-mode tokenize_next returns 0
+// (end) on invalid options, indistinguishable from a value with no words.
+constexpr bool tokenizer_options_valid(const TokenizerOptions& o, uint64_t buf_cap) noexcept {
+    return o.max_token_bytes >= 1u && o.max_token_bytes <= ::bolt::unicode::kTokenMaxBytesCap &&
+           buf_cap >= token_scratch_bound(o);
+}
+
+static_assert(tokenizer_options_valid(TokenizerOptions{}, token_scratch_bound(TokenizerOptions{})),
+              "default options are valid with exactly token_scratch_bound bytes");
+
+// Zeroes the fields before b[] only: b[] is written by refill before any read
+// (and never touched by the ASCII path), and zeroing its 2 KiB per row was
+// half the ASCII path's cost on short values.
 BOLT_FORCE_INLINE void token_cursor_init(TokenCursor* c) noexcept {
+    static_assert(offsetof(TokenCursor, b) + sizeof(TokenCursor::b) == sizeof(TokenCursor),
+                  "b[] is the last member of TokenCursor");
     assert(c != nullptr);
-    std::memset(c, 0, sizeof(TokenCursor));
+    std::memset(c, 0, offsetof(TokenCursor, b));
     ::bolt::unicode::segment_init(&c->seg, ::bolt::unicode::BreakKind::kWord, &kSearchWordTailoringV1);
-    assert(c->bound == 0 && c->finished == 0);
+    assert(c->bound == 0 && c->finished == 0 && c->ib == 0 && c->nb == 0);
 }
 
 // The token predicate of rule 1: seg[0..n) holds a code point with gc in
@@ -250,7 +282,7 @@ BOLT_FORCE_INLINE uint32_t copy_replacing(const char* BOLT_RESTRICT src, uint32_
 }
 
 // Drops every gc Mn code point of the valid UTF-8 p[0..n), in place.
-BOLT_FORCE_INLINE uint32_t strip_mn(char* p, uint32_t n) noexcept {
+BOLT_FORCE_INLINE uint32_t strip_mn(char* BOLT_RESTRICT p, uint32_t n) noexcept {
     assert(p != nullptr || n == 0);
     uint32_t i = 0, o = 0;
     for (uint32_t guard = 0; guard < n && i < n; ++guard) {   // bounded: each step consumes >= 1 byte
@@ -268,7 +300,7 @@ BOLT_FORCE_INLINE uint32_t strip_mn(char* p, uint32_t n) noexcept {
 
 // Longest prefix of the valid UTF-8 p[0..n) of at most lim bytes that ends
 // on a code-point boundary.
-BOLT_FORCE_INLINE uint32_t cp_prefix(const char* p, uint32_t n, uint32_t lim) noexcept {
+BOLT_FORCE_INLINE uint32_t cp_prefix(const char* BOLT_RESTRICT p, uint32_t n, uint32_t lim) noexcept {
     assert(p != nullptr || n == 0);
     if (n <= lim) return n;
     uint32_t k = lim;
@@ -279,8 +311,9 @@ BOLT_FORCE_INLINE uint32_t cp_prefix(const char* p, uint32_t n, uint32_t lim) no
 
 // Steps 1-4 on src[0..n) (n <= S), ping-ponging between the halves a and b
 // (h bytes each). Returns the half holding the result; its length in *out_len.
-BOLT_FORCE_INLINE const char* transform(const char* src, uint32_t n, const TokenizerOptions& o, char* a, char* b,
-                                        uint32_t h, uint32_t* out_len) noexcept {
+BOLT_FORCE_INLINE const char* transform(const char* BOLT_RESTRICT src, uint32_t n, const TokenizerOptions& o,
+                                        char* BOLT_RESTRICT a, char* BOLT_RESTRICT b, uint32_t h,
+                                        uint32_t* BOLT_RESTRICT out_len) noexcept {
     assert(src != nullptr && a != nullptr && b != nullptr && out_len != nullptr);
     const bool nf = needs_nf(o);
     const bool compat = o.norm == TokenNorm::kNFKC;
@@ -313,8 +346,9 @@ BOLT_FORCE_INLINE const char* transform(const char* src, uint32_t n, const Token
 
 // Builds the token of the word segment s[beg..end) into buf[0..out->len).
 // False: the output is empty (the caller drops the token).
-BOLT_FORCE_INLINE bool emit_general(const char* s, uint32_t beg, uint32_t end, const TokenizerOptions& o,
-                                    Token* out, char* buf) noexcept {
+BOLT_FORCE_INLINE bool emit_general(const char* BOLT_RESTRICT s, uint32_t beg, uint32_t end,
+                                    const TokenizerOptions& o, Token* BOLT_RESTRICT out,
+                                    char* BOLT_RESTRICT buf) noexcept {
     assert(s != nullptr && out != nullptr && buf != nullptr);
     assert(beg < end);
     const uint32_t src_cap = uc::kTokenSrcFactor * o.max_token_bytes;
@@ -434,8 +468,7 @@ BOLT_FORCE_INLINE uint32_t tokenize_next(TokenCursor* BOLT_RESTRICT c, const cha
     assert(c != nullptr && out != nullptr && buf != nullptr);
     assert(o.max_token_bytes >= 1u && o.max_token_bytes <= ::bolt::unicode::kTokenMaxBytesCap);
     assert(uint64_t(buf_cap) >= token_scratch_bound(o));
-    if (o.max_token_bytes < 1u || o.max_token_bytes > ::bolt::unicode::kTokenMaxBytesCap) return 0;
-    if (uint64_t(buf_cap) < token_scratch_bound(o)) return 0;
+    if (!tokenizer_options_valid(o, buf_cap)) return 0;   // release: see tokenizer_options_valid
     if (!c->bound) tokenize_detail::bind(c, s, len, false);
     assert(c->s == s && c->len == len);   // rebinding a cursor to another value is a caller bug
     if (c->ascii) return tokenize_detail::next_ascii(c, o, out, buf);

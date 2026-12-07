@@ -755,6 +755,60 @@ TEST(TextTokenize, EmptyAndSeparatorOnly) {
     EXPECT_TRUE(toks(u(0x3000) + u(0x2014)).empty());
 }
 
+TEST(TextTokenize, OptionsValid) {
+    const TokenizerOptions d;
+    EXPECT_TRUE(tokenizer_options_valid(d, token_scratch_bound(d)));
+    EXPECT_FALSE(tokenizer_options_valid(d, token_scratch_bound(d) - 1));
+    TokenizerOptions o = d;
+    o.max_token_bytes = 0;
+    EXPECT_FALSE(tokenizer_options_valid(o, 1u << 30));
+    o.max_token_bytes = uc::kTokenMaxBytesCap + 1;
+    EXPECT_FALSE(tokenizer_options_valid(o, 1u << 30));
+    o.max_token_bytes = uc::kTokenMaxBytesCap;
+    EXPECT_TRUE(tokenizer_options_valid(o, token_scratch_bound(o)));
+    // The 1,536 B default buffer is too small once norm/strip are on.
+    TokenizerOptions n = opts(TokenFold::kFull, TokenNorm::kNFC, true, kBloomWordMaxBytes);
+    EXPECT_FALSE(tokenizer_options_valid(n, token_scratch_bound(opts(TokenFold::kFull, TokenNorm::kNone, false,
+                                                                     kBloomWordMaxBytes))));
+}
+
+TEST(TextTokenize, InitOnDirtyCursor) {
+    // token_cursor_init leaves b[] as it was; refill must write it before any read.
+    const std::string s = std::string(uc::kTokenizeChunkBytes + 7, 'q') + " Kradzie" + u(0x017C) + " " + u(0x65E5);
+    for (bool general : {false, true}) {
+        TokenCursor c;
+        std::memset(&c, 0xA5, sizeof c);
+        token_cursor_init(&c);
+        if (general) tokenize_detail::bind(&c, s.data(), static_cast<uint32_t>(s.size()), true);
+        const TokenizerOptions o;
+        std::vector<char> buf(token_scratch_bound(o));
+        Token t{};
+        std::vector<std::string> got;
+        for (int guard = 0; guard < 8; ++guard) {
+            if (!tokenize_next(&c, s.data(), static_cast<uint32_t>(s.size()), o, &t, buf.data(),
+                               static_cast<uint32_t>(buf.size())))
+                break;
+            got.emplace_back(buf.data(), t.len);
+        }
+        EXPECT_EQ(got, texts(reference(s, o))) << "general=" << general;
+    }
+}
+
+TEST(TextTokenize, MaxBelowFourDropsWideFirstCodePoint) {
+    // A word whose first code point is wider than max_token_bytes has empty
+    // output and is dropped (documented in the header); ASCII is unaffected.
+    for (TokenFold f : {TokenFold::kNone, TokenFold::kFull}) {
+        EXPECT_TRUE(run(u(0x0105), opts(f, TokenNorm::kNone, false, 1), false).empty());
+        EXPECT_TRUE(run(u(0x4E2D), opts(f, TokenNorm::kNone, false, 2), false).empty());
+        EXPECT_EQ(texts(run(u(0x4E2D), opts(f, TokenNorm::kNone, false, 3), false)),
+                  (std::vector<std::string>{u(0x4E2D)}));
+        EXPECT_EQ(texts(run("ab " + u(0x0105) + "c", opts(f, TokenNorm::kNone, false, 1), false)),
+                  (std::vector<std::string>{"a"}));
+        EXPECT_EQ(toks("Ab_9 xy", opts(f, TokenNorm::kNone, false, 1)),
+                  (std::vector<std::string>{f == TokenFold::kNone ? "A" : "a", "x"}));
+    }
+}
+
 TEST(TextTokenizeDeathTest, SmallScratchAsserts) {
     const TokenizerOptions o;
     std::vector<char> buf(token_scratch_bound(o));
