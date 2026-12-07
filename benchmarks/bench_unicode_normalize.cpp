@@ -1,10 +1,18 @@
 // bench_unicode_normalize.cpp — bolt::unicode UAX #15 normalisation throughput (G2CHK-1360).
 //
-// 1 thread, MB/s of input. memcpy is the reference row: ASCII and
-// already-normalised input take the fast paths (utf8_is_ascii + memcpy, or the
-// quick-check scan + one prefix copy) and should sit close to it. The other
-// rows are the slow path: decomposed Latin to NFC, precomposed Latin to NFD,
-// Hangul syllables to NFD and back, and compatibility text to NFKC.
+// 1 thread, MB/s of input. memcpy is the reference row. ASCII takes one
+// copy-and-OR pass; already-normalised non-ASCII input takes the quick-check
+// scan (one decode plus one property-record read per code point) and one
+// prefix copy. Measured on the review machine (Apple M-series, RelWithDebInfo,
+// 2026-12-07): ASCII about 0.5-0.6x memcpy, already-NFC Polish about 1 GB/s
+// against memcpy's 60-75 GB/s, so the contract §12 "within a few % of
+// memcpy" holds for neither; it needs an owner decision or amendment
+// (recorded on G2CHK-1360). The "1 decomposed char first" rows check that one
+// early decomposed character does not push the rest of the input onto the
+// slow path (fast-path resumption). The other rows are the slow path:
+// decomposed Latin to NFC, precomposed Latin to NFD, Hangul syllables to NFD
+// and back, and compatibility text to NFKC. The short rows show per-call cost
+// for column-sized values.
 
 #include <chrono>
 #include <cstdint>
@@ -78,6 +86,31 @@ int main() {
     row("NFC  ASCII", NormForm::kNFC, len);
     row("NFKD ASCII", NormForm::kNFKD, len);
 
+    // Short column values: per-call overhead against utf8_is_ascii + memcpy.
+    for (uint32_t sl : {16u, 64u}) {
+        char name[64];
+        std::snprintf(name, sizeof name, "is_ascii+memcpy (ASCII, %u B values)", sl);
+        run(name, len, [sl](const char* in, uint32_t n) {
+            int64_t t = 0;
+            for (uint32_t o = 0; o + sl <= n; o += sl) {
+                if (utf8_is_ascii(in + o, sl)) memcpy(g_out + o, in + o, sl);
+                t += g_out[o];
+            }
+            return t;
+        });
+        std::snprintf(name, sizeof name, "NFC  ASCII, %u B values", sl);
+        run(name, len, [sl](const char* in, uint32_t n) {
+            int64_t t = 0;
+            for (uint32_t o = 0; o + sl <= n; o += sl) t += nf_normalize(NormForm::kNFC, in + o, sl, g_out + o, sl);
+            return t;
+        });
+    }
+
+    // One decomposed character at the start, then ASCII (review repro).
+    memcpy(g_in, "e\xCC\x81", 3);
+    row("NFC  1 decomposed char first, then ASCII", NormForm::kNFC, len);
+    row("NFD  1 decomposed char first, then ASCII", NormForm::kNFD, len);
+
     // Polish, precomposed: already NFC.
     const uint32_t pl[] = {'Z', 0x0105, 'b', 0x0119, ' ', 0x0141, 0x00F3, 'd', 0x017A, ' ', 'k', 'r', 'a', 'd', 'z',
                            'i', 'e', 0x017C, ' '};
@@ -86,6 +119,11 @@ int main() {
     row("NFC  Polish, already NFC (fast path)", NormForm::kNFC, len);
     row("NFKC Polish, already NFC (fast path)", NormForm::kNFKC, len);
     row("NFD  Polish precomposed -> decomposed", NormForm::kNFD, len);
+    memcpy(g_in, "e\xCC\x81", 3);   // replaces "Z" + first byte of U+0105: still valid UTF-8 below
+    g_in[3] = 'x';
+    row("NFC  Polish, 1 decomposed char first", NormForm::kNFC, len);
+    memcpy(g_in + len - 4, "e\xCC\x81 ", 4);
+    row("NFC  Polish, decomposed char first and last", NormForm::kNFC, len);
 
     // Same text decomposed: NFC has to compose it.
     const uint32_t pld[] = {'Z', 'a', 0x0328, 'b', 'e', 0x0328, ' ', 0x0141, 'o', 0x0301, 'd', 'z', 0x0301, ' ',

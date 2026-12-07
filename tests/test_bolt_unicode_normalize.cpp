@@ -7,7 +7,8 @@
 // Also: quick-check consistency, stream-safe CGJ insertion against an
 // in-test reimplementation of the contract §7 pseudo-code, the fast-path
 // restart point, overflow guards, measure == write, the three InvalidUtf8
-// policies and nf_bound at the worst inputs.
+// policies and nf_bound at the worst inputs; fast-path resumption against a
+// piecewise oracle; detail::nf_decompose_ordered against nf_normalize.
 // Test code may use std::string / std::vector / std::ifstream (contract §0).
 
 #include <gtest/gtest.h>
@@ -250,6 +251,17 @@ TEST(UnicodeNormalize, TablePropertiesBehindTheProofs) {
         const bool canon_all = lead == n, compat_all = kl == kn;
         if ((lead > kl || trail > kt || (canon_all && !compat_all)) && ++failures <= 20) {
             ADD_FAILURE() << "non-starter counts U+" << std::hex << cp;
+        }
+        // The one-read test behind detail::nf_stream_safe_step: "NFKD is only
+        // non-starters" is exactly lead != 0 && lead == trail.
+        uint32_t kd[kNfDecompCp];
+        uint32_t kdn = decompose(cp, true, kd);
+        if (kdn == 0) kd[kdn++] = cp;
+        uint32_t k_lead = 0;
+        while (k_lead < kdn && combining_class(kd[k_lead]) != 0) ++k_lead;
+        const bool all_ns = k_lead == kdn;
+        if (detail::nfkd_all_nonstarters(props(cp)) != all_ns && ++failures <= 20) {
+            ADD_FAILURE() << "nfkd_all_nonstarters U+" << std::hex << cp;
         }
     }
     EXPECT_EQ(failures, 0u);
@@ -526,6 +538,115 @@ TEST(UnicodeNormalize, RandomInvariants) {
                   nf_is_normalized(kForms[fi], s.data(), static_cast<uint32_t>(s.size())) == same;
         }
         if ((!ok || !ok2) && ++failures <= 10) ADD_FAILURE() << "input " << hexs(s);
+    }
+    EXPECT_EQ(failures, 0u);
+}
+
+// Behind the buf_push shortcut: no primary composite has two starters where
+// either one is ASCII.
+TEST(UnicodeNormalize, AsciiNeverComposesWithAStarter) {
+    // Every non-Hangul pair is a kCompKeys entry (Hangul pairs are jamo / syllables).
+    uint32_t failures = 0;
+    for (uint32_t i = 0; i < kCompCount; ++i) {
+        const uint32_t a = static_cast<uint32_t>(kCompKeys[i] >> 21), b = static_cast<uint32_t>(kCompKeys[i] & 0x1FFFFF);
+        ASSERT_EQ(compose_pair(a, b), kCompValues[i]);
+        if (combining_class(b) == 0 && (a < 0x80 || b < 0x80) && ++failures <= 10) {
+            ADD_FAILURE() << std::hex << "U+" << a << " U+" << b;
+        }
+    }
+    EXPECT_EQ(failures, 0u);
+    EXPECT_GT(kCompCount, 900u);
+}
+
+// Fast-path resumption (review of d78ba7a): after one character that needs
+// work, the slow path hands back to the quick-check scan. Normalisation is
+// local between restart points that end every interaction (ASCII space, or
+// U+0142: ccc 0, QC Yes in every form, no decomposition, NFKD trail 0), so
+// nf(A sep B sep ...) == nf(A) sep nf(B) sep ... is an exact oracle. Long
+// inputs mix short dirty chunks with long clean runs, so resumptions with
+// small and large gains (and the backoff) all happen.
+TEST(UnicodeNormalize, ResumptionMatchesPiecewise) {
+    const uint32_t pool[] = {'a', 'e', 'x', 0x00E9, 0x0142, 0x0300, 0x0301, 0x0305, 0x0316, 0x0344, 0x0345, 0x034F,
+                             0x0958, 0x0B47, 0x0B3E, 0x0CC6, 0x0CD5, 0x1100, 0x1161, 0x11A8, 0xAC00, 0x1E9B, 0x212B,
+                             0xFB01, 0xFF9E, 0x3099, 0x0F73, 0x1D15E};
+    const uint32_t npool = sizeof pool / sizeof pool[0];
+    const std::string sep_ascii = " ", sep_l = enc(0x0142);
+    const std::string clean_long = "Kradzie\xC5\xBC cudzego mienia " + enc({0x0105, 0x0119, 0x00F3, 0x017A, 0x017C});
+    std::mt19937 rng(13601);
+    uint32_t failures = 0;
+    for (int iter = 0; iter < 400; ++iter) {
+        std::string whole, want[4];
+        const uint32_t chunks = 2 + rng() % 60;
+        for (uint32_t c = 0; c < chunks; ++c) {
+            std::string chunk;
+            const uint32_t kind = rng() % 4;
+            if (kind == 0) {   // long clean run (a resumption with a large gain)
+                const uint32_t reps = 1 + rng() % 40;
+                for (uint32_t r = 0; r < reps; ++r) chunk += clean_long;
+            } else {
+                const uint32_t n = 1 + rng() % (kind == 1 ? 40 : 4);
+                for (uint32_t i = 0; i < n; ++i) {
+                    if (rng() % 60 == 0) chunk += static_cast<char>(0x80 + rng() % 0x40);   // invalid byte
+                    else chunk += enc(pool[rng() % npool]);
+                }
+            }
+            const std::string& sep = rng() % 2 ? sep_ascii : sep_l;
+            if (c != 0) {
+                whole += sep;
+                for (auto& w : want) w += sep;
+            }
+            whole += chunk;
+            for (int fi = 0; fi < 4; ++fi) want[fi] += nf(kForms[fi], chunk);
+        }
+        const uint32_t len = static_cast<uint32_t>(whole.size());
+        for (int fi = 0; fi < 4; ++fi) {
+            const std::string got = nf(kForms[fi], whole);
+            const uint32_t wl = static_cast<uint32_t>(want[fi].size());
+            const bool ok = got == want[fi] && nf_is_normalized(kForms[fi], want[fi].data(), wl) &&
+                            nf_is_normalized(kForms[fi], whole.data(), len) == (got == whole);
+            if (!ok && ++failures <= 5) ADD_FAILURE() << kFormNames[fi] << " input " << hexs(whole);
+        }
+    }
+    EXPECT_EQ(failures, 0u);
+}
+
+// The review repro: one decomposed character at the start of 1 MiB of
+// otherwise normalised text.
+TEST(UnicodeNormalize, ResumptionAfterEarlyDecomposedChar) {
+    const std::string body(1u << 20, 'a');
+    const std::string in = "e\xCC\x81" + body;
+    EXPECT_EQ(nf(NormForm::kNFC, in), "\xC3\xA9" + body);
+    EXPECT_EQ(nf(NormForm::kNFD, "\xC3\xA9" + body), in);
+    EXPECT_FALSE(nf_is_normalized(NormForm::kNFC, in.data(), static_cast<uint32_t>(in.size())));
+    const std::string good = "\xC3\xA9" + body + "e\xCC\x81";
+    EXPECT_FALSE(nf_is_normalized(NormForm::kNFC, good.data(), static_cast<uint32_t>(good.size())));
+    EXPECT_TRUE(nf_is_normalized(NormForm::kNFD, in.data(), static_cast<uint32_t>(in.size())));
+}
+
+// detail::nf_decompose_ordered (shared with caseless_equal_nf, G2CHK-1361)
+// agrees with nf_normalize NFD / NFKD on stream-safe code point sequences.
+TEST(UnicodeNormalize, DecomposeOrderedMatchesNormalize) {
+    const uint32_t pool[] = {'a', 'A', 0x00C5, 0x00E9, 0x0300, 0x0301, 0x0305, 0x0316, 0x0323, 0x0344, 0x0345,
+                             0x0390, 0x0F73, 0x0F71, 0x0F72, 0x1E0B, 0x1E9B, 0x1F00, 0x212B, 0xAC01, 0xFB01, 0xFDFA,
+                             0xFF9E, 0x3099, 0x05B0, 0x05BC, 0x1D15E, 0x1D165};
+    const uint32_t npool = sizeof pool / sizeof pool[0];
+    std::mt19937 rng(13602);
+    uint32_t failures = 0;
+    for (int iter = 0; iter < 5000; ++iter) {
+        std::vector<uint32_t> in;
+        const uint32_t n = 1 + rng() % 12;
+        for (uint32_t i = 0; i < n; ++i) in.push_back(pool[rng() % npool]);
+        for (int compat = 0; compat < 2; ++compat) {
+            uint32_t out[256];
+            const int64_t m = detail::nf_decompose_ordered(compat != 0, in.data(), n, out, 256);
+            const std::string want = nf(compat ? NormForm::kNFKD : NormForm::kNFD, enc(in));
+            const bool ok = m >= 0 && enc(std::vector<uint32_t>(out, out + m)) == want;
+            if (!ok && ++failures <= 5) ADD_FAILURE() << "compat " << compat << " input " << hexs(enc(in));
+            if (m > 1) {
+                EXPECT_EQ(detail::nf_decompose_ordered(compat != 0, in.data(), n, out, static_cast<uint32_t>(m - 1)),
+                          kUnicodeOverflow);
+            }
+        }
     }
     EXPECT_EQ(failures, 0u);
 }

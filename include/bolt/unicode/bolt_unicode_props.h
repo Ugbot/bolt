@@ -174,18 +174,32 @@ BOLT_FORCE_INLINE bool has(uint32_t cp, BinProp p) noexcept {
     return ((props(cp).bin >> static_cast<uint32_t>(p)) & 1u) != 0;
 }
 
-BOLT_FORCE_INLINE QcValue nfc_qc(uint32_t cp) noexcept { return static_cast<QcValue>(props(cp).qc & 3u); }
-BOLT_FORCE_INLINE QcValue nfd_qc(uint32_t cp) noexcept { return static_cast<QcValue>((props(cp).qc >> 2) & 3u); }
-BOLT_FORCE_INLINE QcValue nfkc_qc(uint32_t cp) noexcept { return static_cast<QcValue>((props(cp).qc >> 4) & 3u); }
-BOLT_FORCE_INLINE QcValue nfkd_qc(uint32_t cp) noexcept { return static_cast<QcValue>(props(cp).qc >> 6); }
+// Quick-check value from a fetched record; form 0 NFC, 1 NFD, 2 NFKC, 3 NFKD
+// (the NormForm order). The qc byte layout is decoded only here.
+BOLT_FORCE_INLINE QcValue quick_check_value(const CharProps& p, uint32_t form) noexcept {
+    assert(form <= 3u);
+    return static_cast<QcValue>((p.qc >> (2u * form)) & 3u);
+}
+BOLT_FORCE_INLINE QcValue nfc_qc(uint32_t cp) noexcept { return quick_check_value(props(cp), 0); }
+BOLT_FORCE_INLINE QcValue nfd_qc(uint32_t cp) noexcept { return quick_check_value(props(cp), 1); }
+BOLT_FORCE_INLINE QcValue nfkc_qc(uint32_t cp) noexcept { return quick_check_value(props(cp), 2); }
+BOLT_FORCE_INLINE QcValue nfkd_qc(uint32_t cp) noexcept { return quick_check_value(props(cp), 3); }
 
 // Number of ccc != 0 code points at the start / end of cp's full NFKD
 // decomposition (1/1 for an undecomposed non-starter, 0/0 for a starter).
+// The CharProps overloads decode the digit_ns layout for callers that already
+// hold the record (one fetch); the uint32_t forms are defined through them.
+BOLT_FORCE_INLINE uint32_t nfkd_leading_nonstarters(const CharProps& p) noexcept {
+    return (p.digit_ns >> 4) & 3u;
+}
+BOLT_FORCE_INLINE uint32_t nfkd_trailing_nonstarters(const CharProps& p) noexcept {
+    return static_cast<uint32_t>(p.digit_ns >> 6);
+}
 BOLT_FORCE_INLINE uint32_t nfkd_leading_nonstarters(uint32_t cp) noexcept {
-    return (props(cp).digit_ns >> 4) & 3u;
+    return nfkd_leading_nonstarters(props(cp));
 }
 BOLT_FORCE_INLINE uint32_t nfkd_trailing_nonstarters(uint32_t cp) noexcept {
-    return props(cp).digit_ns >> 6;
+    return nfkd_trailing_nonstarters(props(cp));
 }
 
 // Segment-start bit for caseless_equal_nf (contract §8): every stage of the

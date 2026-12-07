@@ -29,7 +29,11 @@
 // scan finds the first code point whose QC is not Yes (or that breaks
 // canonical order, is invalid, or would need a CGJ); the prefix up to the last
 // earlier code point with ccc 0 and QC Yes (the restart point) is copied
-// verbatim and only the tail is normalised.
+// verbatim and the slow path starts there. The slow path goes back to the
+// scan at the next such code point past the stop, so one decomposed character
+// costs slow-path work only around itself, not for the rest of the input
+// (with a backoff when resumptions keep gaining little, as in dense NFD text).
+// nf_is_normalized compares in the same way.
 //
 // Quick check and the stream-safe form: nf_quick_check answers relative to
 // nf_normalize, so Yes always means nf_normalize(x) == x. Input that the
@@ -42,11 +46,13 @@
 
 #pragma once
 
+#include <cassert>
 #include <cstdint>
 
 #include "bolt/bolt_port.h"
 #include "bolt/unicode/bolt_unicode_data.h"
 #include "bolt/unicode/bolt_unicode_limits.h"
+#include "bolt/unicode/bolt_unicode_props.h"
 #include "bolt/unicode/bolt_unicode_utf8.h"
 
 namespace bolt::unicode {
@@ -85,5 +91,54 @@ BOLT_FORCE_INLINE uint64_t nf_bound(NormForm f, uint32_t len) noexcept {
 int64_t nf_normalize(NormForm f, const char* BOLT_RESTRICT s, uint32_t len, char* BOLT_RESTRICT dst,
                      uint32_t cap, InvalidUtf8 inv = InvalidUtf8::kReplace,
                      NfOverlong ol = NfOverlong::kStreamSafe) noexcept;
+
+// ---------------------------------------------------------------------------
+// Code-point-level building blocks shared with caseless_equal_nf (G2CHK-1361,
+// contract §8), so the stream-safe step and canonical ordering exist once.
+// Internal API: names and signatures may change with the contract.
+// ---------------------------------------------------------------------------
+
+namespace detail {
+
+// True iff cp's full NFKD consists only of non-starters (lead == NFKD length).
+// One record read: on the generated tables lead != 0 and lead == trail holds
+// exactly for these code points (proved over every code point by
+// UnicodeNormalize.TablePropertiesBehindTheProofs).
+BOLT_FORCE_INLINE bool nfkd_all_nonstarters(const CharProps& p) noexcept {
+    const uint32_t lead = nfkd_leading_nonstarters(p);
+    return lead != 0 && lead == nfkd_trailing_nonstarters(p);
+}
+
+// Stream-Safe Text Process (UAX #15 §13), contract §7 pseudo-code, NFKD terms.
+// *count is the non-starter run before cp; it is updated for cp. Returns true
+// when a CGJ goes before cp (the count then restarts from cp's own leading
+// non-starters).
+BOLT_FORCE_INLINE bool nf_stream_safe_step(uint32_t cp, uint32_t* BOLT_RESTRICT count) noexcept {
+    assert(count != nullptr && *count <= kNfStreamSafeRun);
+    assert(cp <= kLastCodePoint);
+    const CharProps& p = props(cp);
+    if (nfkd_all_nonstarters(p)) {
+        const uint32_t lead = nfkd_leading_nonstarters(p);
+        const bool cgj = *count + lead > kNfStreamSafeRun;
+        if (cgj) *count = 0;
+        *count += lead;
+        return cgj;
+    }
+    *count = nfkd_trailing_nonstarters(p);
+    return false;
+}
+
+// Full canonical (compat == false) or compatibility decomposition of
+// in[0..n) with canonical ordering (stable by ccc within each non-starter
+// run), into out[0..cap). No stream-safe step and no composition: callers
+// apply nf_stream_safe_step to their input first, and ordering only sees
+// in[0..n), so callers cut segments before a code point whose decomposition
+// starts with ccc 0. in[] must be scalar values. Returns the code points
+// written, or kUnicodeOverflow (out contents then unspecified, nothing
+// written past cap).
+int64_t nf_decompose_ordered(bool compat, const uint32_t* BOLT_RESTRICT in, uint32_t n,
+                             uint32_t* BOLT_RESTRICT out, uint32_t cap) noexcept;
+
+}  // namespace detail
 
 }  // namespace bolt::unicode

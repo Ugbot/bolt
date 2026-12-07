@@ -25,5 +25,9 @@ inline constexpr uint32_t kTokenizeChunkBytes  = 256;   // bytes per segment_fee
 inline constexpr uint32_t kTokenMaxBytesCap    = 1024;  // upper bound on TokenizerOptions::max_token_bytes
 inline constexpr uint32_t kTokenSrcFactor      = 4;     // source prefix examined = factor * max_token_bytes
 inline constexpr uint32_t kTokenStackScratchBytes = 16384; // cursor + scratch budget for stack-only consumers (§10)
+// Tuning, not data-derived (G2CHK-1360 review): the most bytes the
+// normalisation slow path waits past a stop before retrying the quick-check
+// scan, when resumptions keep gaining little (dense decomposed text).
+inline constexpr uint32_t kNfResumeBackoffMax  = 4096;
 
 }  // namespace bolt::unicode
