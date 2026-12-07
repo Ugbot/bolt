@@ -188,6 +188,25 @@ target_include_directories(bolt_datetime PUBLIC
     $<INSTALL_INTERFACE:include>)
 bolt_apply_hardening(bolt_datetime)
 target_link_libraries(bolt INTERFACE bolt::datetime)
+
+# bolt::unicode — one Unicode core generated from the pinned Unicode Character
+# Database 16.0.0 (THIRD_PARTY/unicode, tools/gen_unicode.py; G2CHK-1358). Cold
+# tables live in one TU, as bolt_datetime's do. The core depends only on
+# bolt::core and never includes bolt/kernels; kernels forward into it.
+add_library(bolt_unicode STATIC
+    src/unicode/bolt_unicode_data.cpp
+    src/unicode/bolt_unicode_segment.cpp
+    src/unicode/bolt_unicode_normalize.cpp
+    src/unicode/bolt_unicode_case.cpp)
+add_library(bolt::unicode ALIAS bolt_unicode)
+set_target_properties(bolt_unicode PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(bolt_unicode PUBLIC bolt::core)
+target_include_directories(bolt_unicode PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>)
+bolt_apply_hardening(bolt_unicode)
+target_link_libraries(bolt_kernels INTERFACE bolt::unicode)
+target_link_libraries(bolt INTERFACE bolt::unicode)
 target_link_libraries(bolt INTERFACE
     bolt::core bolt::kernels bolt::join bolt::wire bolt::arrow
 )
@@ -1447,7 +1466,7 @@ install(DIRECTORY include/bolt
 # satisfy boltapi. bolt_ybolt was likewise absent — its own CMakeLists claims
 # "its install set is independent", but no such install set exists anywhere.
 set(_bolt_exportable
-    bolt_core bolt_kernels bolt_join bolt_wire bolt_arrow bolt_interop bolt_thread bolt_datetime bolt_obs bolt
+    bolt_core bolt_kernels bolt_join bolt_wire bolt_arrow bolt_interop bolt_thread bolt_datetime bolt_unicode bolt_obs bolt
     bolt_entropy bolt_ribbon bolt_net bolt_crypto bolt_lakehouse
     bolt_io bolt_io_file bolt_file_read bolt_parse bolt_reactor bolt_vulkan bolt_ingest bolt_compute_idot
     bolt_ybolt)
@@ -1478,7 +1497,7 @@ endforeach()
 # coincided. A consumer written against one resolution mode then fails to
 # configure against the other, which is a silent trap for anyone linking an
 # installed bolt. Every alias in this file is `bolt::` + the target name with
-# its `bolt_` prefix stripped (verified for all 15), so deriving EXPORT_NAME the
+# its `bolt_` prefix stripped (verified for all of them), so deriving EXPORT_NAME the
 # same way keeps the two spellings identical by construction.
 foreach(_bolt_t IN LISTS _bolt_install_targets)
     string(REGEX REPLACE "^bolt_" "" _bolt_export_name "${_bolt_t}")

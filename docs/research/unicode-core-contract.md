@@ -1,0 +1,748 @@
+<!-- In-repo copy of the bolt::unicode contract, revision 2 (G2CHK-1358), committed by
+G2CHK-1350 so the binding design lives with the code and the engineering KB can ingest it.
+The working copy the lanes were briefed from was ~/g2work/unicode/CONTRACT.md; this file is
+byte-for-byte that text below the "Implementation notes" appendix at the end, which records
+clarifications made while implementing. Later revisions replace this file. -->
+
+# bolt::unicode contract (G2CHK-1358, G2CHK-1351), revision 2
+
+Status: binding for G2CHK-1350, 1359, 1360, 1361, 1362, 1363 and 1351. Written 2026-12-06 against bolt `b4fef1e` (Gestalt2 `extern/bolt`); revision 2 the same day, after review. The survey was read-only; nothing in the Gestalt2 checkouts was edited. Appendix A maps each review issue to its resolution.
+
+KB: `kb_ask` ("bolt unicode UCD segmentation normalisation case folding word tokenizer generator pinned tables") returned nothing on Unicode segmentation or normalisation. Related records: G2CHK-344 (done: lower/upper non-ASCII via G2CHK-294, bolt 5f2ed51, DuckDB-generated case tables) and the bolt Decision Log (decided: arena/no-heap rules, https://github.com/Ugbot/bolt/blob/b4fef1e37a512a06c66a12e8441c9a77ac425db3/docs/BOLT_DECISION_LOG.md). BMUX-19 (boggart) is the prior art for pinning.
+
+Owner decision 2026-12-06: no Spark/JDK compatibility profile ("we don't need spark, we have our own ones"). Spark-facing kernels use the core directly. DuckDB's case tables are the only profile.
+
+---
+
+## 0. Ground rules (all tickets)
+
+- The kernel rules in bolt `CLAUDE.md` apply to every library file below:
+  - no exceptions, and everything `noexcept`;
+  - no heap, and no `std::string` or `std::vector` in library code;
+  - no RTTI and no virtuals;
+  - bounded loops, each carrying a `// bounded: ...` comment;
+  - at least 2 asserts per hot function;
+  - functions of 70 lines or fewer;
+  - `BOLT_RESTRICT` on kernel pointer parameters;
+  - caller-owned output buffers.
+  Tests and the Python generator are exempt from the C++ subset. Test code may use `std::string`, `std::vector` and `std::ifstream`.
+- No capacity literal may appear outside a `*limits.h` header. `scripts/limits_lint.py` is a ctest gate. All caps for the epic live in `include/bolt/unicode/bolt_unicode_limits.h` (§3), which G2CHK-1350 writes once. No function-scope stack array may exceed 16 KiB.
+- The namespace is `bolt::unicode`. Until G2CHK-1362 deletes the old `bolt::kernels::unicode` (bolt_unicode_class.h), code inside `namespace bolt::kernels` must spell the new one `::bolt::unicode::`.
+- **Layering:** nothing under `include/bolt/unicode/` or `src/unicode/` may include a `bolt/kernels/*` header. The core depends only on `bolt::core` (`bolt/bolt_*.h` leaf headers). Kernels may include the core; the core never includes kernels.
+- Enum numeric values are **not** an on-disk format. Anything persisted stores names, `kWordRuleVersion` or `kUnicodeTableVersion`.
+- Work happens in clones made with `python3 ~/gestalt2/scripts/g2ctl.py clone bolt ~/g2work/unicode/<lane> --branch feat/g2chk-<n>-<slug>`.
+  - Heavy builds run as `~/gestalt2/scripts/with-lock build -- cmake --build ...`. Full ctest runs as `with-lock fullctest -- ctest ...`.
+  - Commits name the ticket and end with the Co-Authored-By line.
+  - Push only the feature branch, with `--force-with-lease` if it must be forced. Never run `g2ctl land` by hand.
+- **Pre-push checklist for every ticket:**
+  1. A macOS/Clang build and `ctest -L unicode`, plus the affected existing tests.
+  2. An ASan/UBSan build dir (§12, 1363) and `ctest -L unicode`.
+  3. An MSVC build plus `ctest -L unicode` (Windows is merge-blocking under bolt CLAUDE.md; use the `build-windows` skill/host).
+  4. `bolt_limits_lint`.
+  If no Windows host is reachable, say so in the ticket. The push still happens, but the lander must not land until the MSVC run is recorded.
+- Python: the generator and its tests must run on **Python 3.9** with the stdlib only. 3.9.6 is the PATH `python3` on this machine and in ctest. That rules out `match`, `X | Y` type unions at runtime, `zip(strict=)` and other 3.10+ features. Scripts run as `python3 -I`. UCD files are data and are never executed or imported. The stdlib `unicodedata` module (UCD 13.0 on 3.9) must never be consulted, not even as a cross-check.
+
+## 1. Directory and file layout
+
+```
+NOTICE                                            (1350) gains a Unicode section; (1362) gains a DuckDB line, §1.1
+THIRD_PARTY/unicode-LICENSE                      Unicode License V3 (sha256 e7a93b00...3d96), SPDX Unicode-3.0
+THIRD_PARTY/unicode/manifest.json                version, specs, licence hash, per-file source URL + sha256
+THIRD_PARTY/unicode/16.0.0/                      pinned UCD inputs (byte copies of ~/g2work/ucd/16.0.0/ucd)
+  UnicodeData.txt  DerivedCoreProperties.txt  PropList.txt  Scripts.txt  ScriptExtensions.txt
+  PropertyValueAliases.txt  EastAsianWidth.txt  DerivedAge.txt
+  CaseFolding.txt  SpecialCasing.txt
+  CompositionExclusions.txt  DerivedNormalizationProps.txt  NormalizationTest.txt
+  auxiliary/GraphemeBreakProperty.txt  auxiliary/GraphemeBreakTest.txt
+  auxiliary/WordBreakProperty.txt      auxiliary/WordBreakTest.txt
+  auxiliary/SentenceBreakProperty.txt  auxiliary/SentenceBreakTest.txt
+  emoji/emoji-data.txt  emoji/emoji-variation-sequences.txt
+THIRD_PARTY/unicode/profiles/duckdb-1.5.5-case.tsv   (1362) oracle diff vs core, checked in
+tools/gen_unicode.py                             generator (python3.9, stdlib only), --check
+tools/gen_unicode_duckdb_oracle.py               (1362) manual-only oracle dump, needs duckdb==1.5.5
+tests/gen_unicode_test.py                        generator self-test (unittest)
+include/bolt/unicode/
+  bolt_unicode.h                 umbrella (1350): includes limits, data, props, utf8, segment, normalize, case.
+                                 It does NOT include profiles (§9).
+  bolt_unicode_limits.h          (1350) every cap of the epic, §3
+  bolt_unicode_data.h            GENERATED (1350): constants, enums, record structs, extern table decls
+  bolt_unicode_props.h           (1350) inline property lookups, §4
+  bolt_unicode_utf8.h            (1350) decode/encode/ASCII scan + invalid-UTF-8 policy, §5
+  bolt_unicode_segment.h         (1359) §6
+  bolt_unicode_normalize.h       (1360) §7
+  bolt_unicode_case.h            (1361) §8
+  bolt_unicode_profile_duckdb.h       (1362) §9, created by 1362 (not a 1350 placeholder)
+  bolt_unicode_profile_duckdb_data.h  GENERATED (1362)
+src/unicode/
+  bolt_unicode_data.cpp          GENERATED (1350): table definitions
+  bolt_unicode_segment.cpp       (1359)
+  bolt_unicode_normalize.cpp     (1360)
+  bolt_unicode_case.cpp          (1361)
+include/bolt/kernels/bolt_text_tokenize.h       (1351) search tokenizer, §10
+```
+
+All 21 UCD files are staged in `~/g2work/unicode/data/THIRD_PARTY` (the in-progress 1350 lane). That set is the contract set. The 7 files boggart pins are byte-identical to boggart's copies, and 1350 records that in its commit message. Nothing else from UCD.zip is checked in. `extracted/*` is not needed, because UnicodeData.txt is the source for gc, ccc, decomposition and simple case mappings.
+
+### 1.1 Licence attribution
+
+Unicode License V3 requires its notice to accompany copies of the Data Files and of derived works.
+- **1350** edits `NOTICE`:
+  - It replaces the sentence "No third-party source is vendored into this repository." with: "Bolt vendors Unicode Character Database 16.0.0 data files under THIRD_PARTY/unicode and generates tables from them (include/bolt/unicode/bolt_unicode_data.h, src/unicode/bolt_unicode_data.cpp). That data is © Unicode, Inc., licensed under the Unicode License V3 (SPDX: Unicode-3.0); see THIRD_PARTY/unicode-LICENSE. No other third-party source is vendored."
+  - It adds a "Unicode (Unicode-3.0)" section that lists the 21 files and the generated outputs and points to `THIRD_PARTY/unicode-LICENSE`.
+- **1362** adds a NOTICE line: "include/bolt/unicode/bolt_unicode_profile_duckdb_data.h and THIRD_PARTY/unicode/profiles/duckdb-1.5.5-case.tsv record case-mapping behaviour observed from DuckDB 1.5.5 (MIT, © DuckDB Foundation)." The existing DuckDB attribution, if any, is reused.
+- Every generated file carries `SPDX-License-Identifier: Unicode-3.0` (for the profile data: `Unicode-3.0 AND MIT`).
+- `gen_unicode_test.py` asserts that NOTICE mentions `THIRD_PARTY/unicode-LICENSE` and `Unicode-3.0`.
+
+### 1.2 Library target
+
+The tables and the out-of-line algorithms compile into a new static library, following the `bolt_datetime` precedent: cold tables live in one TU, not in every includer. 1350 makes this shared CMake edit once (§11):
+```cmake
+add_library(bolt_unicode STATIC src/unicode/bolt_unicode_data.cpp src/unicode/bolt_unicode_segment.cpp
+            src/unicode/bolt_unicode_normalize.cpp src/unicode/bolt_unicode_case.cpp)
+add_library(bolt::unicode ALIAS bolt_unicode)
+target_link_libraries(bolt_unicode PUBLIC bolt::core)
+target_include_directories(bolt_unicode PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+                                               $<INSTALL_INTERFACE:include>)     # copy the bolt_datetime block
+set_target_properties(bolt_unicode PROPERTIES POSITION_INDEPENDENT_CODE ON)
+bolt_apply_hardening(bolt_unicode)
+target_link_libraries(bolt_kernels INTERFACE bolt::unicode)   # kernels forward into the core after 1362
+target_link_libraries(bolt INTERFACE bolt::unicode)
+```
+- `bolt_unicode` is appended to `_bolt_exportable` (CMakeLists.txt ~l.1449) next to `bolt_datetime`. Its EXPORT_NAME must come out as `unicode` under the existing ONE VOCABULARY rule.
+- 1350 runs an install smoke test before pushing: `cmake --install` into a temp prefix, then a 10-line consumer project doing `find_package(bolt)` + `target_link_libraries(x bolt::bolt)` that calls `bolt::unicode::general_category`. The test configures, builds and runs it.
+- Property lookups and ASCII fast paths are `BOLT_FORCE_INLINE` in headers and read `extern const` tables. Whole-string algorithms are declared in headers and defined in the ticket's `.cpp`.
+
+## 2. Generator: tools/gen_unicode.py
+
+- **Usage.** `python3 -I tools/gen_unicode.py` regenerates the outputs. `python3 -I tools/gen_unicode.py --check` verifies and writes nothing. Optional flags: `--data-dir` and `--out-root` (for tests). The generator runs on Python 3.9 (§0).
+- **`verify()`** behaves like boggart `genwidth.verify`, with these checks:
+  - `manifest["version"] == "16.0.0"`.
+  - The file list equals the required set exactly: no omission, no duplicate, no extra.
+  - Each `source == "https://www.unicode.org/Public/16.0.0/ucd/" + relpath`.
+  - Each sha256 matches.
+  - `license_file == "THIRD_PARTY/unicode-LICENSE"` and its sha256 is e7a93b00...d96.
+  - The provenance fields `archive_source` (`.../16.0.0/ucd/UCD.zip`) and `archive_sha256` (c86dd81f...4eb2) are recorded but not re-verified, because the zip is not checked in.
+  - `specifications` lists UAX #29 rev 45 (tr29-45), UAX #15 rev 56 (tr15-56) and UAX #44 rev 34, with URLs.
+  - From 1362 on: `profiles: [{path, sha256, oracle: "duckdb 1.5.5"}]`.
+- **UCD parsing rules.** The generator and the independent C++ test reader (§12) must both follow these:
+  - Every `# @missing: <range>; <value>` line is applied in file order **before** the explicit entries of that file, overwriting earlier `@missing` lines for the ranges they name. This covers GCB/WB/SB Other, InCB None, EAW N (and the `@missing` W ranges), Script Unknown, Script_Extensions `<script>`, the DerivedNormalizationProps QC defaults (Yes) and the Age default.
+  - A code point not listed in UnicodeData is gc Cn, ccc 0, with no decomposition and no case mapping.
+  - UnicodeData `<..., First>`/`<..., Last>` pairs expand to the whole range.
+  - Hangul syllables (AC00..D7A3) get algorithmic decompositions and are never stored.
+  - A self-test fails when a file contains an `@missing` line the generator did not apply, and when a First/Last pair is unpaired.
+- **Output.** Output is deterministic: no timestamps, sorted, LF endings. Every generated file starts with these lines:
+  1. `// GENERATED by tools/gen_unicode.py; do not edit.`
+  2. `Unicode 16.0.0`
+  3. the SPDX line
+  4. the manifest sha256
+  5. the table byte count
+
+  Large initializers are emitted one row per line, and no single initializer exceeds 65,535 elements, so the generator splits tables into arrays when it would. No string literal exceeds 16 KiB. Both rules keep MSVC (C2026/C1091) happy.
+- **`--check`** verifies the inputs, regenerates every output in memory and byte-compares it with the checked-in file. It exits 1 with a message naming the first failing input or stale output. It runs offline.
+- **Self-checks before writing:**
+  - Exhaustive reconstruction of every two-stage table over 0..0x10FFFF.
+  - All enum values found in the data exist in the generator's fixed enum lists. An unknown value is an error, cross-checked against PropertyValueAliases.
+  - Every data-derived bound is asserted against its cap in §3, and the generated header repeats each one as a `static_assert`, by name:
+    - `kLongestDecompositionCp <= kNfDecompCp`
+    - `kLongestCaseMappingCp <= kCaseFullCp`
+    - `kLongestScriptExtensions <= kScriptExtCap`
+    - `kLongestLeadingNonStarters + kNfStreamSafeRun + kLongestDecompositionCp + 1 <= kNfReorderCp`
+    - `kLongestCaselessStarterCp + kNfStreamSafeRun * kLongestCaselessNonStarterCp <= kCaselessSegCp`
+    - the case and NF byte-expansion proofs (`kWorstCaseExpansion <= kCaseExpansion`, and so on).
+- **Naming.** No generated or hand-written constant outside a `*limits.h` may match `limits_lint.CAP_NAME`. Use `kLongest*` and `kLast*` names. `gen_unicode_test.py` loads `scripts/limits_lint.py` by path and asserts that every emitted constant name fails `CAP_NAME`.
+- **Test loading.** `gen_unicode_test.py` loads the generator with `importlib.util.spec_from_file_location`, as boggart `tests/genwidth_test.py` does, because `-I` keeps the script's directory off `sys.path`.
+- **ctest registration** (1350, in `tests/CMakeLists.txt`): PATH `python3`, as `bolt_limits_lint` does, so a missing interpreter fails the test rather than skipping it.
+```cmake
+add_test(NAME bolt_unicode_gen_check COMMAND python3 -I ${CMAKE_CURRENT_SOURCE_DIR}/../tools/gen_unicode.py --check)
+add_test(NAME bolt_unicode_gen_selftest COMMAND python3 -I ${CMAKE_CURRENT_SOURCE_DIR}/../tests/gen_unicode_test.py)
+set_tests_properties(bolt_unicode_gen_check bolt_unicode_gen_selftest PROPERTIES LABELS unicode)
+```
+  On Windows the same commands run, with `python3` resolved from PATH. If the Windows host only has `py`/`python`, 1350 adds a `find_program(BOLT_PYTHON3 NAMES python3 python REQUIRED)` and uses it in both tests. A missing interpreter still fails.
+- **Table gaps found later.** Any ticket may make a small additive edit to `gen_unicode.py` and regenerate. Generated files are deterministic, so a merge conflict is resolved by merging origin/main and re-running the generator, never by hand-merging generated text. Bump `kUnicodeTableVersion` when the generated layout or the derivation changes.
+
+## 3. Limits: include/bolt/unicode/bolt_unicode_limits.h (1350 writes all of it)
+
+```cpp
+namespace bolt::unicode {
+inline constexpr uint32_t kCaseFullCp          = 3;     // max code points in a full case mapping / full fold
+inline constexpr uint32_t kCaseExpansion       = 3;     // max output bytes per input byte for any case op (generator proves)
+inline constexpr uint32_t kNfDecompCp          = 18;    // max full (compat) decomposition length (U+FDFA)
+inline constexpr uint32_t kNfStreamSafeRun     = 30;    // UAX #15 §13 non-starter limit
+inline constexpr uint32_t kNfReorderCp         = 64;    // canonical-ordering buffer (proof in §7)
+inline constexpr uint32_t kNfExpansionCanon    = 3;     // UTF-8 byte expansion NFC/NFD (UAX #15 §9; generator proves)
+inline constexpr uint32_t kNfExpansionCompat   = 11;    // UTF-8 byte expansion NFKC/NFKD (generator proves)
+inline constexpr uint32_t kCaselessSegCp       = 256;   // per-side segment buffer for caseless_equal_nf (§8)
+inline constexpr uint32_t kScriptExtCap        = 32;    // max scripts in one Script_Extensions set
+inline constexpr uint32_t kSegStateBytes       = 64;    // static_assert(sizeof(SegmentState) <= this)
+inline constexpr uint32_t kTokenizeChunkBytes  = 256;   // bytes per segment_feed call inside the tokenizer
+inline constexpr uint32_t kTokenMaxBytesCap    = 1024;  // upper bound on TokenizerOptions::max_token_bytes
+inline constexpr uint32_t kTokenSrcFactor      = 4;     // source prefix examined = factor * max_token_bytes
+inline constexpr uint32_t kTokenStackScratchBytes = 16384; // cursor + scratch budget for stack-only consumers (§10)
+}
+```
+If the data needs a bigger value, the generator fails, and the cap is raised here in the same commit.
+
+## 4. Data and lookup (G2CHK-1350)
+
+**Constants (bolt_unicode_data.h, generated):**
+```cpp
+inline constexpr char     kUnicodeVersion[] = "16.0.0";
+inline constexpr uint32_t kUnicodeVersionMajor = 16, kUnicodeVersionMinor = 0, kUnicodeVersionUpdate = 0;
+inline constexpr uint32_t kUnicodeTableVersion = 1;          // bump on layout/derivation change
+inline constexpr char     kUnicodeManifestSha256[] = "...";
+inline constexpr uint32_t kLastCodePoint = 0x10FFFF;          // NOT kMaxCodePoint (limits_lint CAP_NAME)
+inline constexpr uint32_t kReplacementChar = 0xFFFD;
+inline constexpr uint32_t kNoComposite = 0xFFFFFFFF;
+// data-derived maxima (names chosen to avoid CAP_NAME), each static_asserted against §3:
+// kLongestDecompositionCp, kLongestCaseMappingCp, kLongestScriptExtensions,
+// kLongestLeadingNonStarters (16.0.0: 2, U+0344), kLongestTrailingNonStarters (16.0.0: 3),
+// kLongestCaselessStarterCp, kLongestCaselessNonStarterCp
+```
+
+**Enums.** All are generated as `enum class X : uint8_t`, in a fixed order kept in the generator:
+- `GeneralCategory`: Lu Ll Lt Lm Lo Mn Mc Me Nd Nl No Pc Pd Ps Pe Pi Pf Po Sm Sc Sk So Zs Zl Zp Cc Cf Cs Co Cn. Also `using GcMask = uint32_t`, with `constexpr gc_bit(gc)` and the group masks `kGcL kGcLC kGcM kGcN kGcP kGcS kGcZ kGcC`.
+- `Script`: in PropertyValueAliases `sc` order (all scripts in 16.0.0, including Zyyy, Zinh and Zzzz).
+- `GraphemeBreak`: Other CR LF Control Extend ZWJ Regional_Indicator Prepend SpacingMark L V T LV LVT (boggart order).
+- `IndicConjunctBreak`: None Consonant Extend Linker.
+- `WordBreak`: Other CR LF Newline Extend ZWJ Regional_Indicator Format Katakana Hebrew_Letter ALetter Single_Quote Double_Quote MidNumLet MidLetter MidNum Numeric ExtendNumLet WSegSpace.
+- `SentenceBreak`: Other CR LF Extend Sep Format Sp Lower Upper OLetter Numeric ATerm SContinue STerm Close.
+- `EastAsianWidth`: N A H F Na W.
+- `QcValue`: Yes No Maybe.
+- `BinProp` (a bit index into a uint64): Alphabetic, Lowercase, Uppercase, Cased, Case_Ignorable, Default_Ignorable_Code_Point, White_Space, Math, Hex_Digit, ASCII_Hex_Digit, Dash, Quotation_Mark, Terminal_Punctuation, Sentence_Terminal, Diacritic, Extender, Ideographic, Noncharacter_Code_Point, ID_Start, ID_Continue, XID_Start, XID_Continue, Changes_When_Lowercased, Changes_When_Uppercased, Changes_When_Titlecased, Changes_When_Casefolded, Changes_When_Casemapped, Full_Composition_Exclusion, Extended_Pictographic, Emoji, Emoji_Presentation, Emoji_Modifier, Emoji_Modifier_Base, Emoji_Component, Regional_Indicator, Emoji_Variation_Base (from emoji-variation-sequences). 1350 may append to this list but must not reorder it.
+
+**Tables.** All of them cover 17 planes, are `extern const` and are defined in `src/unicode/bolt_unicode_data.cpp`.
+- **Main properties.** A two-stage table with 256-cp blocks:
+  - `uint16_t kPropStage1[0x1100]`;
+  - `uint16_t kPropStage2[N][256]`, with deduplicated blocks;
+  - `CharProps kPropRecords[M]`, with deduplicated records. The generator asserts M ≤ 65535.
+
+  Lookup is `kPropRecords[kPropStage2[kPropStage1[cp >> 8]][cp & 0xFF]]`. `CharProps` is 16 bytes and its packing belongs to 1350. It holds:
+  - gc, script, ccc, gcb+InCB, wb, sb, eaw;
+  - the decimal digit value (4 bits, 0xF = none);
+  - NFC/NFD/NFKC/NFKD QC;
+  - the NFKD leading and trailing non-starter counts (2 bits each; the generator asserts ≤ 3);
+  - a `caseless_boundary` bit (§8);
+  - `uint64_t bin`.
+- **Case.** A second two-stage table gives a uint16 index into `CaseRec { int32_t d_upper, d_lower, d_title, d_fold_simple; uint16_t full_upper, full_lower, full_title, full_fold; }`.
+  - The deltas come from UnicodeData and CaseFolding C+S.
+  - `full_*` are offsets into `uint32_t kCasePool[]`, which holds (len, cps...). An offset of 0 means the same as simple.
+  - SpecialCasing contributes **unconditional** entries only. The language-conditional entries (lt, tr, az) are excluded. Final_Sigma is handled in code (1361).
+  - Turkic folding (status T) is a 2-entry `kFoldTurkic` table.
+- **Decomposition.** A third two-stage table gives an index into `DecompRec { uint16_t canon_off; uint8_t canon_len; uint16_t compat_off; uint8_t compat_len; }` over `uint32_t kDecompPool[]`. These are **fully recursive** decompositions, precomputed by the generator. Hangul syllables are not stored, because they are algorithmic.
+- **Composition.** `uint64_t kCompKeys[]` (key = first<<21 | second, sorted) with a parallel `uint32_t kCompValues[]`, holding primary composites only (Full_Composition_Exclusion removed). Hangul is composed in code.
+- **Script_Extensions.** A sorted `ScxRange { uint32_t lo, hi; uint16_t off; uint8_t len; }` over `uint8_t kScxPool[]`. A code point without an entry falls back to `{script(cp)}`.
+
+**Accessors (bolt_unicode_props.h).** All of them are `BOLT_FORCE_INLINE ... noexcept`. The precondition `cp <= kLastCodePoint` is asserted. A release build clamps out-of-range input to the Cn record.
+```cpp
+const CharProps&   props(uint32_t cp);
+GeneralCategory    general_category(uint32_t cp);
+bool               gc_in(uint32_t cp, GcMask m);
+Script             script(uint32_t cp);
+uint32_t           script_extensions(uint32_t cp, Script* out, uint32_t cap);   // returns count; cap >= kScriptExtCap
+uint8_t            combining_class(uint32_t cp);
+GraphemeBreak      grapheme_break(uint32_t cp);
+IndicConjunctBreak indic_conjunct_break(uint32_t cp);
+WordBreak          word_break(uint32_t cp);
+SentenceBreak      sentence_break(uint32_t cp);
+EastAsianWidth     east_asian_width(uint32_t cp);
+bool               has(uint32_t cp, BinProp p);
+QcValue            nfc_qc(uint32_t cp), nfd_qc(uint32_t cp), nfkc_qc(uint32_t cp), nfkd_qc(uint32_t cp);
+uint32_t           nfkd_leading_nonstarters(uint32_t cp), nfkd_trailing_nonstarters(uint32_t cp);
+int32_t            decimal_digit_value(uint32_t cp);           // UnicodeData field 6, -1 if none (replaces numfmt kDigit)
+uint32_t           simple_upper(uint32_t cp), simple_lower(uint32_t cp), simple_title(uint32_t cp), simple_fold(uint32_t cp);
+uint32_t           full_upper(uint32_t cp, uint32_t out[kCaseFullCp]);   // unconditional only; returns count >= 1
+uint32_t           full_lower(uint32_t cp, uint32_t out[kCaseFullCp]);   // U+03A3 -> U+03C3 here; Final_Sigma is 1361's
+uint32_t           full_title(uint32_t cp, uint32_t out[kCaseFullCp]);
+uint32_t           full_fold (uint32_t cp, uint32_t out[kCaseFullCp]);   // C+F
+uint32_t           fold_turkic_simple(uint32_t cp);                      // T entry for U+0049/U+0130, else simple_fold
+uint32_t           fold_turkic_full(uint32_t cp, uint32_t out[kCaseFullCp]); // T entry for U+0049/U+0130, else full_fold
+uint32_t           decompose(uint32_t cp, bool compat, uint32_t out[kNfDecompCp]); // 0 = no decomposition; Hangul algorithmic
+uint32_t           compose_pair(uint32_t a, uint32_t b);                 // kNoComposite if none; Hangul algorithmic
+```
+Array parameters are spelled `uint32_t* out` in the declarations, with a documented minimum length. That avoids MSVC/Clang array-parameter warnings. The `[kCaseFullCp]` above is documentation.
+
+## 5. UTF-8 decode policy (G2CHK-1350, bolt_unicode_utf8.h)
+
+The policy is Unicode 16.0 ch. 3 §3.9 "U+FFFD Substitution of Maximal Subparts", which is the WHATWG behaviour.
+```cpp
+struct Decoded { uint32_t cp; uint8_t len; uint8_t ok; uint16_t _pad; };
+BOLT_FORCE_INLINE Decoded utf8_decode(const char* BOLT_RESTRICT s, uint32_t len, uint32_t pos) noexcept;
+```
+- `pos < len` is a precondition. `len` (1..4) is always at least 1.
+- On a well-formed scalar value: `ok = 1`.
+- Otherwise: `ok = 0`, `cp = 0xFFFD`, and `len` is the length of the maximal subpart. That is the longest prefix of a well-formed sequence, or 1 for a byte that cannot start one. Overlongs (C0, C1, E0 80..9F, F0 80..8F), surrogates (ED A0..BF), values above U+10FFFF (F4 90.., F5..FF) and lone continuation bytes all fall here.
+- Truncation at `len` follows the same rule.
+
+Other functions in the header:
+```cpp
+BOLT_FORCE_INLINE uint32_t utf8_encode(uint32_t cp, char* out /*>=4*/) noexcept;      // asserts scalar value
+BOLT_FORCE_INLINE bool     utf8_is_ascii(const char* s, uint32_t len) noexcept;   // own implementation in the core
+BOLT_FORCE_INLINE bool     utf8_valid(const char* s, uint32_t len) noexcept;
+enum class InvalidUtf8 : uint8_t { kReplace, kCopy, kReject };
+inline constexpr int64_t kUnicodeOverflow = -1;  // dst capacity too small; dst contents unspecified, nothing written past cap
+inline constexpr int64_t kUnicodeInvalid  = -2;  // invalid UTF-8 under InvalidUtf8::kReject, or NfOverlong::kReject
+```
+`bolt::unicode::utf8_is_ascii` has its own word-at-a-time implementation and must not include `bolt_utf8_cp.h` (§0 layering). `kernels::utf8::utf8_is_ascii` stays as it is. It may later forward to the core, but never the reverse.
+
+**`InvalidUtf8` is the output policy for transforming APIs:**
+- `kReplace` (the default) emits EF BF BD per maximal subpart.
+- `kCopy` copies the subpart bytes unchanged.
+- `kReject` returns `kUnicodeInvalid`.
+
+**Context semantics (normative, whatever the output policy).** For every property lookup and every context decision, an invalid maximal subpart **is exactly U+FFFD with all its properties**:
+- gc So, GCB Other, InCB None, WB Other, SB Other, ccc 0, NFC/NFD QC Yes;
+- not Cased and not Case_Ignorable;
+- no decomposition.
+
+This governs segmentation, Final_Sigma, title-casing word boundaries, normalisation reordering and composition blocking, and the tokenizer. In segmentation it means GB9, WB4 and SB5 may attach following Extend, ZWJ, SpacingMark or Format to an invalid subpart, exactly as they would to U+FFFD. For example, `80 CC 81` is **one** grapheme. There is no "own grapheme" rule.
+
+The existing `kernels::utf8::utf8_cp_decode` (unit = lead byte + continuation run) stays unchanged for the G2CHK-294 kernels, on which LENGTH and SUBSTRING agree. The core never uses it.
+
+**Transform output convention (1360, 1361, 1351):**
+- Return `int64_t` bytes written (≥ 0), or `kUnicodeOverflow` / `kUnicodeInvalid`.
+- `dst == nullptr` with `cap == 0` measures the exact size (the size-first pattern that `utf8_case_map` already uses).
+- Each op has a `*_bound(len)` that is a proven worst case. Writing into `cap >= bound` never overflows, which is asserted.
+- `src` and `dst` must not overlap.
+
+## 6. Segmentation, UAX #29 (G2CHK-1359)
+
+```cpp
+enum class BreakKind : uint8_t { kGrapheme, kWord, kSentence };
+constexpr uint32_t wb_bit(WordBreak w) noexcept { return 1u << static_cast<uint32_t>(w); }
+inline constexpr uint32_t kAllowedWbTailorMask =
+    wb_bit(WordBreak::MidLetter) | wb_bit(WordBreak::MidNum) | wb_bit(WordBreak::MidNumLet) |
+    wb_bit(WordBreak::Single_Quote) | wb_bit(WordBreak::Double_Quote);
+struct WordTailoring {                 // data-only hook; untailored = nullptr
+    uint32_t version;                  // persisted by consumers via their own rule version
+    uint32_t wb_as_other;              // subset of kAllowedWbTailorMask: these classes are treated as Other
+};
+struct SegmentState { /* POD, fields private by convention: base offset, kind, tailoring ptr,
+                         UTF-8 carry[3]+len, rule state (prev classes, RI parity, ExtPict/ZWJ, InCB,
+                         one pending-candidate offset for WB6/7/11/12 and SB8 lookahead) */ };
+static_assert(sizeof(SegmentState) <= kSegStateBytes);
+
+void     segment_init  (SegmentState* st, BreakKind k, const WordTailoring* t) noexcept;
+uint32_t segment_feed_bound(uint32_t n) noexcept;                                         // == n + 1
+uint32_t segment_feed  (SegmentState* BOLT_RESTRICT st, const char* BOLT_RESTRICT chunk, uint32_t n,
+                        uint64_t* BOLT_RESTRICT out, uint32_t out_cap) noexcept;           // out_cap >= segment_feed_bound(n)
+uint32_t segment_finish(SegmentState* BOLT_RESTRICT st, uint64_t* BOLT_RESTRICT out, uint32_t out_cap) noexcept; // out_cap >= 2
+// convenience, whole buffer:
+uint32_t segment_boundaries(BreakKind k, const WordTailoring* t, const char* s, uint32_t len,
+                            uint32_t* out, uint32_t out_cap) noexcept;                     // out_cap >= len + 1; includes len, excludes 0
+uint32_t grapheme_next (const char* s, uint32_t len, uint32_t pos) noexcept;  // pos == 0 or a grapheme boundary; returns next > pos (or len)
+uint32_t grapheme_count(const char* s, uint32_t len) noexcept;
+```
+
+**`segment_init` preconditions** (asserted in debug builds; in release, an invalid tailoring is ignored and the segmenter behaves untailored):
+- `t` must be nullptr unless `k == kWord`.
+- `(t->wb_as_other & ~kAllowedWbTailorMask) == 0`.
+
+Tailoring CR, LF, Newline, Extend, Format, ZWJ, RI, Katakana, the letters, Numeric, ExtendNumLet or WSegSpace is not allowed, because it would change WB3–WB4 and WB15/16 behaviour.
+
+**Semantics:**
+- Boundaries are absolute byte offsets from the first byte fed, and they are strictly increasing.
+- `feed` emits interior boundaries only, never offset 0. `finish` emits any pending boundary, plus eot (the total length) when the total length is greater than 0.
+- **Late emission.** At most **one** pending candidate boundary is held, for WB6/7, WB11/12 and SB8 lookahead. It may be held for an **unbounded number of bytes**: WB4 lets an arbitrarily long Extend/Format/ZWJ run sit between the candidate and the deciding character, and SB8 looks across an unbounded run of non-deciding characters. It is resolved by later input or by `segment_finish`. The UTF-8 carry is at most 3 bytes. A consumer must not assume a boundary is emitted within any fixed distance of where it falls.
+- **Chunk-split invariance.** The concatenated output is identical for every partition of the input into chunks, including 1-byte chunks and splits inside a UTF-8 sequence.
+- The rules are UAX #29 rev 45 exactly: GB9c (InCB), GB11, GB12/13, WB3c/3d/4/5–13b/15/16, and SB1–SB11. Tailoring only remaps WB classes in the allowed mask to Other before the rules run. It never changes rule logic.
+- Invalid subparts follow §5: they are U+FFFD.
+- Grapheme boundaries are context-free at a boundary, which is why `grapheme_next` exists. Word and sentence segmentation have no random-access `next`: use the state API or `segment_boundaries`.
+
+## 7. Normalisation, UAX #15 (G2CHK-1360)
+
+```cpp
+enum class NormForm : uint8_t { kNFC, kNFD, kNFKC, kNFKD };
+enum class NfOverlong : uint8_t { kStreamSafe, kReject };
+QcValue  nf_quick_check(NormForm f, const char* s, uint32_t len) noexcept;     // invalid UTF-8 -> No
+bool     nf_is_normalized(NormForm f, const char* s, uint32_t len) noexcept;   // resolves Maybe; invalid -> false
+uint64_t nf_bound(NormForm f, uint32_t len) noexcept;
+int64_t  nf_normalize(NormForm f, const char* BOLT_RESTRICT s, uint32_t len, char* BOLT_RESTRICT dst, uint32_t cap,
+                      InvalidUtf8 inv = InvalidUtf8::kReplace, NfOverlong ol = NfOverlong::kStreamSafe) noexcept;
+```
+
+**Stream-Safe Text Process (UAX #15 §13), normative for all four forms.** Counts are in **NFKD** terms for every form. The generator emits per-cp `lead = nfkd_leading_nonstarters(cp)` and `trail = nfkd_trailing_nonstarters(cp)`: the number of ccc≠0 code points at the start and end of cp's full NFKD decomposition, or 1/1 for a non-starter without a decomposition and 0/0 for a starter. It asserts the maxima: on 16.0.0, lead ≤ 2 (U+0344) and trail ≤ 3.
+```
+nonStarterCount = 0
+for each code point C of the input (invalid subpart = U+FFFD, a starter):
+    if NFKD(C) consists only of non-starters (lead == length of NFKD(C)):
+        if nonStarterCount + lead > kNfStreamSafeRun:      // 30
+            emit U+034F CGJ; nonStarterCount = 0           // CGJ is a starter, ccc 0
+        nonStarterCount += lead
+    else:
+        nonStarterCount = trail
+    emit C
+```
+- `kStreamSafe` runs this transformation on the input, then normalises the result. The output equals the true normal form whenever the process inserts no CGJ, which covers every line of NormalizationTest.
+- `kReject` returns `kUnicodeInvalid` exactly when the process **would** insert a CGJ.
+- `nf_bound(f, len) = uint64_t(len) * E + 2 * (len / kNfStreamSafeRun + 1)`, where E = `kNfExpansionCanon` for NFC/NFD and `kNfExpansionCompat` for NFKC/NFKD. The second term is the CGJ allowance: a CGJ needs more than 30 counted non-starters, the minimum is 1 source byte per counted non-starter (U+0344 is 2 bytes and 2 non-starters), and each CGJ is 2 bytes. The generator proves E per form over every code point, counting an invalid byte as 3 output bytes under kReplace. The test checks the bound at the worst inputs.
+- **Working state** is a fixed `uint32_t[kNfReorderCp]` canonical-ordering buffer on the stack. The generator proves `kLongestDecompositionCp (18) + kNfStreamSafeRun (30) + kLongestLeadingNonStarters (2) + 1 (CGJ) <= kNfReorderCp (64)`: one starter's decomposition, plus at most 30 non-starters in the run that follows, plus the leading non-starters of the character that triggers a flush.
+
+**Fast paths:**
+1. ASCII → memcpy.
+2. Quick-check scan. Find the first code point whose `{form}_QC != Yes`. The **restart point** is the last code point before it with `ccc == 0` **and** `{form}_QC == Yes`. The prefix before the restart point is copied verbatim, and only the tail from the restart point is processed. A ccc=0 code point with QC=Maybe is never a restart point, since it may compose with what precedes it (Hangul V/T jamo, U+0CD5).
+
+**Algorithms.** Canonical ordering, composition with exclusions (pairs excluded by the generator) and Hangul (SBase AC00, LBase 1100, VBase 1161, TBase 11A7, LCount 19, VCount 21, TCount 28) are algorithmic.
+
+**`kCopy`.** Invalid bytes act as U+FFFD for context (§5): they are starters with ccc 0, they block composition across them, and their original bytes are copied to the output.
+
+## 8. Case operations (G2CHK-1361)
+
+```cpp
+enum class CaseMapping : uint8_t { kFull, kSimple };
+enum class CaseFolding : uint8_t { kSimple /*C+S*/, kFull /*C+F*/ };
+enum class Caseless    : uint8_t { kDefault /*D144*/, kCanonical /*D145*/, kCompatibility /*D146*/ };
+uint64_t case_bound(uint32_t len) noexcept;   // == uint64_t(len) * kCaseExpansion
+int64_t  to_upper(const char* s, uint32_t len, char* dst, uint32_t cap,
+                  CaseMapping m = CaseMapping::kFull, InvalidUtf8 inv = InvalidUtf8::kReplace) noexcept;
+int64_t  to_lower(...same...) noexcept;
+int64_t  to_title(...same...) noexcept;
+int64_t  case_fold(const char* s, uint32_t len, char* dst, uint32_t cap,
+                   CaseFolding f = CaseFolding::kFull, bool turkic = false,
+                   InvalidUtf8 inv = InvalidUtf8::kReplace) noexcept;
+bool     caseless_equal(const char* a, uint32_t alen, const char* b, uint32_t blen) noexcept;          // D144
+bool     caseless_equal_nf(const char* a, uint32_t alen, const char* b, uint32_t blen, Caseless k) noexcept; // D144/5/6
+```
+The earlier `caseless_scratch_bound` and the scratch-taking `caseless_equal_nf` are **withdrawn**. Caseless comparison needs no caller scratch (below).
+
+**Mapping rules:**
+- Mappings are locale-independent: the language-conditional SpecialCasing entries are never applied.
+- An ASCII fast path toggles bit 0x20, as `utf8_case_map` does today.
+- Simple variants never change the code-point count.
+- `turkic` affects folding only. `turkic = true` replaces **only** the two T entries: U+0049 → U+0131, and U+0130 → U+0069. Every other code point follows the selected `CaseFolding` mode (C+S or C+F). Under `turkic = false`, U+0130 folds to `0069 0307` (kFull) or to itself (kSimple; CaseFolding has no C/S entry for U+0130).
+- **Final_Sigma** (ch. 3 Table 3-17) applies under `to_lower(kFull)` and inside `to_title(kFull)`. U+03A3 maps to U+03C2 when it is preceded by a Cased character followed by zero or more Case_Ignorable characters, **and** it is not followed by zero or more Case_Ignorable characters followed by a Cased character. Otherwise it maps to U+03C3. The context is evaluated over the **whole input string**, not per word, and invalid subparts count as U+FFFD (neither Cased nor Case_Ignorable). `kSimple` never applies Final_Sigma.
+- **to_title (D139, spelled out).** Compute the untailored UAX #29 word boundaries of the whole string (1359). Within each word:
+  1. Characters before the first Cased character are left unchanged.
+  2. The first Cased character maps to its Titlecase_Mapping: full_title under kFull, simple_title under kSimple.
+  3. Every later character in the word maps to its Lowercase_Mapping: full lowercase with Final_Sigma under kFull, simple_lower under kSimple.
+- **Caseless matching (Unicode 16.0 ch. 3 §3.13, verbatim definitions).** toCasefold is full C+F folding without T entries:
+  - D144 default: `toCasefold(X) == toCasefold(Y)`.
+  - D145 canonical: `NFD(toCasefold(NFD(X))) == NFD(toCasefold(NFD(Y)))`.
+  - D146 compatibility: `NFKD(toCasefold(NFKD(toCasefold(NFD(X))))) == NFKD(toCasefold(NFKD(toCasefold(NFD(Y)))))`.
+- **Strategy: streaming, fixed stack buffers.**
+  - D144 compares the two fold streams code point by code point, holding at most `kCaseFullCp` pending per side.
+  - D145 and D146 cut each side into segments that begin before a source code point with the generated `caseless_boundary` bit. That bit means the first code point of the full D146 pipeline applied to cp alone has ccc 0, and no non-starter it produces can reorder across it. The generator proves that property for every bit it sets.
+  - The stream-safe process (§7) is applied to each side first, identically, so a segment holds at most one starter's expansion plus 30 non-starter expansions. The generator proves `kLongestCaselessStarterCp + kNfStreamSafeRun * kLongestCaselessNonStarterCp <= kCaselessSegCp`.
+  - Each side uses two `uint32_t[kCaselessSegCp]` stack buffers (ping-pong between stages, 4 KiB total for both sides). The output of each completed segment is compared against the other side's pending output, and only the unmatched remainder (at most one segment) is kept.
+  - Inputs with a run of more than 30 non-starters are compared in stream-safe form. The result can differ from strict D145/D146 only on such inputs. This is documented.
+- **Invalid UTF-8.** Both caseless functions treat each invalid maximal subpart as U+FFFD, so `"\x80"` equals `"\xFF"`. This is documented and tested.
+- **Delivery order inside 1361.** Upper, lower, fold and `caseless_equal` (D144) land first. `to_title` follows 1359 on main, and `caseless_equal_nf` follows 1360 on main, each landing as its own green slice.
+
+## 9. Profiles (G2CHK-1362): DuckDB only, no Spark/JDK profile
+
+- **DuckDB** (`bolt_unicode_profile_duckdb.h`, namespace `bolt::unicode::profile::duckdb`). The umbrella does **not** include profiles; kernels include the profile header directly.
+  - `uint32_t upper(uint32_t cp)` and `uint32_t lower(uint32_t cp)` are the core simple mapping, overridden by a generated sorted diff list (`{cp, upper, lower}`, binary search).
+  - `bool has_special_casing(uint32_t cp)` is generated as `(full_upper(cp) != [upper(cp)]) || (full_lower(cp) != [lower(cp)]) || cp == U+03A3`. Title and fold mappings are not considered. It drives the XPath full-mapping refusal. The commit and the ticket list the set difference against today's 94-entry `kSpecialCasing`, because XPath refusals change.
+  - **Byte-growth proof.** For every profile entry and every mapped direction, `gen_unicode.py` asserts that `utf8_len(mapped) <= utf8_len(cp)`, or that `utf8_len(cp) == 2 && utf8_len(mapped) == 3`. So `utf8_case_map_bound(len) = len + len/2` stays valid. If DuckDB 1.5.5 violates this, the generator fails and 1362 stops to ask the owner; it does not silently change the bound.
+  - The diff list comes from `THIRD_PARTY/unicode/profiles/duckdb-1.5.5-case.tsv`, which `tools/gen_unicode_duckdb_oracle.py` writes. That script runs only by hand, needs `duckdb==1.5.5`, and queries all scalar values. The TSV is hashed in the manifest and turned into a header by `gen_unicode.py`, so `--check` stays offline and duckdb-free.
+  - `kernels::utf8::utf8_cp_upper`, `utf8_cp_lower` and `utf8_cp_has_special_casing` in `bolt_utf8_cp.h` become thin forwards to the profile (kernel → core, which §0 permits). `utf8_case_map`, `utf8_upper` and `utf8_lower` keep their signatures, their copy-through of invalid units and their bound.
+  - Deleted: `bolt_utf8_case_tables.h` and `scripts/gen_utf8_case_tables.py`.
+  - Code points outside the old dense ranges now follow DuckDB instead of identity. The changed-answer list goes in the commit and the ticket.
+- **Spark-facing kernels use the core directly.**
+  - In `bolt_text_spark.h`, `mask()` uses `general_category` with Lu, Ll and Nd over all planes. A supplementary code point is classified and emits **one** replacement character, not the UTF-16-pair behaviour.
+  - In `bolt_text_numfmt.h`, `digit_cp_value` becomes `decimal_digit_value`.
+  - Deleted: `bolt_unicode_class.h` and `tools/GenUnicodeClass.java`.
+  - The test expectations in `test_bolt_text_spark.cpp` are updated, and the changed code points are listed (Unicode 15 → 16, BMP → all planes).
+  - Chukonu callers built against the branch must pass.
+- **Not touched by this epic:** `bolt_utf8_pycase*.h` and `tools/gen_pycase_tables.py` (CPython 3.13, Unicode 15.1, used by `bolt_pystr.h`). See the open questions.
+
+## 10. Search tokenizer (G2CHK-1351, include/bolt/kernels/bolt_text_tokenize.h, namespace bolt::kernels::text)
+
+```cpp
+// Word-rule versions are their own number space, separate from Bloom algorithm tags.
+inline constexpr uint32_t kWordRuleVersionAsciiV0 = 0;            // legacy [A-Za-z0-9_] runs, ASCII-lowered
+inline constexpr char     kWordRuleNameAsciiV0[]  = "ascii-word-v0";
+inline constexpr uint32_t kWordRuleVersion = 1;                   // this rule; persisted by every consumer
+inline constexpr char     kWordRuleName[]  = "uax29-16.0.0-search-v1";
+inline constexpr ::bolt::unicode::WordTailoring kSearchWordTailoringV1 = {
+    1,
+    ::bolt::unicode::wb_bit(::bolt::unicode::WordBreak::MidLetter) |
+    ::bolt::unicode::wb_bit(::bolt::unicode::WordBreak::MidNum) |
+    ::bolt::unicode::wb_bit(::bolt::unicode::WordBreak::MidNumLet) |
+    ::bolt::unicode::wb_bit(::bolt::unicode::WordBreak::Single_Quote) };   // all such cps -> Other
+enum class TokenFold : uint8_t { kNone, kSimple, kFull };
+enum class TokenNorm : uint8_t { kNone, kNFC, kNFKC };
+struct TokenizerOptions { TokenFold fold = TokenFold::kFull; TokenNorm norm = TokenNorm::kNone;
+                          uint8_t strip_diacritics = 0; uint32_t max_token_bytes = 255; };   // 1..kTokenMaxBytesCap
+struct Token { uint32_t src_begin, src_end; uint32_t len; uint8_t truncated; };
+struct TokenCursor {
+    ::bolt::unicode::SegmentState seg;
+    const char* s; uint32_t len;          // bound on the first tokenize_next; later calls must pass the same (asserted)
+    uint32_t pos;                         // next source byte to feed
+    uint32_t nb, ib;                      // boundaries in b[], next unread index
+    uint32_t seg_start;                   // start of the current, not yet closed segment (carried across chunks)
+    uint8_t  bound, ascii, finished, _pad;// bound: s/len latched; ascii: whole-value utf8_is_ascii result; finished: segment_finish done
+    uint64_t b[kTokenizeChunkBytes + 2];  // segment_feed_bound(chunk) or segment_finish output
+};
+void     token_cursor_init(TokenCursor* c) noexcept;
+constexpr uint64_t token_scratch_bound(const TokenizerOptions& o) noexcept;   // exact formula below
+uint32_t tokenize_next(TokenCursor* BOLT_RESTRICT c, const char* BOLT_RESTRICT s, uint32_t len,
+                       const TokenizerOptions& o, Token* out, char* buf, uint32_t buf_cap) noexcept; // 1 = token in buf[0..len), 0 = end
+bool     token_segment_is_word(const char* seg, uint32_t n) noexcept;   // the gc rule below; exposed for tests
+```
+
+**Cursor protocol:**
+- The first `tokenize_next` after `token_cursor_init` binds `(s, len)` and runs `utf8_is_ascii` once over the whole value, caching the result in `c->ascii`.
+- Every later call must pass the same `s` and `len`, which is asserted.
+- In the general path, the cursor feeds `kTokenizeChunkBytes` pieces from `pos`, consumes boundaries from `b[]`, and carries `seg_start` across chunks. At `pos == len` it calls `segment_finish` once (`finished = 1`), which yields any pending boundary and eot.
+- A return of 0 means end, and it is idempotent.
+
+**Rule (persisted as word rule 1):**
+- Segments come from the UAX #29 word segmenter with `kSearchWordTailoringV1`.
+- A segment is a token iff it contains a code point with gc in {L*, Nd, Nl, No, Pc} (`token_segment_is_word`).
+- Each token's source is first cut to its longest grapheme-boundary prefix of at most S = `kTokenSrcFactor * max_token_bytes` bytes, using `grapheme_next`. Then, in order:
+  1. If `norm != kNone` or `strip_diacritics`: NFD (NFKD when `kNFKC`).
+  2. If `strip_diacritics`: drop every code point with gc = **Mn**, and only those. This is a documented part of rule v1: it also removes Mn vowel signs, viramas and other nonspacing marks in Indic, Thai and Hebrew text, not only Latin diacritics. Mc and Me are kept.
+  3. Case fold (`kSimple` = C+S, `kFull` = C+F, `kNone` = no fold).
+  4. If `norm != kNone` or `strip_diacritics`: a **full** `nf_normalize(kNFC, or kNFKC when norm == kNFKC)` of the folded text, not composition alone. Folding can break canonical order: U+0345 (ccc 240) folds to U+03B9 (ccc 0).
+  5. Truncate to `max_token_bytes` at a code-point boundary, setting `truncated`.
+- Invalid subparts are U+FFFD (§5): gc So, so they are not word characters, but WB4 may attach marks to them. In the output they are emitted as EF BF BD (kReplace).
+
+**Scratch.** `buf` is partitioned internally into two halves of H bytes each, ping-ponged between stages. The final token is copied to `buf[0..len)`.
+```
+S  = kTokenSrcFactor * max_token_bytes
+D  = (norm|strip) ? nf_bound(kNFD or kNFKD, S) : S           // stage 1 output
+F  = (fold != kNone) ? D * kCaseExpansion : D                 // stage 3 output
+C  = (norm|strip) ? nf_bound(kNFC or kNFKC, F) : F            // stage 4 output
+H  = max(D, F, C)
+token_scratch_bound(o) = 2 * H                                // buf_cap >= this (asserted)
+```
+- For the default options (`fold = kFull`, no norm, no strip) at `max_token_bytes = kBloomWordMaxBytes` (64): S = 256, H = 768, so the bound is 1,536 bytes. `sizeof(TokenCursor)` is about 2.2 KiB.
+- `bolt_text_tokenize.h` includes `bolt/bolt_kernel_limits.h` and carries this assertion:
+  ```cpp
+  static_assert(sizeof(TokenCursor) + token_scratch_bound(TokenizerOptions{TokenFold::kFull, TokenNorm::kNone, 0, kBloomWordMaxBytes})
+                <= kTokenStackScratchBytes);
+  ```
+  So G2CHK-1353's `Rule::add_bytes(const uint8_t*, uint32_t, WordSet*) noexcept`, which has no scratch parameter, can keep the cursor and scratch on the stack **for the default options only**. That is the configuration behind its Unicode Bloom tag.
+- `norm`/`strip` options can exceed the stack budget: NFKC at 64 bytes is about 2 × 103 KB. Consumers that enable them must supply arena scratch of `token_scratch_bound(o)` bytes. 1353, 1354 and 1356 must either use default options or add a scratch parameter in their own tickets.
+
+**ASCII path.** When `c->ascii` is set, the value is scanned as `[A-Za-z0-9_]+` runs, ASCII-lowered when `fold != kNone`. The output must be byte-identical to the general path, and the tests prove it.
+
+**ASCII invariant.** For ASCII-only input, the tokens are exactly the legacy `[A-Za-z0-9_]` runs, ASCII-lowered when fold ≠ kNone. This holds because the only ASCII classes left joining are ALetter, Numeric and ExtendNumLet ('_'), and every other ASCII class is either not a token or now Other. Note that `"` (Double_Quote) only joins inside Hebrew_Letter sequences (WB7b/7c), which never occur in ASCII.
+
+**Persistence.** Consumers persist `kWordRuleVersion` (or name) **plus** the option tuple (fold, norm, strip_diacritics, max_token_bytes), and refuse a mismatch by name. Bloom algorithm tags are a separate number space: the Unicode rule can be Bloom tag 2 while it is word rule 1, and the legacy `kBloomWordsAsciiV1 = 1` corresponds to word rule 0 (`ascii-word-v0`).
+
+**Known effects of v1:**
+- "can't" and "can’t" both split into two tokens.
+- Catalan "l·l" splits.
+- Han and Hiragana give one code point per token (WB Other / Ideographic, untailored). Thai and Lao give one base character **plus its attached Extend marks** per token (WB4), not whole words.
+- "ł" has no decomposition, so stripping diacritics from "Łódź" gives "łodz".
+- `strip_diacritics` removes every Mn, including Indic vowel signs and viramas (see step 2).
+
+## 11. Ticket ownership and order
+
+| Ticket | Owns (creates/edits) | Depends on |
+|---|---|---|
+| 1350 | THIRD_PARTY/unicode*, NOTICE (Unicode section), tools/gen_unicode.py, tests/gen_unicode_test.py, bolt_unicode.h, _limits.h, _data.h (gen), _props.h, _utf8.h, src/unicode/bolt_unicode_data.cpp (gen), tests/test_bolt_unicode_props.cpp, tests/test_bolt_unicode_headers (CMake-generated TUs, below), benchmarks/bench_unicode_props.cpp. **Also all shared CMake edits, once (below), and placeholder files for 1359/1360/1361/1351/1363.** | none: lands first |
+| 1359 | bolt_unicode_segment.h (incl. `wb_bit`, `kAllowedWbTailorMask`), src/unicode/bolt_unicode_segment.cpp, tests/test_bolt_unicode_segment.cpp, benchmarks/bench_unicode_segment.cpp | 1350 on main |
+| 1360 | bolt_unicode_normalize.h, src/unicode/bolt_unicode_normalize.cpp, tests/test_bolt_unicode_normalize.cpp, benchmarks/bench_unicode_normalize.cpp | 1350 on main |
+| 1361 | bolt_unicode_case.h, src/unicode/bolt_unicode_case.cpp, tests/test_bolt_unicode_case.cpp, benchmarks/bench_unicode_case.cpp | 1350; to_title needs 1359 on main; caseless_equal_nf needs 1360 on main |
+| 1362 | bolt_unicode_profile_duckdb.h + _data.h (new files, not placeholders), tools/gen_unicode_duckdb_oracle.py, profiles TSV, gen_unicode.py profile section + manifest `profiles`, NOTICE DuckDB line, bolt_utf8_cp.h, bolt_text_spark.h, bolt_text_numfmt.h, test_bolt_text_spark.cpp, deletions (§9) | 1350 on main (runs in parallel with 1359–1361) |
+| 1351 | include/bolt/kernels/bolt_text_tokenize.h, tests/test_bolt_text_tokenize.cpp, benchmarks/bench_text_tokenize.cpp | 1359 + 1361 on main (+1360 for norm/strip) |
+| 1363 | tests/test_bolt_unicode_fuzz.cpp, tests/fuzz/fuzz_unicode_*.cpp, the `BOLT_BUILD_FUZZERS` CMake block, the "Unicode" section of docs/BOLT_PERFORMANCE.md | all of the above |
+
+**1350 makes the only shared-file edits, in one commit:**
+1. `CMakeLists.txt`: the `bolt_unicode` target with all four `src/unicode/*.cpp`, `target_link_libraries(bolt_kernels INTERFACE bolt::unicode)`, `target_link_libraries(bolt INTERFACE bolt::unicode)`, and `bolt_unicode` in `_bolt_exportable` (§1.2).
+2. `tests/CMakeLists.txt`:
+   - the gen check and the selftest;
+   - `test_bolt_unicode_{props,segment,normalize,case,fuzz}` and `test_bolt_text_tokenize`, each with `bolt_apply_hardening`, `LABELS unicode` and `target_compile_definitions(... PRIVATE BOLT_UNICODE_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY/unicode/16.0.0")`;
+   - **the header check.** A `file(GLOB CONFIGURE_DEPENDS include/bolt/unicode/*.h)` loop writes one TU per header that includes only that header, plus two order TUs: `bolt_utf8_cp.h` then `bolt/unicode/bolt_unicode.h`, and the reverse. They compile into object library `bolt_unicode_header_check`, which is part of the test build. Because the loop globs, headers that 1362 adds (the profile) get a standalone TU automatically. The order TUs are generated from a list in the same block, and 1362 may append `bolt_unicode_profile_duckdb.h` to that list. That is the one permitted 1362 edit to tests/CMakeLists.txt.
+3. `benchmarks/CMakeLists.txt`: the five `bench_unicode_*` executables and `bench_text_tokenize`.
+
+**Placeholders.** Placeholder `.h`/`.cpp`/test/bench files hold only the namespace, an owner comment (`// owned by G2CHK-13xx`) and, for tests, one trivial `TEST(..., Placeholder)`. Each later ticket replaces only its own files. The exceptions are:
+- the 1362 edits to the generator, the manifest and NOTICE, and the profile-list line above;
+- the 1363 fuzzer CMake block.
+
+No placeholder exists for the profile, because the umbrella does not include it.
+
+**Order and landing.** The dependent lanes branch from main **after 1350 lands**. No lane stacks on an unlanded branch. Each lane merges origin/main at least daily and is handed to the lander when green.
+
+## 12. Test plan
+
+The official test files are read at runtime from `BOLT_UNICODE_DATA_DIR`, the pinned checked-in copies. A missing file **fails** the test and never skips it.
+
+- **1350**
+  - `bolt_unicode_gen_check`.
+  - `gen_unicode_test.py` (boggart pattern) rejects:
+    - a missing, duplicate or extra file;
+    - a wrong source, a wrong version, a tampered input hash, a tampered licence hash, and a stale output;
+    - an unhandled `@missing` line and an unpaired First/Last.
+
+    It also validates `span` and First/Last ranges, asserts that no emitted constant matches `CAP_NAME`, and asserts the NOTICE mention (§1.1).
+  - `test_bolt_unicode_props`: an **independent C++ reader** of UnicodeData, DerivedCoreProperties, PropList, Scripts, ScriptExtensions, the Grapheme/Word/SentenceBreakProperty files, EastAsianWidth, emoji-data, emoji-variation-sequences, DerivedNormalizationProps, CaseFolding and SpecialCasing checks **every code point 0..0x10FFFF** for every accessor in §4. The reader applies `@missing` lines in file order and expands First/Last ranges, exactly as §2 says, and it is written independently of the generator.
+  - Spot tests across scripts and planes:
+    - A, ą, ł, Σ/σ/ς.
+    - U+0130/U+0131.
+    - ß full upper is "SS".
+    - U+4E00, Hangul U+AC00 (algorithmic decomposition), and U+00C5 ↔ A+U+030A.
+    - The exclusion U+0958 is not recomposed.
+    - U+FDFA has an 18-cp compat decomposition.
+    - U+0344 has lead 2.
+    - U+0951 Script_Extensions.
+    - U+0660 and U+1D7CE are digit 0.
+    - U+10400 → U+10428.
+    - U+1F600 is ExtPict and Emoji_Presentation.
+    - U+E0001 is Cf, U+F0000 is Co, U+10FFFF is a noncharacter Cn, U+D800 is Cs.
+    - A Unicode-16-new character (Garay block, U+10D40).
+  - UTF-8 decode table tests:
+    - The Unicode ch.3 Table 3-8 example `61 F1 80 80 E1 80 C2 62 80 63 80 BF 64` decodes to exactly **10** units: cps `[0x61, 0xFFFD, 0xFFFD, 0xFFFD, 0x62, 0xFFFD, 0x63, 0xFFFD, 0xFFFD, 0x64]` with lens `[1, 3, 2, 1, 1, 1, 1, 1, 1, 1]` (verified against Python's decoder, which uses the same policy).
+    - Each overlong, surrogate, >10FFFF and truncated class is covered.
+    - Decoding is exhaustive over all 1- and 2-byte inputs and sampled over 3- and 4-byte inputs.
+  - The header-check object library builds.
+  - The install/find_package smoke test (§1.2) runs before push.
+- **1359**
+  - Every line of GraphemeBreakTest, WordBreakTest and SentenceBreakTest gives exactly the ÷ positions.
+  - For each line, every single split point, every 2-split, chunk size 1 and seeded random partitions all give identical boundaries.
+  - **Long-lookahead tests:**
+    - an SB8 case (`"etc. " + Close/Sp run + 5,000 non-deciding characters + lowercase`);
+    - a WB6/7 case (`"a" + MidLetter + 5,000 × U+0308 + "b"`);
+    - a WB11/12 case;
+    - each spanning many chunks, with chunk-split invariance, and checking that only one candidate is pending.
+  - Invalid UTF-8 follows §5: `80 CC 81` is one grapheme, `80 41` is two.
+  - The tailoring hook:
+    - a mask equal to `kSearchWordTailoringV1` changes only boundaries adjacent to the remapped classes;
+    - a disallowed bit (e.g. Extend) trips the assert in debug builds and is ignored in release;
+    - a WordBreakTest line with no remapped-class code point gives identical output tailored and untailored.
+  - `grapheme_next` agrees with `segment_boundaries`.
+  - Bench: ASCII and mixed MB/s per kind.
+- **1360**
+  - NormalizationTest parts 0–3: all five columns and the c1..c5 invariants, for all four forms.
+  - The Part 1 complement: every code point not listed (excluding surrogates) normalises to itself in all forms.
+  - QC consistency: `Yes` implies normalise(x) == x.
+  - Stream-safe tests:
+    - 40 × U+0301 after "a", under both `NfOverlong` modes;
+    - 15 × U+0344 (30 non-starters, no CGJ) and 16 × U+0344 (CGJ inserted, kReject fires);
+    - the exact CGJ positions are checked against the §7 pseudo-code reimplemented in the test.
+  - The fast-path restart: Hangul L (U+1100) as the last Yes code point followed by V (U+1161, NFC_QC Maybe) composes to U+AC00. So do `"x" + U+0CC6 + U+0CD5` and the same with the split placed at every byte.
+  - Overflow returns −1 with guard bytes past `cap` intact.
+  - Measure mode equals the write length.
+  - All three `InvalidUtf8` policies.
+  - `nf_bound` is checked at U+FDFA, U+0390-class, U+0344 runs at the CGJ density, and invalid-byte worst cases.
+  - Bench: ASCII and already-NFC input take the fast path (within a few % of memcpy), plus non-ASCII throughput.
+- **1361**
+  - Every CaseFolding.txt entry (C, S, F, T) under each mode.
+  - U+0130 under all four combinations of {kSimple, kFull} × turkic {false, true}: `U+0130`, `0069 0307`, `0069`, `0069`. U+0049 the same way.
+  - Every unconditional SpecialCasing.txt entry, for lower, title and upper.
+  - The simple mappings of UnicodeData for all code points under `kSimple`.
+  - Final_Sigma:
+    - "ΣΑΣ" → "σας";
+    - "Σ" alone → "σ";
+    - a sigma before a case-ignorable ("ΑΣ'" → "ας'");
+    - a sigma across a word boundary ("ΑΣ Β" → "ας β");
+    - a Σ next to a lone 0x80 under all three `InvalidUtf8` policies (0x80 = U+FFFD, not Cased, not Case_Ignorable).
+  - `to_title`:
+    - "ǆemal" → "ǅemal";
+    - "’hello" → "’Hello";
+    - "ΌΣΟΣ ΣΑΣ" → "Όσος Σας";
+    - "ŉ" → "ʼN" (kFull) and "ŉ" unchanged (kSimple);
+    - "123abc" → "123Abc".
+  - `caseless_equal("Straße","STRASSE")` and `("ΣΑΣ","σας")`.
+  - `caseless_equal_nf`:
+    - U+0345 cases (`"ᾼ"` vs `"αι"` under D145);
+    - U+0390 vs `"ΐ"`;
+    - "ﬁ" vs "FI" (D144 true);
+    - "Å" (U+212B) vs "å" (D145 true);
+    - "㎒" vs "mhz" (D146 true, D145 false);
+    - segment boundaries split at every position;
+    - 40-mark runs.
+  - fold(fold(x)) == fold(x) over all code points.
+  - `case_bound` is checked at worst inputs.
+  - Bench: ASCII against today's `utf8_case_map`.
+- **1362**
+  - `test_bolt_utf8_cp`, `test_bolt_utf8`, `test_bolt_text_fn` and `test_bolt_strtemp` must pass **unchanged**.
+  - `test_bolt_text_spark` is updated, with the changed-answer list in the commit and the ticket.
+  - The generator's byte-growth assertion (§9) passes.
+  - The chukonu suite runs against the bolt branch.
+  - **Acceptance greps:**
+    1. `grep -rn "GenUnicodeClass\|bolt_unicode_class\|bolt_utf8_case_tables\|gen_utf8_case_tables\|kernels::unicode::" include src tools scripts tests benchmarks` is empty.
+    2. `grep -n "JDK\|Character\.\|UnicodeClass\|kSparkUnicode" include/bolt/kernels/bolt_text_numfmt.h include/bolt/kernels/bolt_text_spark.h` shows no Unicode-classification references. Each remaining hit is justified in the commit as not Unicode data.
+    3. Other `JDK` mentions in bolt (bolt_math_spark.h, bolt_encode_spark.h, bolt_json_spark*.h, bolt_hash_spark.h, bolt_fdlibm_base.h, bolt_url.h) are out of scope and left alone.
+- **1351**
+  - ASCII byte-identity against an in-test reimplementation of the old `[A-Za-z0-9_]` rule. Inputs are all the test_bolt_text_search fixtures plus 10^6 seeded random ASCII strings biased toward `'.:,;_"` and digits, checked for each fold mode and `max_token_bytes`, through both the ASCII path and the general path (forced).
+  - **WordBreakTest oracle, in three parts:**
+    - (a) for every WordBreakTest line, `token_segment_is_word` applied to each segment of the **untailored** `segment_boundaries` output matches the gc rule computed independently in the test;
+    - (b) for every line that contains no MidLetter/MidNum/MidNumLet/Single_Quote code point, the tokenizer's tailored segments equal the WordBreakTest ÷ positions;
+    - (c) a hand-written table of at least 30 cases covers the remapped classes: "can't", "can’t", "l·l", "3.14", "1,000", "a:b", "e.g.", "rock'n'roll", "U.S.A.", Hebrew `״`/`׳` cases, and mixed-script cases.
+  - "Kradzież" and "kradzież" give equal tokens. "Łódź" gives "łódź" (fold) and "łodz" (strip). "Müller" and "MÜLLER" are equal.
+  - The U+0345 + norm case gives a stable NFC token.
+  - Truncation never splits a code point. A token source with a 300-mark grapheme is cut at a grapheme boundary.
+  - The `static_assert` on stack scratch compiles. `buf_cap < token_scratch_bound(o)` asserts.
+  - Cursor rebinding with a different `s` asserts in debug builds.
+  - Bench: the ASCII path against today's `words_add_bytes` and the `token_compile` path.
+- **1363**
+  - `test_bolt_unicode_fuzz`: a seeded, deterministic, iteration-bounded GTest (`BOLT_UNICODE_FUZZ_ITERS`; the default runs in 30 s or less) over every entry point.
+    - Inputs cover invalid sequences, overlongs, surrogates, > U+10FFFF, truncation, combining runs over 30, U+0344 runs, long ZWJ chains, RI runs, long SB8/WB6 lookahead, and max-length buffers.
+    - It checks bounds (guard bytes), determinism, chunk-split invariance, idempotence of normalise and fold, and that measure == write.
+  - libFuzzer targets `tests/fuzz/fuzz_unicode_{segment,normalize,case,tokenize}.cpp` sit behind a new `option(BOLT_BUILD_FUZZERS OFF)`, Clang only. 1363 owns that one CMake block. They run under `with-lock fuzz`.
+  - Sanitizers: a separate build dir configured with `-DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all"`, then `ctest -L unicode`. Every ticket runs this before pushing (§0). 1363 runs it as a recorded gate.
+  - An MSVC build plus `ctest -L unicode` is recorded.
+  - Benchmark numbers (1-thread ns/byte, ASCII and non-ASCII, per kernel) go in `docs/BOLT_PERFORMANCE.md` under a "Unicode" section.
+
+## 13. Acceptance roll-up (epic)
+
+- 100% of GraphemeBreakTest, WordBreakTest, SentenceBreakTest and NormalizationTest pass.
+- The CaseFolding and SpecialCasing checks pass.
+- The DuckDB-compat tests are unchanged.
+- The 1362 acceptance greps (§12) pass. No JDK Unicode-class or DuckDB-table artefact remains, and unrelated JDK mentions are out of scope.
+- `bolt_unicode_gen_check` and `bolt_unicode_gen_selftest` are in bolt's ctest gate.
+- `bolt_unicode` is exported, and the find_package smoke test passes.
+- NOTICE carries the Unicode-3.0 attribution, plus the DuckDB line after 1362.
+- ASan/UBSan are clean, and the MSVC build and `ctest -L unicode` are green.
+- Fuzzers run for a bounded time without findings.
+- Benchmarks are recorded.
+- After landing, trigger `eng_kb.ingest`.
+
+---
+
+## Appendix A: review issues and resolutions
+
+1. **Table 3-8 example count (major).** Accepted. The expectation is now 10 units with explicit cps and lens (§12, 1350), checked against Python's decoder.
+2. **Stream-safe under-specified (major).** Accepted. §7 quotes the process in NFKD terms. The generator emits lead/trail counts (16.0.0: max 2 and 3) and asserts them. kReject is defined as "would insert a CGJ". The nf_bound CGJ allowance is a formula. The kNfReorderCp proof is 18 + 30 + 2 + 1 ≤ 64.
+3. **Invalid subpart vs own grapheme (major).** Accepted. An invalid subpart is exactly U+FFFD, and the "own grapheme" clause is dropped (§5). Tested with `80 CC 81` (§12, 1359).
+4. **Bounded late emission false (major).** Accepted. §6 now says one candidate, held for an unbounded number of bytes. Multi-chunk SB8/WB6/WB11 tests were added.
+5. **D145/D146 unspecified, scratch overflow (major).** Accepted. The formulas are verbatim (C+F, no T). The scratch API is withdrawn in favour of streaming with `kCaselessSegCp` stack buffers and generator-proven segment sizes. Invalid input = U+FFFD. U+0345/U+0390 and ch.3 example tests were added.
+6. **Licence attribution (major).** Accepted. The NOTICE edits are in §1.1 (1350 and 1362), with a self-test check.
+7. **@missing defaults (minor).** Accepted. §2 sets the parsing rules for the generator and the C++ reader, with a self-test.
+8. **to_title D139 detail (minor).** Accepted. §8 spells it out, with whole-string Final_Sigma scope and the kSimple variant. Tests were added.
+9. **Turkic + full fold (minor).** Accepted. §8 says only the T entries are replaced. `fold_turkic_simple/full` replace `fold_turkic`. There is a four-combination test.
+10. **NFC restart point (minor).** Accepted. The restart point is ccc == 0 and QC == Yes. The Hangul L/V and U+0CD5 tests were added.
+11. **Tailoring mask unrestricted (minor).** Accepted. `kAllowedWbTailorMask`, asserted in segment_init, with a test. Double_Quote is allowed but not used by v1.
+12. **Tokenizer recompose/Thai/strip scope (minor).** Accepted. Step 4 is a full nf_normalize. The Thai note is corrected. The Mn scope is documented as part of rule v1.
+13. **kCopy context in case ops (minor).** Accepted. Context always sees U+FFFD (§5, §8), tested under all three policies.
+14. **JDK grep cannot pass (blocker).** Accepted. It is replaced by targeted greps plus a by-name check of numfmt/text_spark (§12, 1362).
+15. **bolt_unicode not exported (blocker).** Accepted. It is added to `_bolt_exportable`, with the datetime-style include and PIC block and an install/find_package smoke test (§1.2).
+16. **Include cycle core↔kernels (major).** Accepted. The §0 layering rule: the core never includes kernels, and `utf8_is_ascii` has its own implementation in the core. The header-check object library covers standalone and both include orders.
+17. **kMaxCodePoint violates lint (major).** Accepted. It is renamed `kLastCodePoint`. The generator test checks every name against `CAP_NAME`. §2 names the real static_asserts.
+18. **Python version / -I import (major).** Accepted. Python 3.9 stdlib, `importlib.util.spec_from_file_location`, and `unicodedata` never used (§0, §2).
+19. **Tokenizer scratch budget vs 1353 (major).** Accepted. There is an exact `token_scratch_bound` formula with two-half partitioning. `kTokenizeChunkBytes` is lowered to 256 (cursor about 2.2 KiB). `kTokenStackScratchBytes` is added, with a static_assert for the default options at `kBloomWordMaxBytes` = 64. Norm/strip options require arena scratch, and 1353/1354/1356 are named.
+20. **WordBreakTest oracle ambiguous (major).** Accepted. There is a three-part oracle (§12, 1351).
+21. **Umbrella vs profile ownership (major).** Accepted. The umbrella does not include profiles, so no profile placeholder is needed. The header-check glob picks the profile up. This is recorded in §1 and §11.
+22. **DuckDB bound proof / has_special_casing (minor).** Accepted. The generator asserts byte growth (§9), has_special_casing is defined exactly, and the diff against the 94-entry set goes in the commit.
+23. **Link propagation (minor).** Accepted. `target_link_libraries(bolt_kernels INTERFACE bolt::unicode)` (§1.2).
+24. **Cursor ASCII binding (minor).** Accepted. The binding protocol and the cursor fields are spelled out (§10).
+25. **Legacy rule unnamed (minor).** Accepted. Word rule 0 is `ascii-word-v0`, and word-rule versions are separate from Bloom tags (§10).
+26. **bit() helper undefined (minor).** Accepted. 1359 provides `constexpr wb_bit` in segment.h, and §10 spells it in full.
+27. **MSVC not mentioned (minor).** Accepted. MSVC is in the pre-push checklist (§0), the generator splits large initializers (§2), and array parameters are spelled as pointers (§4).
+
+No issue was rejected.
+
+## Appendix B: open questions (for the owner)
+
+1. Should `bolt_utf8_pycase*.h` (CPython 3.13 / Unicode 15.1, used by `bolt_pystr.h`) move onto the core in a follow-up ticket? It is kept out of this epic.
+2. Should a Windows run be mandatory before landing even when no Windows host is free? This contract says yes: the lander waits.
+3. `TokenizerOptions` defaults (`kFull` fold, no norm, `max_token_bytes` 255): should the Bloom consumer (1353) fix `max_token_bytes = kBloomWordMaxBytes` = 64 as part of its tag-2 definition?
+
+---
+
+## Implementation notes (G2CHK-1350, 2026-12-06)
+
+- §4 release clamp, made exact: for `cp > kLastCodePoint` (asserted in debug) a release build reads
+  property record 0 (gc Cn, script Unknown, ccc 0, no decomposition, Script_Extensions {Unknown}).
+  The case accessors (`simple_*`, `full_*`, `fold_turkic_*`) return U+FFFD rather than echoing the
+  invalid input, so their output is always a scalar value that `utf8_encode` accepts.
+  `compose_pair` returns `kNoComposite` when either argument is out of range (its 21-bit key would
+  otherwise alias a real pair). `script_extensions(cp, out, cap)` never writes more than `cap`
+  entries in release (it truncates; `cap >= kScriptExtCap` stays asserted). The release behaviour
+  is covered by the `UnicodeRelease.OutOfRangeClamp` test, compiled only under `NDEBUG`.
+- §5 `utf8_valid` skips all-ASCII 16-byte blocks with the `utf8_is_ascii` OR reduction and drops
+  to `utf8_decode` only inside a block that holds a byte >= 0x80. `benchmarks/bench_unicode_props`
+  prints each UTF-8 function beside its `kernels::utf8` / `kernels::encx` equivalent.

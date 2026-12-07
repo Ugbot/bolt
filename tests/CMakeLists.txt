@@ -2997,6 +2997,57 @@ add_test(NAME bolt_zstd_iface_lint_selftest
 add_test(NAME bolt_limits_lint_selftest
          COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/limits_lint.py --self-test)
 
+# ---------------------------------------------------------------------------
+# bolt::unicode (G2CHK-1358; contract docs/research/unicode-core-contract.md §2, §11, §12).
+# PATH python3, as bolt_limits_lint: a missing interpreter fails, never skips.
+# The generator runs offline on the pinned THIRD_PARTY/unicode inputs.
+add_test(NAME bolt_unicode_gen_check
+         COMMAND python3 -I ${CMAKE_CURRENT_SOURCE_DIR}/../tools/gen_unicode.py --check)
+add_test(NAME bolt_unicode_gen_selftest
+         COMMAND python3 -I ${CMAKE_CURRENT_SOURCE_DIR}/../tests/gen_unicode_test.py)
+set_tests_properties(bolt_unicode_gen_check bolt_unicode_gen_selftest PROPERTIES LABELS unicode TIMEOUT 600)
+
+# Official UCD files are read at run time from the pinned, checked-in copies.
+foreach(_bolt_ut IN ITEMS test_bolt_unicode_props test_bolt_unicode_segment test_bolt_unicode_normalize
+                          test_bolt_unicode_case test_bolt_unicode_fuzz test_bolt_text_tokenize)
+    add_executable(${_bolt_ut} ${_bolt_ut}.cpp)
+    target_link_libraries(${_bolt_ut} PRIVATE bolt::kernels bolt::unicode GTest::gtest_main)
+    target_compile_definitions(${_bolt_ut} PRIVATE
+        BOLT_UNICODE_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY/unicode/16.0.0")
+    bolt_apply_hardening(${_bolt_ut})
+    add_test(NAME ${_bolt_ut} COMMAND ${_bolt_ut})
+    set_tests_properties(${_bolt_ut} PROPERTIES LABELS unicode)
+endforeach()
+
+# Header check: every bolt/unicode header compiles on its own (one TU each,
+# globbed, so headers added later are covered), plus both include orders of
+# the umbrella against the listed kernel headers. G2CHK-1362 may append
+# bolt/unicode/bolt_unicode_profile_duckdb.h to BOLT_UNICODE_ORDER_HEADERS.
+set(BOLT_UNICODE_ORDER_HEADERS bolt/kernels/bolt_utf8_cp.h)
+file(GLOB _bolt_unicode_headers CONFIGURE_DEPENDS
+     ${CMAKE_CURRENT_SOURCE_DIR}/../include/bolt/unicode/*.h)
+set(_bolt_unicode_hc_dir ${CMAKE_CURRENT_BINARY_DIR}/unicode_header_check)
+set(_bolt_unicode_hc_srcs "")
+foreach(_h IN LISTS _bolt_unicode_headers)
+    get_filename_component(_n ${_h} NAME_WE)
+    file(CONFIGURE OUTPUT ${_bolt_unicode_hc_dir}/hc_${_n}.cpp
+         CONTENT "#include \"bolt/unicode/${_n}.h\"\n" @ONLY)
+    list(APPEND _bolt_unicode_hc_srcs ${_bolt_unicode_hc_dir}/hc_${_n}.cpp)
+endforeach()
+set(_bolt_unicode_order_i 0)
+foreach(_h IN LISTS BOLT_UNICODE_ORDER_HEADERS)
+    file(CONFIGURE OUTPUT ${_bolt_unicode_hc_dir}/order_${_bolt_unicode_order_i}_a.cpp
+         CONTENT "#include \"${_h}\"\n#include \"bolt/unicode/bolt_unicode.h\"\n" @ONLY)
+    file(CONFIGURE OUTPUT ${_bolt_unicode_hc_dir}/order_${_bolt_unicode_order_i}_b.cpp
+         CONTENT "#include \"bolt/unicode/bolt_unicode.h\"\n#include \"${_h}\"\n" @ONLY)
+    list(APPEND _bolt_unicode_hc_srcs ${_bolt_unicode_hc_dir}/order_${_bolt_unicode_order_i}_a.cpp
+                                      ${_bolt_unicode_hc_dir}/order_${_bolt_unicode_order_i}_b.cpp)
+    math(EXPR _bolt_unicode_order_i "${_bolt_unicode_order_i} + 1")
+endforeach()
+add_library(bolt_unicode_header_check OBJECT ${_bolt_unicode_hc_srcs})
+target_link_libraries(bolt_unicode_header_check PRIVATE bolt::kernels bolt::unicode)
+bolt_apply_hardening(bolt_unicode_header_check)
+
 # L1a loud sweep: one injection per cap that used to drop/clamp/overrun.
 add_executable(test_bolt_loud_caps test_bolt_loud_caps.cpp)
 target_link_libraries(test_bolt_loud_caps

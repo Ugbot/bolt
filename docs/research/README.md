@@ -10,6 +10,7 @@ or plan prose. New topic → new file + add an entry below.
 
 ## Index
 
+- [unicode-core-contract.md](unicode-core-contract.md) — bolt::unicode contract rev 2 (G2CHK-1358/1351): pinned UCD 16.0.0, generator, limits, UTF-8, UAX #29 segmentation, UAX #15 normalisation, case, DuckDB profile, word tokenizer.
 - [accept-retirement.md](accept-retirement.md) — checked listener retirement, original/cancel completion ownership and shared dispatcher lifetime; implementation qualification pending.
 
 - [idot-isa-isolation.md](idot-isa-isolation.md) — baseline dispatch compilation, configured consumer ISA, isolated performance tripwire and platform qualification limits.
