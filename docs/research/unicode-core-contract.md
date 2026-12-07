@@ -2,7 +2,9 @@
 G2CHK-1350 so the binding design lives with the code and the engineering KB can ingest it.
 The working copy the lanes were briefed from was ~/g2work/unicode/CONTRACT.md; this file is
 byte-for-byte that text below the "Implementation notes" appendix at the end, which records
-clarifications made while implementing. Later revisions replace this file. -->
+clarifications made while implementing, with one exception: the two §6 segment output bounds
+(segment_feed_bound, segment_finish) were corrected in place by G2CHK-1359 and the appendix
+says why. Later revisions replace this file. -->
 
 # bolt::unicode contract (G2CHK-1358, G2CHK-1351), revision 2
 
@@ -322,10 +324,11 @@ struct SegmentState { /* POD, fields private by convention: base offset, kind, t
 static_assert(sizeof(SegmentState) <= kSegStateBytes);
 
 void     segment_init  (SegmentState* st, BreakKind k, const WordTailoring* t) noexcept;
-uint32_t segment_feed_bound(uint32_t n) noexcept;                                         // == n + 1
+uint32_t segment_feed_bound(uint32_t n) noexcept;                                         // == n + 2 (G2CHK-1359 note)
+uint32_t segment_finish_bound() noexcept;                                                  // == 3 (G2CHK-1359 note)
 uint32_t segment_feed  (SegmentState* BOLT_RESTRICT st, const char* BOLT_RESTRICT chunk, uint32_t n,
                         uint64_t* BOLT_RESTRICT out, uint32_t out_cap) noexcept;           // out_cap >= segment_feed_bound(n)
-uint32_t segment_finish(SegmentState* BOLT_RESTRICT st, uint64_t* BOLT_RESTRICT out, uint32_t out_cap) noexcept; // out_cap >= 2
+uint32_t segment_finish(SegmentState* BOLT_RESTRICT st, uint64_t* BOLT_RESTRICT out, uint32_t out_cap) noexcept; // out_cap >= segment_finish_bound()
 // convenience, whole buffer:
 uint32_t segment_boundaries(BreakKind k, const WordTailoring* t, const char* s, uint32_t len,
                             uint32_t* out, uint32_t out_cap) noexcept;                     // out_cap >= len + 1; includes len, excludes 0
@@ -746,3 +749,36 @@ No issue was rejected.
 - §5 `utf8_valid` skips all-ASCII 16-byte blocks with the `utf8_is_ascii` OR reduction and drops
   to `utf8_decode` only inside a block that holds a byte >= 0x80. `benchmarks/bench_unicode_props`
   prints each UTF-8 function beside its `kernels::utf8` / `kernels::encx` equivalent.
+
+## Implementation notes (G2CHK-1359, 2026-12-07)
+
+- §6 output bounds, corrected in place above. Revision 2 gave `segment_feed_bound(n) == n + 1`
+  and `segment_finish` `out_cap >= 2`. Both miss the UTF-8 carry. In one call, three things can
+  fall due together: the pending candidate, the boundary in front of a carried code point (or a
+  carried invalid subpart, which is U+FFFD), and one boundary per code point that starts in the
+  chunk (or eot, for finish). Example, word: feed `"a." E1 80`, then feed `"b"` (1 byte). The second
+  feed emits 1 (pending WB6 candidate after "a" fails), 2 (before the U+FFFD from `E1 80`) and 4
+  (before "b"): 3 boundaries from n = 1. The proven bounds are `segment_feed_bound(n) == n + 2`
+  and `segment_finish_bound() == 3` (pending + carried code point + eot).
+  `UnicodeSegment.FeedAndFinishBounds` covers the worst cases. **Consumers size buffers with
+  `segment_feed_bound()` / `segment_finish_bound()` and never with literal numbers.** The §10
+  cursor's `b[kTokenizeChunkBytes + 2]` holds either bound.
+- ASCII run shortcut (performance, no behaviour change). `feed_impl` steps the first ASCII byte of
+  a run through the full rule chain, then takes the rest of the run without a property lookup per
+  byte, but only where the decision is fixed. Grapheme: every ASCII byte breaks except LF after
+  CR. Word: `[A-Za-z0-9_]` and `' '` runs with nothing pending, breaking only where word changes
+  to space or back. Sentence: outside a terminator sequence, every ASCII byte except CR, LF, `.`,
+  `!` and `?`. The UCD facts this relies on are checked over all 128 ASCII code points by
+  `UnicodeSegment.AsciiRunClassAssumptions`. `UnicodeSegment.AsciiRunShortcutMatchesRuleChain`
+  checks the shortcut (whole-buffer feeds) against the rule chain (1-byte feeds, which never take
+  it) on 4,000 ASCII-heavy random inputs. `grapheme_count` is one streaming pass with a counting
+  sink, and all-ASCII input returns `len` minus the number of CR LF pairs.
+  `bench_unicode_segment` (Release, Apple M-series, 1 thread, 1 MiB, `with-lock bench`), in ns/byte
+  before → after: grapheme ascii 2.85 → 0.49, mixed 2.21 → 1.71; word ascii 4.50 → 2.15, mixed
+  2.64 → 2.43; sentence ascii 1.92 → 0.94, mixed 1.40 → 1.33; grapheme_count ascii 5.52 → 0.28,
+  mixed 4.61 → 1.7-2.2. The `docs/BOLT_PERFORMANCE.md` Unicode section belongs to G2CHK-1363 and
+  should carry these numbers. Word segmentation of ASCII prose is still about 4x slower than a
+  plain `[A-Za-z0-9_]` scan (0.48 ns/byte), because punctuation goes through the full rule chain.
+  A per-pair ASCII decision table is the follow-up if a consumer needs more.
+- MSVC: no Windows host was available, so the §0 MSVC build and `ctest -L unicode` on MSVC were
+  not run for this branch. The lander runs them before landing (§0, open question 2).

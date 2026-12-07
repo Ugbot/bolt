@@ -222,6 +222,77 @@ TEST(UnicodeSegment, RandomChunkSplitInvariance) {
     }
 }
 
+// ---- ASCII run shortcut (feed_impl) ---------------------------------------------------
+
+// The UCD facts the ASCII run shortcut relies on, over all 128 ASCII code points.
+TEST(UnicodeSegment, AsciiRunClassAssumptions) {
+    for (uint32_t cp = 0; cp < 0x80; ++cp) {
+        const GraphemeBreak g = grapheme_break(cp);
+        const GraphemeBreak want_g = cp == '\r' ? GraphemeBreak::CR
+                                   : cp == '\n' ? GraphemeBreak::LF
+                                   : g == GraphemeBreak::Control ? GraphemeBreak::Control : GraphemeBreak::Other;
+        EXPECT_EQ(g, want_g) << cp;
+        EXPECT_EQ(indic_conjunct_break(cp), IndicConjunctBreak::None) << cp;
+        EXPECT_FALSE(has(cp, BinProp::Extended_Pictographic)) << cp;
+
+        const bool word = (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9') || cp == '_';
+        const WordBreak w = word_break(cp);
+        if (word) EXPECT_TRUE(w == WordBreak::ALetter || w == WordBreak::Numeric || w == WordBreak::ExtendNumLet) << cp;
+        EXPECT_EQ(w == WordBreak::WSegSpace, cp == ' ') << cp;
+        EXPECT_TRUE(w != WordBreak::Extend && w != WordBreak::Format && w != WordBreak::ZWJ) << cp;
+        EXPECT_EQ(kAllowedWbTailorMask & (wb_bit(WordBreak::ALetter) | wb_bit(WordBreak::Numeric) |
+                                          wb_bit(WordBreak::ExtendNumLet) | wb_bit(WordBreak::WSegSpace)), 0u);
+
+        const SentenceBreak sbv = sentence_break(cp);
+        const bool special = sbv == SentenceBreak::CR || sbv == SentenceBreak::LF || sbv == SentenceBreak::Sep ||
+                             sbv == SentenceBreak::STerm || sbv == SentenceBreak::ATerm ||
+                             sbv == SentenceBreak::Extend || sbv == SentenceBreak::Format;
+        const bool excluded = cp == '\r' || cp == '\n' || cp == '.' || cp == '!' || cp == '?';
+        EXPECT_EQ(special, excluded) << cp;
+    }
+}
+
+// ASCII-heavy text with the non-ASCII classes that change what follows an ASCII
+// run (Prepend, ZWJ, Extend, Hebrew, Katakana, RI, ExtPict, Close/Sp after a
+// terminator) and tailorings. Whole-buffer feeds take the ASCII run shortcut;
+// 1-byte feeds never do, so equality checks the shortcut against the rule chain.
+std::string ascii_heavy(std::mt19937_64& rng, size_t n_units) {
+    static const char* ascii[] = {"a", "Z", "q", "0", "7", "_", " ", "  ", "ab cd", ".", "!", "?", ",", ":", ";", "'", "\"",
+                                  "(", ")", "-", "\r", "\n", "\r\n", "\t", "\x0B", "\x7F", "$", "e.g.", "3.5"};
+    static const uint32_t other[] = {0x0600, 0x200D, 0x0308, 0x05D0, 0x30A2, 0x1F1E6, 0x1F600, 0x0915, 0x094D,
+                                     0x00AD, 0x2019, 0x0085, 0x1100, 0x00E9, 0xFF0E, 0x2028};
+    std::string s;
+    for (size_t i = 0; i < n_units; ++i) {
+        const uint64_t r = rng() % 12;
+        if (r == 0) s += utf8(other[rng() % (sizeof(other) / sizeof(other[0]))]);
+        else if (r == 1) s += "\xE1\x80";
+        else {
+            const size_t run = 1 + rng() % 6;
+            for (size_t j = 0; j < run; ++j) s += ascii[rng() % (sizeof(ascii) / sizeof(ascii[0]))];
+        }
+    }
+    return s;
+}
+
+TEST(UnicodeSegment, AsciiRunShortcutMatchesRuleChain) {
+    std::mt19937_64 rng(0xA5C11u);
+    const WordTailoring tail{1, wb_bit(WordBreak::MidNumLet) | wb_bit(WordBreak::Single_Quote)};
+    const BreakKind kinds[] = {BreakKind::kGrapheme, BreakKind::kWord, BreakKind::kSentence};
+    for (int it = 0; it < 4000; ++it) {
+        const std::string s = ascii_heavy(rng, 1 + rng() % 24);
+        for (BreakKind k : kinds) {
+            const WordTailoring* t = (k == BreakKind::kWord && (it & 1)) ? &tail : nullptr;
+            const Offsets w = whole(k, t, s);
+            ASSERT_EQ(streamed(k, t, s, every(s.size(), 1)), w) << it;
+            EXPECT_EQ(streamed(k, t, s, random_cuts(s.size(), rng)), w) << it;
+        }
+        EXPECT_EQ(grapheme_count(s.data(), static_cast<uint32_t>(s.size())), whole(BreakKind::kGrapheme, nullptr, s).size());
+    }
+    const std::string crlf = "a\r\n\r\r\n\n\r";
+    EXPECT_EQ(grapheme_count(crlf.data(), static_cast<uint32_t>(crlf.size())), 6u);
+    EXPECT_EQ(grapheme_count("\r", 1), 1u);
+}
+
 // ---- output bounds ------------------------------------------------------------------
 
 TEST(UnicodeSegment, FeedAndFinishBounds) {

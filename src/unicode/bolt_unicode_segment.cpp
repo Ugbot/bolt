@@ -13,6 +13,7 @@
 
 #include <cassert>
 #include <cstdint>
+#include <type_traits>
 
 #include "bolt/unicode/bolt_unicode_props.h"
 #include "bolt/unicode/bolt_unicode_utf8.h"
@@ -75,19 +76,28 @@ constexpr uint8_t kDefer = 2;     // candidate held in st->pending
 
 // ---- output -----------------------------------------------------------------
 
+// Sink<CountOnly> counts boundaries without storing them (grapheme_count).
+struct CountOnly {};
+
 template <class T>
 struct Sink {
     T*       out;
     uint32_t cap;
     uint32_t n;
+    uint64_t last;   // last offset put (debug ordering check; also used by CountOnly)
 };
 
 // Callers size out by the proven bound (asserted); release never writes past cap.
 template <class T>
 BOLT_FORCE_INLINE void sink_put(Sink<T>* BOLT_RESTRICT k, uint64_t off) noexcept {
     assert(k->n < k->cap);
-    assert(k->n == 0 || static_cast<uint64_t>(k->out[k->n - 1]) < off);
-    if (k->n < k->cap) k->out[k->n++] = static_cast<T>(off);
+    assert(k->n == 0 || k->last < off);
+    k->last = off;
+    if constexpr (std::is_same_v<T, CountOnly>) {
+        ++k->n;
+    } else {
+        if (k->n < k->cap) k->out[k->n++] = static_cast<T>(off);
+    }
 }
 
 template <class T>
@@ -335,6 +345,86 @@ BOLT_FORCE_INLINE void step(SegmentState* BOLT_RESTRICT st, uint32_t cp, uint64_
 
 BOLT_FORCE_INLINE bool utf8_lead(uint8_t b) noexcept { return b >= 0xC2u && b <= 0xF4u; }
 
+// ---- ASCII runs ---------------------------------------------------------------
+//
+// feed_impl steps the first ASCII byte of a run through the full rule chain
+// (it sees whatever came before), then hands the rest of the run here. Each
+// helper only takes bytes whose decision is fixed given that state, and leaves
+// the state exactly as per-byte steps would: the run is a shortcut, never a
+// different rule. The byte sets below are UCD facts for 16.0.0, checked over
+// all 128 ASCII code points by UnicodeSegment.AsciiRunClassAssumptions; the
+// debug asserts recheck each byte taken.
+//
+// Grapheme (GCB of ASCII is CR, LF, Control or Other; no ASCII is Extend, ZWJ,
+// SpacingMark, Prepend, RI, Hangul, ExtPict or InCB): after an ASCII code
+// point every following ASCII byte breaks (GB4/5/999) except LF after CR (GB3).
+// Word: [A-Za-z0-9_] are ALetter, Numeric, ExtendNumLet and ' ' is WSegSpace.
+// With no pending candidate and the previous code point in one of those
+// classes, a word byte after a word byte never breaks or defers (WB5,
+// WB8-WB10, WB13a/b), a space after a space never breaks (WB3d), and a change
+// between the two always breaks (WB999). A tailoring cannot remap these classes.
+// Sentence: outside a terminator sequence (phase kSbNone, nothing pending,
+// previous not ParaSep) every ASCII byte except CR, LF, '.', '!', '?' is
+// SB998 with no state change beyond prev2/prev/raw_prev.
+
+BOLT_FORCE_INLINE bool ascii_word_byte(uint8_t b) noexcept {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_';
+}
+
+BOLT_FORCE_INLINE bool ascii_sentence_plain(uint8_t b) noexcept {
+    return b < 0x80u && b != '\r' && b != '\n' && b != '.' && b != '!' && b != '?';
+}
+
+constexpr uint32_t kWbRunPrev = kWbAHLetter | wb_bit(WordBreak::Numeric) | wb_bit(WordBreak::ExtendNumLet);
+constexpr uint32_t kWbSpace = wb_bit(WordBreak::WSegSpace);
+
+// u[i - 1] is ASCII and was just stepped; returns the end of the run taken.
+template <class T, uint8_t K>
+BOLT_FORCE_INLINE uint32_t ascii_run(SegmentState* BOLT_RESTRICT st, const uint8_t* BOLT_RESTRICT u, uint32_t n,
+                                     uint32_t i, Sink<T>* BOLT_RESTRICT k) noexcept {
+    assert(i >= 1 && i <= n && u[i - 1] < 0x80u);
+    assert(st->started != 0);
+    uint32_t j = i;
+    if constexpr (K == static_cast<uint8_t>(BreakKind::kGrapheme)) {
+        assert(st->aux0 == 0 && st->aux1 == 0 && st->ri_odd == 0);
+        while (j < n && u[j] < 0x80u) {   // bounded: j advances by 1, j <= n
+            if (!(u[j - 1] == '\r' && u[j] == '\n')) sink_put(k, st->base + j);
+            ++j;
+        }
+        if (j > i) st->raw_prev = static_cast<uint8_t>(props(u[j - 1]).gcb_incb & 0x0Fu);
+    } else if constexpr (K == static_cast<uint8_t>(BreakKind::kWord)) {
+        if (st->pend != kPendNone || !in(st->prev, kWbRunPrev | kWbSpace) || st->raw_prev != st->prev) return i;
+        bool space = st->prev == wv(WordBreak::WSegSpace);
+        while (j < n) {   // bounded: j advances by 1, j <= n
+            const bool sp = u[j] == ' ';
+            if (!sp && !ascii_word_byte(u[j])) break;
+            if (sp != space) sink_put(k, st->base + j);   // WB999 between word and space; WB3d / WB5.. inside
+            space = sp;
+            ++j;
+        }
+        if (j > i) {
+            const uint8_t last = wb_class(st, props(u[j - 1]));
+            st->prev2 = j - i >= 2 ? wb_class(st, props(u[j - 2])) : st->prev;
+            st->prev = last;
+            st->raw_prev = last;
+            st->ri_odd = 0;
+            assert(in(last, kWbRunPrev | kWbSpace) && in(st->prev2, kWbRunPrev | kWbSpace));
+        }
+    } else {
+        if (st->aux0 != kSbNone || st->pend != kPendNone || in(st->raw_prev, kSbParaSep)) return i;
+        while (j < n && ascii_sentence_plain(u[j])) ++j;   // bounded: j advances by 1, j <= n
+        if (j > i) {
+            const uint8_t last = static_cast<uint8_t>(sentence_break(u[j - 1]));
+            st->prev2 = j - i >= 2 ? static_cast<uint8_t>(sentence_break(u[j - 2])) : st->prev;
+            st->prev = last;
+            st->raw_prev = last;
+            assert(!in(last, kSbParaSep | kSbSATerm | kSbIgnorable));
+        }
+    }
+    assert(j >= i && j <= n);
+    return j;
+}
+
 // Completes the carried prefix with the head of chunk. Returns the chunk bytes
 // consumed; when the prefix is still incomplete it absorbs the whole chunk.
 template <class T, uint8_t K>
@@ -371,7 +461,7 @@ void feed_impl(SegmentState* BOLT_RESTRICT st, const char* BOLT_RESTRICT chunk, 
     while (i < n) {   // bounded: i advances by >= 1 per iteration, i <= n
         if (u[i] < 0x80u) {
             step<T, K>(st, u[i], st->base + i, k);
-            ++i;
+            i = ascii_run<T, K>(st, u, n, i + 1, k);
             continue;
         }
         const Decoded d = utf8_decode(chunk, n, i);
@@ -454,7 +544,7 @@ uint32_t segment_feed(SegmentState* BOLT_RESTRICT st, const char* BOLT_RESTRICT 
                       uint64_t* BOLT_RESTRICT out, uint32_t out_cap) noexcept {
     assert(st != nullptr && (out != nullptr || out_cap == 0));
     assert(out_cap >= segment_feed_bound(n));
-    Sink<uint64_t> k{out, out_cap, 0};
+    Sink<uint64_t> k{out, out_cap, 0, 0};
     feed_dispatch(st, chunk, n, &k);
     return k.n;
 }
@@ -462,7 +552,7 @@ uint32_t segment_feed(SegmentState* BOLT_RESTRICT st, const char* BOLT_RESTRICT 
 uint32_t segment_finish(SegmentState* BOLT_RESTRICT st, uint64_t* BOLT_RESTRICT out, uint32_t out_cap) noexcept {
     assert(st != nullptr && (out != nullptr || out_cap == 0));
     assert(out_cap >= segment_finish_bound());
-    Sink<uint64_t> k{out, out_cap, 0};
+    Sink<uint64_t> k{out, out_cap, 0, 0};
     finish_dispatch(st, &k);
     return k.n;
 }
@@ -473,7 +563,7 @@ uint32_t segment_boundaries(BreakKind kind, const WordTailoring* t, const char* 
     assert(out != nullptr && out_cap >= len + 1);
     SegmentState st;
     segment_init(&st, kind, t);
-    Sink<uint32_t> k{out, out_cap, 0};
+    Sink<uint32_t> k{out, out_cap, 0, 0};
     feed_dispatch(&st, s, len, &k);
     finish_dispatch(&st, &k);
     assert(k.n <= len);
@@ -487,7 +577,7 @@ uint32_t grapheme_next(const char* BOLT_RESTRICT s, uint32_t len, uint32_t pos) 
     SegmentState st;
     segment_init(&st, BreakKind::kGrapheme, nullptr);
     uint64_t b = 0;
-    Sink<uint64_t> k{&b, 1, 0};
+    Sink<uint64_t> k{&b, 1, 0, 0};
     uint32_t i = pos;
     while (i < len) {   // bounded: i advances by >= 1 per iteration, i <= len
         const Decoded d = utf8_decode(s, len, i);
@@ -498,17 +588,25 @@ uint32_t grapheme_next(const char* BOLT_RESTRICT s, uint32_t len, uint32_t pos) 
     return len;
 }
 
+// One streaming pass with a counting sink: the boundaries excluding 0 and
+// including len are exactly the clusters. All-ASCII input breaks everywhere
+// except inside CR LF (GB3-GB5, GB999).
 uint32_t grapheme_count(const char* BOLT_RESTRICT s, uint32_t len) noexcept {
     assert(s != nullptr || len == 0);
-    uint32_t n = 0, pos = 0;
-    while (pos < len) {   // bounded: grapheme_next returns > pos, so at most len iterations
-        const uint32_t next = grapheme_next(s, len, pos);
-        assert(next > pos && next <= len);
-        pos = next;
-        ++n;
+    if (len == 0) return 0;
+    if (utf8_is_ascii(s, len)) {
+        uint32_t crlf = 0;
+        for (uint32_t i = 1; i < len; ++i) crlf += (s[i - 1] == '\r' && s[i] == '\n') ? 1u : 0u;   // bounded: len
+        assert(crlf <= len / 2);
+        return len - crlf;
     }
-    assert(n <= len);
-    return n;
+    SegmentState st;
+    segment_init(&st, BreakKind::kGrapheme, nullptr);
+    Sink<CountOnly> k{nullptr, UINT32_MAX, 0, 0};
+    feed_impl<CountOnly, 0>(&st, s, len, &k);
+    finish_impl<CountOnly, 0>(&st, &k);
+    assert(k.n >= 1 && k.n <= len);
+    return k.n;
 }
 
 }  // namespace bolt::unicode

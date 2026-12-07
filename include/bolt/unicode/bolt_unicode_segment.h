@@ -20,13 +20,14 @@
 // its properties (GCB/WB/SB Other), so GB9/WB4/SB5 attach following marks to it:
 // "80 CC 81" is one grapheme cluster.
 //
-// Output capacity (implementation note, recorded on G2CHK-1359): the contract
-// text gives segment_feed_bound(n) == n + 1 and segment_finish out_cap >= 2.
-// Both miss the UTF-8 carry: a pending candidate, the boundary before a carried
+// Output capacity (contract §6 as corrected by G2CHK-1359; see its
+// Implementation notes): revision 2 gave segment_feed_bound(n) == n + 1 and
+// segment_finish out_cap >= 2. Both miss the UTF-8 carry: a pending candidate, the boundary before a carried
 // invalid subpart and the boundaries inside the chunk (or eot) can all fall due
 // in one call (word: "a." E1 80 | "b" emits 2, 4 and the pending 1 when "b"
 // arrives). The proven bounds are n + 2 and 3; segment_feed_bound and
-// segment_finish_bound return them. The 1351 cursor's
+// segment_finish_bound return them. Size buffers with these functions, never
+// with literal numbers. The 1351 cursor's
 // b[kTokenizeChunkBytes + 2] holds either.
 //
 // RULES: no exceptions, no heap, all fns noexcept, bounded loops, caller-owned
