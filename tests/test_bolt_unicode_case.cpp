@@ -977,6 +977,41 @@ TEST(UnicodeCase, CaselessNfAgreesWithReference) {
     }
 }
 
+TEST(UnicodeCase, CaselessNfFoldStableSegments) {
+    // Precomposed letters whose NFD folds code point by code point (the
+    // nf_fold_stable_image shortcut) and their neighbours that do not.
+    const char* const pl[] = {"Zażółć gęślą jaźń", "ZAŻÓŁĆ GĘŚLĄ JAŹŃ", "zażółć gęślą jaźń",
+                              "Za\xC5\xBC" "o\xCC\x81\xC5\x82" "c\xCC\x81 "                 // mixed NFD
+                              "ge\xCC\xA8s\xCC\x81la\xCC\xA8 jaz\xCC\x81n\xCC\x81",
+                              "Ǆ ǅ ǆ ǰ ΐ ᾼ ᾳ Ǻ ǻ Ḱ ḱ ḝ Ḝ Ḝ ḝ", "Ǆ ǅ ǆ J̌ ΐ αι αι Ǻ ǻ Ḱ Ḱ Ḝ Ḝ Ḝ Ḝ"};
+    for (const char* a : pl) {
+        for (const char* b : pl) {
+            EXPECT_EQ(ceq_nf(a, b, Caseless::kCanonical), ref145(a) == ref145(b)) << a << " | " << b;
+            EXPECT_EQ(ceq_nf(a, b, Caseless::kCompatibility), ref146(a) == ref146(b)) << a << " | " << b;
+        }
+    }
+    EXPECT_TRUE(ceq_nf(pl[0], pl[1], Caseless::kCanonical));
+    EXPECT_TRUE(ceq_nf(pl[0], pl[3], Caseless::kCanonical));
+    EXPECT_TRUE(ceq_nf(pl[1], pl[3], Caseless::kCompatibility));
+    // Every code point against its own D145/D146 image and the image's
+    // upper-case form: the shortcut must give the pipeline's image.
+    for (uint32_t cp = 0x80; cp < kN; ++cp) {
+        if (is_surrogate(cp)) continue;
+        const std::string x = enc1(cp);
+        const std::string r145 = ref145(x), r146 = ref146(x);
+        for (const std::string& y : {r145, r146, run(upper_f(CaseMapping::kFull), r145)}) {
+            ASSERT_EQ(caseless_equal_nf(x.data(), uint32_t(x.size()), y.data(), uint32_t(y.size()),
+                                        Caseless::kCanonical),
+                      r145 == ref145(y))
+                << std::hex << "D145 U+" << cp;
+            ASSERT_EQ(caseless_equal_nf(x.data(), uint32_t(x.size()), y.data(), uint32_t(y.size()),
+                                        Caseless::kCompatibility),
+                      r146 == ref146(y))
+                << std::hex << "D146 U+" << cp;
+        }
+    }
+}
+
 TEST(UnicodeCase, CaselessNfSegmentSplitAtEveryPosition) {
     // X composed; Y = NFD of a prefix of X + the uppercased suffix, so the
     // caseless segments of the two sides fall in different places.

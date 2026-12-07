@@ -563,6 +563,40 @@ BOLT_FORCE_INLINE bool nf_trivial_image(bool compat, uint32_t cp, uint32_t* BOLT
     return true;
 }
 
+// Segment whose NFD is "fold-stable": with x = NFD(b[0..n)) (canonically
+// ordered), every x[i] C+F-folds to one code point e[i] with ccc(e[i]) ==
+// ccc(x[i]) and NFD_QC (D145) / NFKD_QC (D146) Yes, and under D146 e[i]
+// folds to itself. Then e is canonically ordered and fixed by every later
+// stage, so the pipeline image is e. This is the common case for
+// precomposed letters (U+0105 -> 0061 0328; U+0104 -> 0041 0328 -> 0061 0328) and saves
+// the 2 (D145) or 4 (D146) remaining stages. Writes e to a[0..) and returns
+// its length, or 0 when the shortcut does not apply (caller runs nf_pipeline
+// on the untouched b[0..n)).
+int64_t nf_fold_stable_image(NfSide* BOLT_RESTRICT d, uint32_t n) noexcept {
+    assert(d != nullptr);
+    assert(n >= 1 && n <= kCaselessSegCp);
+    const int64_t m = detail::nf_decompose_ordered(false, d->b, n, d->a, kCaselessSegCp);
+    if (m <= 0) return 0;
+    const NormForm last = d->compat ? NormForm::kNFKD : NormForm::kNFD;
+    for (int64_t i = 0; i < m; ++i) {   // bounded: m <= kCaselessSegCp
+        const uint32_t x = d->a[i];
+        uint32_t f[kCaseFullCp];
+        if (full_fold(x, f) != 1) return 0;
+        if (f[0] != x) {
+            const CharProps& q = props(f[0]);
+            if (q.ccc != props(x).ccc || detail::nf_record_qc(q, last) != QcValue::Yes) return 0;
+            if (d->compat) {
+                uint32_t g[kCaseFullCp];
+                if (full_fold(f[0], g) != 1 || g[0] != f[0]) return 0;
+            }
+        } else if (d->compat && detail::nf_record_qc(props(x), last) != QcValue::Yes) {
+            return 0;
+        }
+        d->a[i] = f[0];
+    }
+    return m;
+}
+
 // Decodes the next input code point into the queue, with the stream-safe step.
 BOLT_FORCE_INLINE void nf_side_pull(NfSide* BOLT_RESTRICT d) noexcept {
     assert(d->qh == d->qn && d->pos < d->len);
@@ -625,6 +659,11 @@ bool nf_side_refill(NfSide* BOLT_RESTRICT d) noexcept {
     if (n == 0) return false;
     if (n == 1 && nf_trivial_image(d->compat, d->b[0], &d->a[0])) {
         d->on = 1;
+        return true;
+    }
+    const int64_t fs = nf_fold_stable_image(d, n);
+    if (fs > 0) {
+        d->on = static_cast<uint32_t>(fs);
         return true;
     }
     const int64_t m = nf_pipeline(d, n);
