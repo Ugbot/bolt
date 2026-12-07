@@ -755,6 +755,62 @@ TEST(UnicodeCase, TitleAgreesWithReference) {
     }
 }
 
+// All-ASCII input takes title_ascii_all (hand-coded WB rules, no segmenter).
+// ref_title gets its boundaries from segment_boundaries, so these pin the
+// fast path to the segmenter: every ASCII byte in every position of the
+// WB6/7/11/12 four-byte windows, and long random text biased toward the
+// characters with a non-Other word class.
+TEST(UnicodeCase, TitleAsciiEveryPairAndTriple) {
+    std::string in;
+    for (uint32_t a = 0; a < 0x80; ++a) {
+        for (uint32_t b = 0; b < 0x80; ++b) {
+            in.assign({char(a), char(b)});
+            ASSERT_EQ(run(title_f(CaseMapping::kFull), in), ref_title(in, true)) << a << "," << b;
+        }
+    }
+    const char ctx[] = {'a', 'Z', '0', '_', ':', '.', '\'', ',', ';', '"', ' ', '\r', '\n', '\v', '-'};
+    for (uint32_t m = 0; m < 0x80; ++m) {
+        for (char l : ctx) {
+            for (char r : ctx) {
+                in.assign({l, char(m), r});
+                ASSERT_EQ(run(title_f(CaseMapping::kFull), in), ref_title(in, true)) << m;
+                ASSERT_EQ(run(title_f(CaseMapping::kSimple), in), ref_title(in, false)) << m;
+            }
+        }
+    }
+}
+
+TEST(UnicodeCase, TitleAsciiEveryFourByteWindow) {
+    const char ctx[] = {'a', 'Z', '0', '_', ':', '.', '\'', ',', ';', '"', ' ', '\r', '\n', '\f', '-'};
+    std::string in(4, ' ');
+    for (char a : ctx)
+        for (char b : ctx)
+            for (char c : ctx)
+                for (char d : ctx) {
+                    in[0] = a, in[1] = b, in[2] = c, in[3] = d;
+                    ASSERT_EQ(run(title_f(CaseMapping::kFull), in), ref_title(in, true)) << in;
+                }
+}
+
+TEST(UnicodeCase, TitleAsciiAgreesWithSegmenter) {
+    std::mt19937 rng(13611);
+    const char pool[] = "aAbBzZ0179_:.',;\" \r\n\v\f-!?/@[`{~\t";
+    const uint32_t np = sizeof pool - 1;
+    for (int it = 0; it < 20000; ++it) {
+        std::string in;
+        for (uint32_t i = rng() % 48; i > 0; --i) {
+            in += (rng() % 4 == 0) ? char(rng() % 0x80) : pool[rng() % np];
+        }
+        ASSERT_EQ(run(title_f(CaseMapping::kFull), in), ref_title(in, true)) << in;
+        ASSERT_EQ(run(title_f(CaseMapping::kSimple), in), ref_title(in, false)) << in;
+    }
+    // Longer than a segmenter chunk: the fast path has no chunking at all.
+    std::string big;
+    for (int i = 0; i < 3000; ++i) big += pool[rng() % np];
+    EXPECT_EQ(run(title_f(CaseMapping::kFull), big), ref_title(big, true));
+    EXPECT_EQ(run(title_f(CaseMapping::kFull), "e.g. 3.14x a_b c:d 1,2 x\r\ny  z"), "E.g. 3.14X A_b C:d 1,2 X\r\nY  Z");
+}
+
 TEST(UnicodeCase, TitleAcrossChunks) {
     // Words, Σ contexts and pending WB6/7 candidates that straddle the
     // kTokenizeChunkBytes feed chunks, including a word held pending across

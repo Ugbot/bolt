@@ -382,10 +382,89 @@ int64_t title_words(const CaseJob& j, Sink* BOLT_RESTRICT k, const char* BOLT_RE
     return 0;
 }
 
+// UAX #29 word classes of the ASCII code points (WordBreakProperty 16.0.0).
+// In all-ASCII text there is no Extend/Format/ZWJ (WB4 is the identity), no
+// Hebrew_Letter (so Double_Quote acts as Other and Single_Quote only as part
+// of MidNumLetQ), no Katakana and no Regional_Indicator. The TitleAscii*
+// tests pin every ASCII byte in every rule context against segment_boundaries.
+enum class AsciiWb : uint8_t {
+    kOther, kCR, kLF, kNewline, kWSeg, kLetter, kNumeric, kExtNumLet, kMidLetter, kMidNumLetQ, kMidNum
+};
+
+constexpr AsciiWb ascii_wb(uint8_t c) noexcept {
+    if (static_cast<uint8_t>((c | 0x20u) - 'a') < 26u) return AsciiWb::kLetter;
+    if (static_cast<uint8_t>(c - '0') < 10u) return AsciiWb::kNumeric;
+    switch (c) {
+        case '\r': return AsciiWb::kCR;
+        case '\n': return AsciiWb::kLF;
+        case '\v':
+        case '\f': return AsciiWb::kNewline;
+        case ' ': return AsciiWb::kWSeg;
+        case '_': return AsciiWb::kExtNumLet;
+        case ':': return AsciiWb::kMidLetter;
+        case '.':
+        case '\'': return AsciiWb::kMidNumLetQ;
+        case ',':
+        case ';': return AsciiWb::kMidNum;
+        default: return AsciiWb::kOther;
+    }
+}
+static_assert(ascii_wb('@') == AsciiWb::kOther && ascii_wb('[') == AsciiWb::kOther &&
+                  ascii_wb('`') == AsciiWb::kOther && ascii_wb('{') == AsciiWb::kOther,
+              "ascii_wb: the bytes next to the letter ranges are Other");
+
+// WB3..WB999 restricted to all-ASCII text: true when a word boundary falls
+// between s[i-1] (class p) and s[i] (class c). pp is the class of s[i-2]
+// (kOther before sot), nx that of s[i+1] (kOther at eot).
+BOLT_FORCE_INLINE bool ascii_wb_break(AsciiWb pp, AsciiWb p, AsciiWb c, AsciiWb nx) noexcept {
+    using W = AsciiWb;
+    if (p == W::kCR && c == W::kLF) return false;                             // WB3
+    if (p == W::kCR || p == W::kLF || p == W::kNewline) return true;          // WB3a
+    if (c == W::kCR || c == W::kLF || c == W::kNewline) return true;          // WB3b
+    if (p == W::kWSeg && c == W::kWSeg) return false;                         // WB3d
+    const bool p_word = p == W::kLetter || p == W::kNumeric;
+    const bool c_word = c == W::kLetter || c == W::kNumeric;
+    if (p_word && c_word) return false;                                       // WB5, WB8, WB9, WB10
+    const bool c_mid_l = c == W::kMidLetter || c == W::kMidNumLetQ;
+    const bool p_mid_l = p == W::kMidLetter || p == W::kMidNumLetQ;
+    if (p == W::kLetter && c_mid_l && nx == W::kLetter) return false;         // WB6
+    if (pp == W::kLetter && p_mid_l && c == W::kLetter) return false;         // WB7
+    const bool c_mid_n = c == W::kMidNum || c == W::kMidNumLetQ;
+    const bool p_mid_n = p == W::kMidNum || p == W::kMidNumLetQ;
+    if (pp == W::kNumeric && p_mid_n && c == W::kNumeric) return false;       // WB11
+    if (p == W::kNumeric && c_mid_n && nx == W::kNumeric) return false;       // WB12
+    if ((p_word || p == W::kExtNumLet) && c == W::kExtNumLet) return false;   // WB13a
+    if (p == W::kExtNumLet && c_word) return false;                           // WB13b
+    return true;                                                              // WB999
+}
+
+// Whole-input ASCII to_title: the rules above with title_ascii. Final_Sigma
+// cannot apply and every byte maps to one byte, so the output is len bytes.
+int64_t title_ascii_all(const char* BOLT_RESTRICT s, uint32_t len, char* BOLT_RESTRICT dst, uint32_t cap) noexcept {
+    assert(s != nullptr || len == 0);
+    if (dst == nullptr && cap == 0) return len;
+    if (cap < len) return kUnicodeOverflow;
+    assert(dst != nullptr || len == 0);
+    AsciiWb pp = AsciiWb::kOther;
+    AsciiWb p = AsciiWb::kOther;
+    AsciiWb c = len > 0 ? ascii_wb(static_cast<uint8_t>(s[0])) : AsciiWb::kOther;
+    bool seen = false;
+    for (uint32_t i = 0; i < len; ++i) {   // bounded: len
+        const AsciiWb nx = i + 1 < len ? ascii_wb(static_cast<uint8_t>(s[i + 1])) : AsciiWb::kOther;
+        if (i > 0 && ascii_wb_break(pp, p, c, nx)) seen = false;
+        dst[i] = title_ascii(static_cast<uint8_t>(s[i]), &seen);
+        pp = p;
+        p = c;
+        c = nx;
+    }
+    return len;
+}
+
 int64_t title_run(const CaseJob& j, const char* BOLT_RESTRICT s, uint32_t len, char* BOLT_RESTRICT dst,
                   uint32_t cap) noexcept {
     assert(s != nullptr || len == 0);
     assert(dst != nullptr || cap == 0);
+    if (utf8_is_ascii(s, len)) return title_ascii_all(s, len, dst, cap);
     Sink k{dst, cap, 0, dst == nullptr && cap == 0};
     SegmentState st;
     segment_init(&st, BreakKind::kWord, nullptr);
