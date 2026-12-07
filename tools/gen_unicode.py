@@ -27,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = "16.0.0"
 VERSION_PARTS = (16, 0, 0)
-TABLE_VERSION = 1   # bump when the generated layout or a derivation changes
+TABLE_VERSION = 2   # bump when the generated layout or a derivation changes
 UCD_BASE = "https://www.unicode.org/Public/16.0.0/ucd/"
 ARCHIVE_SOURCE = UCD_BASE + "UCD.zip"
 ARCHIVE_SHA256 = "c86dd81f2b14a43b0cc064aa5f89aa7241386801e35c59c7984e579832634eb2"
@@ -377,8 +377,12 @@ class EnumSpec:
 
 
 def unicode_data(path):
-    """UnicodeData.txt with <..., First>/<..., Last> ranges expanded."""
+    """UnicodeData.txt with <..., First>/<..., Last> ranges expanded.
+
+    bidi holds field 4 (Bidi_Class short name) for listed code points and "" for the rest.
+    """
     gc = ["Cn"] * NCP
+    bidi = [""] * NCP
     ccc = bytearray(NCP)
     digit = [-1] * NCP
     decomp = {}             # cp -> (is_compat, [cps]) single level
@@ -407,12 +411,14 @@ def unicode_data(path):
                 raise GenError("UnicodeData.txt:%d: range with per-cp data" % n)
             lo = first[0]
             gc[lo:cp + 1] = [f[2]] * (cp + 1 - lo)
+            bidi[lo:cp + 1] = [f[4]] * (cp + 1 - lo)
             ccc[lo:cp + 1] = bytes([int(f[3])]) * (cp + 1 - lo)
             first = None
             continue
         if first is not None:
             raise GenError("UnicodeData.txt:%d: First without Last" % n)
         gc[cp] = f[2]
+        bidi[cp] = f[4]
         c = int(f[3])
         if not 0 <= c <= 254:
             raise GenError("UnicodeData.txt:%d: bad ccc" % n)
@@ -434,7 +440,7 @@ def unicode_data(path):
             title[cp] = hex_cp(f[14])
     if first is not None:
         raise GenError("UnicodeData.txt: First without Last at end of file")
-    return gc, ccc, digit, decomp, upper, lower, title
+    return gc, ccc, digit, decomp, upper, lower, title, bidi
 
 
 # ---------------------------------------------------------------------------
@@ -472,7 +478,7 @@ class Ucd:
         gc_spec = self.enums["GeneralCategory"]
 
         (gc, self.ccc, self.digit, self.dm, self.upper, self.lower,
-         self.title) = unicode_data(d / "UnicodeData.txt")
+         self.title, self.bidi) = unicode_data(d / "UnicodeData.txt")
         self.gc = [gc_spec.canon(v, "UnicodeData.txt") for v in gc]
 
         def load(rel):
@@ -721,6 +727,7 @@ class Tables:
         self._nonstarters()
         self._case()
         self._kernel_case()
+        self._py_space()
         self._caseless()
         self._composition()
         self._expansion()
@@ -865,6 +872,24 @@ class Tables:
             if u.full_case(cp, "upper") != [su] or u.full_case(cp, "lower") != [sl] or cp == 0x03A3:
                 special.append(cp)
         self.special_casing = special
+
+    def _py_space(self):
+        """G2CHK-1370: the code points for which Python's str.isspace() is true.
+
+        CPython's rule (Tools/unicode/makeunicodedata.py) applied to the pinned UnicodeData.txt:
+        Bidi_Class (field 4) is WS, B or S, or General_Category (field 2) is Zs. Only listed code
+        points count, as in CPython; the DerivedBidiClass @missing defaults (L, R, AL, ET, BN) are
+        never WS, B or S anyway. Used by bolt_pystr.h py_isspace / py_strip.
+        """
+        u = self.ucd
+        zs = u.enums["GeneralCategory"].canon("Zs", "py_space")
+        space = [cp for cp in range(NCP) if u.bidi[cp] in ("WS", "B", "S") or u.gc[cp] == zs]
+        for cp in space:
+            if 0xD800 <= cp <= 0xDFFF or u.bidi[cp] == "":
+                raise GenError("U+%04X: Python whitespace must be a listed scalar value" % cp)
+        if not space or space[0] != 0x0009 or 0x0020 not in space:
+            raise GenError("Python whitespace set lost TAB or SPACE: UnicodeData.txt changed shape")
+        self.py_space = space
 
     def _caseless(self):
         """caseless_boundary bit and the segment-size proof (contract §8)."""
@@ -1241,6 +1266,7 @@ class Emitter:
             "inline constexpr uint32_t kFoldTurkicCount = %d;" % len(t.turkic),
             "inline constexpr uint32_t kSpecialCasingCount = %d;   // code points has_special_casing() accepts"
             % len(t.special_casing),
+            "inline constexpr uint32_t kPySpaceCount = %d;   // Python str.isspace() code points" % len(t.py_space),
             "inline constexpr uint32_t kDecompStage2Parts = %d;" % n_parts(t.decomp_blocks),
             "inline constexpr uint32_t kDecompRecordCount = %d;" % len(t.decomp_recs),
             "inline constexpr uint32_t kDecompPoolSize = %d;" % len(t.decomp_pool),
@@ -1270,6 +1296,12 @@ class Emitter:
             "extern const uint8_t kScxPool[kScxPoolSize];",
             "extern const char* const kScriptNames[kScriptCount];   // PropertyValueAliases long names",
             "extern const char* const kScriptCodes[kScriptCount];   // ISO 15924 codes",
+            "",
+            "// Python str.isspace(), ascending (G2CHK-1370): UnicodeData Bidi_Class WS/B/S or gc Zs,",
+            "// CPython's makeunicodedata rule over this UCD version. bolt_pystr.h py_isspace reads it.",
+            "inline constexpr uint32_t kPySpace[kPySpaceCount] = {",
+        ] + emit_list(t.py_space, 8, "0x%04X") + [
+            "};",
             "",
             "// ---- proofs: every data-derived bound against its cap (bolt_unicode_limits.h) ----",
         ]

@@ -1,8 +1,9 @@
 // Python str / float text semantics over UTF-8 and doubles (G2LAUNCH-152):
 // str.strip / lstrip / rstrip (whitespace = str.isspace(), or an explicit
 // character set) and repr(float) (shortest round-trip digits, Python's
-// fixed / exponent switch). Tables come from the CPython Unicode database
-// (bolt_utf8_pycase_tables.h).
+// fixed / exponent switch). Whitespace is CPython's str.isspace() rule
+// (Bidi_Class WS/B/S or General_Category Zs) over the bolt::unicode core's
+// UCD 16.0.0 data (bolt::unicode::kPySpace, tools/gen_unicode.py; G2CHK-1370).
 #pragma once
 
 #include "bolt/kernels/bolt_u128.h"
@@ -15,12 +16,12 @@
 #include "bolt/kernels/bolt_float_chars.h"
 #include "bolt/kernels/bolt_float_parse.h"
 #include "bolt/kernels/bolt_utf8_cp.h"
-#include "bolt/kernels/bolt_utf8_pycase_tables.h"
+#include "bolt/unicode/bolt_unicode_data.h"
 
 namespace bolt::kernels::utf8 {
 
 BOLT_FORCE_INLINE bool py_isspace(uint32_t cp) noexcept {
-    for (uint32_t s : pycase::kSpace) {   // 29 entries
+    for (uint32_t s : bolt::unicode::kPySpace) {   // kPySpaceCount (29) entries, ascending
         if (s == cp) return true;
         if (s > cp) return false;
     }
