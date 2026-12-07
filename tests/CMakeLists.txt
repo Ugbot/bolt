@@ -3025,6 +3025,9 @@ foreach(_bolt_ut IN ITEMS test_bolt_unicode_props test_bolt_unicode_segment test
     add_test(NAME ${_bolt_ut} COMMAND ${_bolt_ut})
     set_tests_properties(${_bolt_ut} PROPERTIES LABELS unicode)
 endforeach()
+# The 10^5 / 10^6-string ASCII sweep runs ~160 s under ASan/UBSan Debug before
+# the debug scaling; give sanitizer runners on slower hosts room.
+set_tests_properties(test_bolt_text_tokenize PROPERTIES TIMEOUT 1200)
 
 # Header check: every bolt/unicode header compiles on its own (one TU each,
 # globbed, so headers added later are covered), plus both include orders of

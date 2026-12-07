@@ -478,7 +478,7 @@ struct TokenCursor {
 };
 void     token_cursor_init(TokenCursor* c) noexcept;                  // zeroes the fields before b[] only (b[] is last)
 constexpr uint64_t token_scratch_bound(const TokenizerOptions& o) noexcept;   // exact formula below
-constexpr bool tokenizer_options_valid(const TokenizerOptions& o, uint64_t buf_cap) noexcept;   // 1 <= max_token_bytes <= kTokenMaxBytesCap && buf_cap >= token_scratch_bound(o)
+constexpr bool tokenizer_options_valid(const TokenizerOptions& o, uint64_t buf_cap) noexcept;   // fold <= kFull && norm <= kNFKC && strip_diacritics <= 1 && 1 <= max_token_bytes <= kTokenMaxBytesCap && buf_cap >= token_scratch_bound(o)
 uint32_t tokenize_next(TokenCursor* BOLT_RESTRICT c, const char* BOLT_RESTRICT s, uint32_t len,
                        const TokenizerOptions& o, Token* out, char* buf, uint32_t buf_cap) noexcept; // 1 = token in buf[0..len), 0 = end
 bool     token_segment_is_word(const char* seg, uint32_t n) noexcept;   // the gc rule below; exposed for tests
@@ -490,8 +490,9 @@ bool     token_segment_is_word(const char* seg, uint32_t n) noexcept;   // the g
 - In the general path, the cursor feeds `kTokenizeChunkBytes` pieces from `pos`, consumes boundaries from `b[]`, and carries `seg_start` across chunks. At `pos == len` it calls `segment_finish` once (`finished = 1`), which yields any pending boundary and eot.
 - A return of 0 means end, and it is idempotent.
 - `token_cursor_init` zeroes only the fields before `b[]`: `b[]` is always written by a refill before it is read, and zeroing its ~2 KiB per row doubled the ASCII path's cost on short values.
-- In a release build `tokenize_next` also returns 0 when `tokenizer_options_valid(o, buf_cap)` fails, which reads as "no words". Consumers call `tokenizer_options_valid` once per column, before the row loop, and refuse the column when it is false.
-- For single-needle matching (has_word and similar), consumers fold the needle once with `tokenize_next`, search each haystack for its bytes and confirm a hit on rule-1 word boundaries. Tokenizing every row costs about 4x `token_match_one` on the ASCII path and 15x on the general path (bench_text_tokenize, G2CHK-1351).
+- In a release build `tokenize_next` also returns 0 when `tokenizer_options_valid(o, buf_cap)` fails, which reads as "no words". `tokenizer_options_valid` also rejects out-of-range enum values and `strip_diacritics` > 1, so a corrupt or forward-version persisted tuple is refused instead of being tokenized under another rule. Consumers call `tokenizer_options_valid` once per column, before the row loop, and refuse the column when it is false.
+- The options and `buf_cap` are checked once, on the binding call, and latched in the cursor. Every later call must pass the same options and a `buf_cap` no smaller (asserted; a release build returns 0).
+- Single-needle matching (has_word and similar): tokenize the needle once with the column's options, tokenize each row with the same options, and compare tokens. Searching the raw haystack for the needle's folded bytes is **not** a valid filter, because the haystack is unfolded and unnormalised ("latency_ms" is not a substring of "LATENCY_MS=3", and "strasse" is not in "x Straße y"). Rule-1 boundaries cannot be confirmed locally around a byte hit either: WB4 skips Extend/Format backwards, RI pairs (WB15/16) count from the start of the run, and WB6/7/11/12 hold a pending candidate for an unbounded number of bytes. No API does that confirmation; a boundary-confirmation helper would need its own ticket. The one valid prefilter today: when the needle and the row are both ASCII and `fold != kNone`, rule 1 equals rule 0, so the ASCII case-insensitive word search (`token_match_one`) decides the row exactly; every other row is tokenized. Measured cost (bench_text_tokenize, Release, Apple M-series, 96 B rows): tokenizing every row is about 0.7 ns/B on the ASCII path and 3.8 ns/B on the general path, against about 0.17 ns/B for `token_match_one`, which is ASCII case-insensitive only and so not the same semantics.
 
 **Rule (persisted as word rule 1):**
 - Segments come from the UAX #29 word segmenter with `kSearchWordTailoringV1`.
@@ -521,9 +522,10 @@ token_scratch_bound(o) = 2 * H                                // buf_cap >= this
                 <= kTokenStackScratchBytes);
   ```
   So G2CHK-1353's `Rule::add_bytes(const uint8_t*, uint32_t, WordSet*) noexcept`, which has no scratch parameter, can keep the cursor and scratch on the stack **for the default options only**. That is the configuration behind its Unicode Bloom tag.
-- `norm`/`strip` options can exceed the stack budget: NFKC at 64 bytes is about 2 × 103 KB. Consumers that enable them must supply arena scratch of `token_scratch_bound(o)` bytes. 1353, 1354 and 1356 must either use default options or add a scratch parameter in their own tickets.
+- `norm`/`strip` options can exceed the stack budget: NFKC at 64 bytes needs `token_scratch_bound` = 188,180 B (2 × 94,090, about 188 KB; pinned by a static_assert in the header). Consumers that enable them must supply arena scratch of `token_scratch_bound(o)` bytes. 1353, 1354 and 1356 must either use default options or add a scratch parameter in their own tickets.
 
 **ASCII path.** When `c->ascii` is set, the value is scanned as `[A-Za-z0-9_]+` runs, ASCII-lowered when `fold != kNone`. The output must be byte-identical to the general path, and the tests prove it.
+- Cost, an input to G2CHK-1353 (bench_text_tokenize, Release, Apple M-series, interleaved runs on a shared host, 2026-12-07): the ASCII path plus hashing is about 1.3-1.5x today's `words_add_bytes` on 96 B rows and 1.5-2x on 8-32 B rows. The remaining gap is the separate `utf8_is_ascii` pass over the value at bind and the copy of each token into `buf`. Latching the options check at bind made no measurable difference. Fusing the ASCII check into the scan is the follow-up if 1353 needs it.
 
 **ASCII invariant.** For ASCII-only input, the tokens are exactly the legacy `[A-Za-z0-9_]` runs, ASCII-lowered when fold ≠ kNone. This holds because the only ASCII classes left joining are ALetter, Numeric and ExtendNumLet ('_'), and every other ASCII class is either not a token or now Other. Note that `"` (Double_Quote) only joins inside Hebrew_Letter sequences (WB7b/7c), which never occur in ASCII.
 
@@ -535,6 +537,9 @@ token_scratch_bound(o) = 2 * H                                // buf_cap >= this
 - Han and Hiragana give one code point per token (WB Other / Ideographic, untailored). Thai and Lao give one base character **plus its attached Extend marks** per token (WB4), not whole words.
 - "ł" has no decomposition, so stripping diacritics from "Łódź" gives "łodz".
 - `strip_diacritics` removes every Mn, including Indic vowel signs and viramas (see step 2).
+- `kNFKC` runs per token, after segmentation (steps 1 and 4), so compatibility-equivalent text can tokenize differently: with `fold = kFull, norm = kNFKC`, "x²x" gives [x, 2, x] ('²' is No and WB Other) while "x2x" gives [x2x]. NFKC tokens can also hold non-word characters: "⑴" gives "(1)", U+2488 gives "1." and U+00BD gives "1⁄2". Such tokens are not fixed points, since "(1)" tokenizes to [1]. Canonical forms (NFC, with or without strip, every fold mode) have neither effect. Making compatibility-equivalent text match needs NFKD before segmentation, which is a different rule; the owner decides that before rule 1 is persisted by any consumer.
+- Default-ignorable format characters (Cf) that WB4 attaches inside a word stay in the token under every option combination, because strip drops only Mn and NFC/NFKC keep Cf. "pra<U+00AD>wo" (soft hyphen, common in scraped or hyphenated HTML) gives "pra<U+00AD>wo" and never matches "prawo"; U+200C, U+200D, U+2060 and U+FEFF behave the same way. Dropping Default_Ignorable_Code_Point (the NFKC_Casefold approach) is an owner decision for a new rule version.
+- With `norm` set and `strip_diacritics` off, a run of more than 30 non-starters gets a U+034F CGJ inserted by the UAX #15 §13 stream-safe process (the `nf_normalize` default), so tokens can contain a CGJ: "a" + 40 × U+0301 under `kNFC` gives U+00E1, 29 × U+0301, U+034F, 10 × U+0301. `strip_diacritics` removes it, since CGJ is Mn.
 
 ## 11. Ticket ownership and order
 
@@ -787,3 +792,17 @@ No issue was rejected.
   A per-pair ASCII decision table is the follow-up if a consumer needs more.
 - MSVC: no Windows host was available, so the §0 MSVC build and `ctest -L unicode` on MSVC were
   not run for this branch. The lander runs them before landing (§0, open question 2).
+
+## Implementation notes (G2CHK-1351, 2026-12-07)
+
+- MSVC: no Windows host was available, so the §0 MSVC build and `ctest -L unicode` (including
+  `bolt_unicode_header_check`) were not run for this branch. `bolt_text_tokenize.h` uses
+  `offsetof` on `TokenCursor` and is a forced-inline header included by kernel TUs, so MSVC is the
+  likeliest place for surprises. The lander runs both before landing, and G2CHK-1351 is not done
+  until they pass.
+- Owner decisions before any consumer persists word rule 1 (§10 Known effects): whether
+  compatibility-equivalent text should match (NFKD before segmentation, a different rule), and
+  whether Default_Ignorable_Code_Point characters such as U+00AD should be dropped. Rule 1 as
+  shipped does neither, and the tests pin that behaviour.
+- `test_bolt_text_tokenize` runs its ASCII sweep at 10^5 strings without `NDEBUG` (10^6 in
+  release) and carries a 1,200 s ctest TIMEOUT for slow sanitizer runners.

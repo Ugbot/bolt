@@ -5,8 +5,9 @@
 // - Bloom ingest: today's words_add_bytes (word rule 0) beside the rule-1
 //   tokenizer's ASCII path and its forced general path, each hashing every
 //   token with bloom_word_hash into the same WordSet;
-// - has_word: today's token_compile + token_match_one (ASCII, ci) beside a
-//   tokenizer scan comparing each token with the folded needle;
+// - has_word: today's token_compile + token_match_one beside a tokenizer scan
+//   comparing each token with the folded needle. token_match_one is ASCII
+//   case-insensitive only (rule 0): a cost reference, not the same semantics;
 // - non-ASCII rows (Polish, German, Greek, Cyrillic, CJK) through the general
 //   path with the default options and with NFC + strip_diacritics;
 // - short ASCII rows (8, 16, 32 bytes) for words_add_bytes and the tokenizer's
@@ -89,10 +90,10 @@ void reset_set() { wordset_init(&g_set, g_slots, kSetSlots, kSetSlots / 2); }
 uint64_t tokenize_into_set(const char* s, uint32_t n, const TokenizerOptions& o, bool general) {
     TokenCursor c;
     token_cursor_init(&c);
-    if (general) tokenize_detail::bind(&c, s, n, true);
     Token t;
     uint64_t k = 0;
     const uint32_t cap = static_cast<uint32_t>(token_scratch_bound(o));
+    if (general) tokenize_detail::bind(&c, s, n, o, cap, true);
     while (tokenize_next(&c, s, n, o, &t, g_scratch, cap)) {   // bounded: tokens <= n
         (void)wordset_add(&g_set, bloom_word_hash(reinterpret_cast<const uint8_t*>(g_scratch), t.len));
         ++k;
@@ -104,10 +105,10 @@ uint64_t tokenize_into_set(const char* s, uint32_t n, const TokenizerOptions& o,
 uint64_t tokenize_has(const char* s, uint32_t n, const char* needle, uint32_t nlen, bool general) {
     TokenCursor c;
     token_cursor_init(&c);
-    if (general) tokenize_detail::bind(&c, s, n, true);
     const TokenizerOptions o;
     Token t;
     const uint32_t cap = static_cast<uint32_t>(token_scratch_bound(o));
+    if (general) tokenize_detail::bind(&c, s, n, o, cap, true);
     while (tokenize_next(&c, s, n, o, &t, g_scratch, cap))     // bounded: tokens <= n
         if (t.len == nlen && std::memcmp(g_scratch, needle, nlen) == 0) return 1;
     return 0;
@@ -142,7 +143,7 @@ int main() {
 
     TokenPattern pat;
     if (!token_compile("latency_ms", 10, true, &pat)) return 1;
-    run_rows("ascii  has_word: token_compile + token_match_one ci", g_ascii, g_ascii_len,
+    run_rows("ascii  has_word: token_match_one (ASCII-ci only, rule 0)", g_ascii, g_ascii_len,
              [&](const char* s, uint32_t n) { return uint64_t(token_match_one(&pat, s, n)); });
     run_rows("ascii  has_word: tokenizer ASCII path", g_ascii, g_ascii_len,
              [](const char* s, uint32_t n) { return tokenize_has(s, n, "latency_ms", 10, false); });

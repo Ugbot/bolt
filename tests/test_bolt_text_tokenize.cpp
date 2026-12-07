@@ -3,7 +3,7 @@
 //
 // - ASCII byte-identity against an in-test copy of word rule 0 ([A-Za-z0-9_]
 //   runs, ASCII-lowered), over the test_bolt_text_search fixtures and 10^6
-//   seeded random ASCII strings biased toward '.:,;_" and digits, for every
+//   (10^5 without NDEBUG) seeded random ASCII strings biased toward '.:,;_" and digits, for every
 //   fold mode and several max_token_bytes, through the ASCII fast path and the
 //   forced general path.
 // - WordBreakTest oracle in three parts: (a) token_segment_is_word on every
@@ -77,8 +77,8 @@ std::vector<Tok> run(const std::string& s, const TokenizerOptions& o, bool gener
     TokenCursor c;
     token_cursor_init(&c);
     const uint32_t len = static_cast<uint32_t>(s.size());
-    if (general) tokenize_detail::bind(&c, s.data(), len, true);
     const uint32_t cap = static_cast<uint32_t>(token_scratch_bound(o));
+    if (general) tokenize_detail::bind(&c, s.data(), len, o, cap, true);
     std::vector<char> buf(cap + kGuard, kGuardByte);
     std::vector<Tok> out;
     Token t{};
@@ -413,9 +413,14 @@ TEST(TextTokenize, AsciiFixturesMatchWordRule0) {
 }
 
 TEST(TextTokenize, AsciiRandomMillionMatchWordRule0) {
-    // 10^6 seeded strings (BOLT_TOKENIZE_ASCII_ITERS overrides), biased toward
-    // '.:,;_" and digits; every fold mode, rotating max_token_bytes, both paths.
+    // 10^6 seeded strings in a release build, 10^5 in a debug or sanitizer
+    // build (BOLT_TOKENIZE_ASCII_ITERS overrides), biased toward '.:,;_" and
+    // digits; every fold mode, rotating max_token_bytes, both paths.
+#ifdef NDEBUG
     uint64_t iters = 1000000;
+#else
+    uint64_t iters = 100000;
+#endif
     if (const char* e = std::getenv("BOLT_TOKENIZE_ASCII_ITERS")) iters = std::strtoull(e, nullptr, 10);
     std::mt19937_64 g(0x1351);
     const char biased[] = ".:,;_\"'0123456789";
@@ -613,6 +618,59 @@ TEST(TextTokenize, NormalisationOptions) {
               toks("cafe" + u(0x0301), opts(TokenFold::kFull, TokenNorm::kNFC)));
 }
 
+TEST(TextTokenize, NfkcRunsAfterSegmentation) {
+    // Known effect (header, contract §10): NFKC is per token, after
+    // segmentation, so compatibility-equivalent values can segment differently
+    // and NFKC tokens can hold non-word characters.
+    const TokenizerOptions k = opts(TokenFold::kFull, TokenNorm::kNFKC);
+    EXPECT_EQ(toks("x" + u(0x00B2) + "x", k), (std::vector<std::string>{"x", "2", "x"}));
+    EXPECT_EQ(toks("x2x", k), (std::vector<std::string>{"x2x"}));
+    EXPECT_EQ(toks(u(0x2474), k), (std::vector<std::string>{"(1)"}));
+    EXPECT_EQ(toks("(1)", k), (std::vector<std::string>{"1"}));   // not a fixed point
+    EXPECT_EQ(toks(u(0x2488), k), (std::vector<std::string>{"1."}));
+    EXPECT_EQ(toks(u(0x00BD), k), (std::vector<std::string>{"1" + u(0x2044) + "2"}));
+    // NFC keeps the compatibility characters.
+    EXPECT_EQ(toks(u(0x2474), opts(TokenFold::kFull, TokenNorm::kNFC)), (std::vector<std::string>{u(0x2474)}));
+}
+
+TEST(TextTokenize, DefaultIgnorableFormatCharsStayInToken) {
+    // Known effect: WB4 attaches Cf to the word, strip drops Mn only and
+    // NFC/NFKC keep Cf, so "pra<SHY>wo" never yields "prawo" under rule 1.
+    const std::string shy = "pra" + u(0x00AD) + "wo";
+    EXPECT_EQ(toks(shy, opts(TokenFold::kFull)), (std::vector<std::string>{shy}));
+    EXPECT_EQ(toks(shy, opts(TokenFold::kSimple, TokenNorm::kNFC)), (std::vector<std::string>{shy}));
+    EXPECT_EQ(toks(shy, opts(TokenFold::kFull, TokenNorm::kNFKC, true)), (std::vector<std::string>{shy}));
+    for (uint32_t cp : {0x200Cu, 0x200Du, 0x2060u, 0xFEFFu}) {
+        const std::string w = "ab" + u(cp) + "cd";
+        EXPECT_EQ(toks(w, opts(TokenFold::kFull, TokenNorm::kNFKC, true)), (std::vector<std::string>{w}))
+            << std::hex << cp;
+    }
+}
+
+TEST(TextTokenize, StreamSafeCgjInNormTokens) {
+    // Known effect: with norm on and strip off, a run of more than 30
+    // non-starters gets a U+034F CGJ (UAX #15 §13); strip removes it (Mn).
+    std::string s = "a";
+    for (int i = 0; i < 40; ++i) s += u(0x0301);
+    const std::string cgj = u(0x034F);
+    for (TokenNorm n : {TokenNorm::kNFC, TokenNorm::kNFKC}) {
+        const std::vector<std::string> t = toks(s, opts(TokenFold::kSimple, n));
+        ASSERT_EQ(t.size(), 1u);
+        const size_t at = t[0].find(cgj);
+        ASSERT_NE(at, std::string::npos);
+        EXPECT_EQ(t[0].find(cgj, at + 1), std::string::npos);
+        // a + 0301 composes to U+00E1, so 29 marks precede the CGJ and 10 follow it.
+        std::string want = u(0x00E1);
+        for (int i = 0; i < 29; ++i) want += u(0x0301);
+        want += cgj;
+        for (int i = 0; i < 10; ++i) want += u(0x0301);
+        EXPECT_EQ(t[0], want);
+        EXPECT_EQ(toks(s, opts(TokenFold::kSimple, n, true)), (std::vector<std::string>{"a"}));
+    }
+    // No norm, no strip: the source bytes, no CGJ.
+    EXPECT_EQ(toks(s, opts(TokenFold::kSimple)), (std::vector<std::string>{s}));
+}
+
 TEST(TextTokenize, YpogegrammeniNormalisedAfterFold) {
     // U+0345 (ccc 240) folds to U+03B9 (ccc 0): step 4 is a full NFC, so the
     // token is NFC and tokenizing the token again gives it back.
@@ -766,6 +824,30 @@ TEST(TextTokenize, OptionsValid) {
     EXPECT_FALSE(tokenizer_options_valid(o, 1u << 30));
     o.max_token_bytes = uc::kTokenMaxBytesCap;
     EXPECT_TRUE(tokenizer_options_valid(o, token_scratch_bound(o)));
+    // Enum fields and strip_diacritics out of range (a corrupt or
+    // forward-version persisted tuple) are refused.
+    const uint64_t big = 1u << 30;
+    TokenizerOptions e = d;
+    e.fold = static_cast<TokenFold>(3);
+    EXPECT_FALSE(tokenizer_options_valid(e, big));
+    e.fold = static_cast<TokenFold>(7);
+    EXPECT_FALSE(tokenizer_options_valid(e, big));
+    e = d;
+    e.norm = static_cast<TokenNorm>(3);
+    EXPECT_FALSE(tokenizer_options_valid(e, big));
+    e.norm = static_cast<TokenNorm>(9);
+    EXPECT_FALSE(tokenizer_options_valid(e, big));
+    e = d;
+    e.strip_diacritics = 2;
+    EXPECT_FALSE(tokenizer_options_valid(e, big));
+    e.strip_diacritics = 5;
+    EXPECT_FALSE(tokenizer_options_valid(e, big));
+    e.strip_diacritics = 1;
+    EXPECT_TRUE(tokenizer_options_valid(e, token_scratch_bound(e)));
+    e = TokenizerOptions{static_cast<TokenFold>(7), static_cast<TokenNorm>(9), 5, 255};
+    EXPECT_FALSE(tokenizer_options_valid(e, big));
+    // Contract §10 arena figure: NFKC at kBloomWordMaxBytes is 188,180 B (2 x 94,090).
+    EXPECT_EQ(token_scratch_bound(opts(TokenFold::kFull, TokenNorm::kNFKC, false, kBloomWordMaxBytes)), 188180u);
     // The 1,536 B default buffer is too small once norm/strip are on.
     TokenizerOptions n = opts(TokenFold::kFull, TokenNorm::kNFC, true, kBloomWordMaxBytes);
     EXPECT_FALSE(tokenizer_options_valid(n, token_scratch_bound(opts(TokenFold::kFull, TokenNorm::kNone, false,
@@ -779,9 +861,11 @@ TEST(TextTokenize, InitOnDirtyCursor) {
         TokenCursor c;
         std::memset(&c, 0xA5, sizeof c);
         token_cursor_init(&c);
-        if (general) tokenize_detail::bind(&c, s.data(), static_cast<uint32_t>(s.size()), true);
         const TokenizerOptions o;
         std::vector<char> buf(token_scratch_bound(o));
+        if (general)
+            tokenize_detail::bind(&c, s.data(), static_cast<uint32_t>(s.size()), o,
+                                  static_cast<uint32_t>(buf.size()), true);
         Token t{};
         std::vector<std::string> got;
         for (int guard = 0; guard < 8; ++guard) {
@@ -833,4 +917,38 @@ TEST(TextTokenizeDeathTest, RebindingAsserts) {
     EXPECT_DEBUG_DEATH(tokenize_next(&c, b.data(), static_cast<uint32_t>(b.size()), o, &t, buf.data(),
                                      static_cast<uint32_t>(buf.size())),
                        "");
+}
+
+TEST(TextTokenizeDeathTest, InvalidEnumOptionsRefused) {
+    // Release: an out-of-range option tuple yields no tokens, never tokens of another rule.
+    TokenizerOptions o{static_cast<TokenFold>(7), static_cast<TokenNorm>(9), 5, 255};
+    std::vector<char> buf(1u << 20);
+    TokenCursor c;
+    token_cursor_init(&c);
+    Token t{};
+    EXPECT_DEBUG_DEATH(tokenize_next(&c, "Ab", 2, o, &t, buf.data(), static_cast<uint32_t>(buf.size())), "");
+#ifdef NDEBUG
+    EXPECT_EQ(tokenize_next(&c, "Ab", 2, o, &t, buf.data(), static_cast<uint32_t>(buf.size())), 0u);
+#endif
+}
+
+TEST(TextTokenizeDeathTest, OptionsChangedMidValueAsserts) {
+    // Options and buf_cap are latched at bind; changing them mid-value is a caller bug.
+    const TokenizerOptions o;
+    std::vector<char> buf(token_scratch_bound(opts(TokenFold::kFull, TokenNorm::kNFKC, true, 255)));
+    const std::string a = "alpha beta gamma";
+    const uint32_t n = static_cast<uint32_t>(a.size());
+    for (bool cap_shrinks : {false, true}) {
+        TokenCursor c;
+        token_cursor_init(&c);
+        Token t{};
+        const uint32_t cap = static_cast<uint32_t>(buf.size());
+        ASSERT_EQ(tokenize_next(&c, a.data(), n, o, &t, buf.data(), cap), 1u);
+        const TokenizerOptions o2 = cap_shrinks ? o : opts(TokenFold::kNone);
+        const uint32_t cap2 = cap_shrinks ? static_cast<uint32_t>(token_scratch_bound(o)) : cap;
+        EXPECT_DEBUG_DEATH(tokenize_next(&c, a.data(), n, o2, &t, buf.data(), cap2), "");
+#ifdef NDEBUG
+        EXPECT_EQ(tokenize_next(&c, a.data(), n, o2, &t, buf.data(), cap2), 0u);
+#endif
+    }
 }
