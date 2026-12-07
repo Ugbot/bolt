@@ -3029,10 +3029,20 @@ endforeach()
 # the debug scaling; give sanitizer runners on slower hosts room.
 set_tests_properties(test_bolt_text_tokenize PROPERTIES TIMEOUT 1200)
 
+# G2CHK-1362: DuckDB 1.5.5 is a test oracle only. The kernels' case mapping is
+# compared with the checked-in dump under tests/oracle/ and must differ from it
+# in exactly the reviewed expected-diff list.
+add_executable(test_bolt_unicode_duckdb_oracle test_bolt_unicode_duckdb_oracle.cpp)
+target_link_libraries(test_bolt_unicode_duckdb_oracle PRIVATE bolt::kernels bolt::unicode GTest::gtest_main)
+target_compile_definitions(test_bolt_unicode_duckdb_oracle PRIVATE
+    BOLT_ORACLE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/oracle")
+bolt_apply_hardening(test_bolt_unicode_duckdb_oracle)
+add_test(NAME test_bolt_unicode_duckdb_oracle COMMAND test_bolt_unicode_duckdb_oracle)
+set_tests_properties(test_bolt_unicode_duckdb_oracle PROPERTIES LABELS unicode)
+
 # Header check: every bolt/unicode header compiles on its own (one TU each,
 # globbed, so headers added later are covered), plus both include orders of
-# the umbrella against the listed kernel headers. G2CHK-1362 may append
-# bolt/unicode/bolt_unicode_profile_duckdb.h to BOLT_UNICODE_ORDER_HEADERS.
+# the umbrella against the listed kernel headers.
 set(BOLT_UNICODE_ORDER_HEADERS bolt/kernels/bolt_utf8_cp.h)
 file(GLOB _bolt_unicode_headers CONFIGURE_DEPENDS
      ${CMAKE_CURRENT_SOURCE_DIR}/../include/bolt/unicode/*.h)
@@ -3330,6 +3340,15 @@ target_link_libraries(test_bolt_text_spark
     PRIVATE bolt::bolt GTest::gtest GTest::gtest_main)
 bolt_apply_hardening(test_bolt_text_spark)
 add_test(NAME test_bolt_text_spark COMMAND test_bolt_text_spark)
+# The same tests with -DNDEBUG: the release-mode guards (mask() writes U+FFFD for a
+# replacement that is not a scalar value) are only reachable with asserts off (G2CHK-1362).
+add_executable(test_bolt_text_spark_ndebug test_bolt_text_spark.cpp)
+target_link_libraries(test_bolt_text_spark_ndebug
+    PRIVATE bolt::bolt GTest::gtest GTest::gtest_main)
+target_compile_definitions(test_bolt_text_spark_ndebug PRIVATE NDEBUG)
+bolt_apply_hardening(test_bolt_text_spark_ndebug)
+add_test(NAME test_bolt_text_spark_ndebug COMMAND test_bolt_text_spark_ndebug)
+set_tests_properties(test_bolt_text_spark test_bolt_text_spark_ndebug PROPERTIES LABELS unicode)
 # Text kernels (pad / initcap / format_string) + one-value nested navigation (G2LAUNCH-73/78).
 add_executable(test_bolt_text_fn test_bolt_text_fn.cpp)
 target_link_libraries(test_bolt_text_fn

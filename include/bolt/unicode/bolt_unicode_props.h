@@ -261,6 +261,23 @@ BOLT_FORCE_INLINE uint32_t fold_turkic_full(uint32_t cp, uint32_t* BOLT_RESTRICT
     return full_fold(cp, out);
 }
 
+// True when cp's full upper or lower mapping (unconditional SpecialCasing) differs from
+// its simple mapping, or cp is U+03A3 (Final_Sigma makes its lower case context-dependent).
+// Title case and folding are not considered (contract §9, G2CHK-1362). Exactly
+// kSpecialCasingCount scalar values qualify; out-of-range input is false.
+static_assert(kSpecialCasingCount > 0, "has_special_casing: UCD 16.0.0 has unconditional SpecialCasing entries");
+
+BOLT_FORCE_INLINE bool has_special_casing(uint32_t cp) noexcept {
+    assert(cp <= kLastCodePoint);
+    if (cp > kLastCodePoint) return false;
+    const CaseRec& r = detail::case_rec(cp);
+    const bool special = r.full_upper != 0 || r.full_lower != 0 || cp == 0x03A3u;
+    // U+00DF is the lowest code point with an unconditional SpecialCasing entry, so ASCII
+    // fast paths (utf8_case_map) may skip this lookup.
+    assert(!special || cp >= 0x00DFu);
+    return special;
+}
+
 // ---- normalisation data ----
 
 // Full (recursive) canonical or compatibility decomposition of cp into out

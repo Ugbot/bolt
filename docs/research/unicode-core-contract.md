@@ -1,18 +1,22 @@
-<!-- In-repo copy of the bolt::unicode contract, revision 2 (G2CHK-1358), committed by
-G2CHK-1350 so the binding design lives with the code and the engineering KB can ingest it.
-The working copy the lanes were briefed from was ~/g2work/unicode/CONTRACT.md; this file is
-byte-for-byte that text below the "Implementation notes" appendix at the end, which records
-clarifications made while implementing, with one exception: the two §6 segment output bounds
-(segment_feed_bound, segment_finish) were corrected in place by G2CHK-1359 and the appendix
-says why. Later revisions replace this file. -->
+<!-- In-repo copy of the bolt::unicode contract, revision 3 (G2CHK-1358), first committed at
+revision 2 by G2CHK-1350 and updated to revision 3 by G2CHK-1362, so the binding design lives
+with the code and the engineering KB can ingest it. The working copy the lanes were briefed from
+was ~/g2work/unicode/CONTRACT.md; this file is that text below the "Implementation notes"
+appendix at the end, which records clarifications made while implementing, with one exception:
+the two §6 segment output bounds (segment_feed_bound, segment_finish) were corrected in place by
+G2CHK-1359 and the appendix says why. Revision 3 (owner decision 2026-12-06: no runtime
+profiles; DuckDB is a test oracle only) changes §1, §1.1, §2, §9, §11, §12 (1362) and §13.
+Later revisions replace this file. -->
 
-# bolt::unicode contract (G2CHK-1358, G2CHK-1351), revision 2
+# bolt::unicode contract (G2CHK-1358, G2CHK-1351), revision 3
 
 Status: binding for G2CHK-1350, 1359, 1360, 1361, 1362, 1363 and 1351. Written 2026-12-06 against bolt `b4fef1e` (Gestalt2 `extern/bolt`); revision 2 the same day, after review. The survey was read-only; nothing in the Gestalt2 checkouts was edited. Appendix A maps each review issue to its resolution.
 
 KB: `kb_ask` ("bolt unicode UCD segmentation normalisation case folding word tokenizer generator pinned tables") returned nothing on Unicode segmentation or normalisation. Related records: G2CHK-344 (done: lower/upper non-ASCII via G2CHK-294, bolt 5f2ed51, DuckDB-generated case tables) and the bolt Decision Log (decided: arena/no-heap rules, https://github.com/Ugbot/bolt/blob/b4fef1e37a512a06c66a12e8441c9a77ac425db3/docs/BOLT_DECISION_LOG.md). BMUX-19 (boggart) is the prior art for pinning.
 
-Owner decision 2026-12-06: no Spark/JDK compatibility profile ("we don't need spark, we have our own ones"). Spark-facing kernels use the core directly. DuckDB's case tables are the only profile.
+Owner decision 2026-12-06: no Spark/JDK compatibility profile ("we don't need spark, we have our own ones"). Spark-facing kernels use the core directly.
+
+Owner decision 2026-12-06, revision 3: **no runtime profiles at all.** Gestalt2 never runs Apache Spark or DuckDB: chukonu is the SQL engine, and PySpark only drives chukonu workers through a conversion layer. DuckDB is used only as a test oracle. So bolt ships no DuckDB profile: every kernel uses the UCD 16.0.0 core, and DuckDB 1.5.5 output survives only as checked-in test data for a differential test (§9). Revision 3 changes §1, §1.1, §2, §9, §11, §12 (1362) and §13; nothing else.
 
 ---
 
@@ -47,7 +51,7 @@ Owner decision 2026-12-06: no Spark/JDK compatibility profile ("we don't need sp
 ## 1. Directory and file layout
 
 ```
-NOTICE                                            (1350) gains a Unicode section; (1362) gains a DuckDB line, §1.1
+NOTICE                                            (1350) gains a Unicode section, §1.1
 THIRD_PARTY/unicode-LICENSE                      Unicode License V3 (sha256 e7a93b00...3d96), SPDX Unicode-3.0
 THIRD_PARTY/unicode/manifest.json                version, specs, licence hash, per-file source URL + sha256
 THIRD_PARTY/unicode/16.0.0/                      pinned UCD inputs (byte copies of ~/g2work/ucd/16.0.0/ucd)
@@ -59,13 +63,14 @@ THIRD_PARTY/unicode/16.0.0/                      pinned UCD inputs (byte copies 
   auxiliary/WordBreakProperty.txt      auxiliary/WordBreakTest.txt
   auxiliary/SentenceBreakProperty.txt  auxiliary/SentenceBreakTest.txt
   emoji/emoji-data.txt  emoji/emoji-variation-sequences.txt
-THIRD_PARTY/unicode/profiles/duckdb-1.5.5-case.tsv   (1362) oracle diff vs core, checked in
 tools/gen_unicode.py                             generator (python3.9, stdlib only), --check
-tools/gen_unicode_duckdb_oracle.py               (1362) manual-only oracle dump, needs duckdb==1.5.5
+tools/gen_unicode_duckdb_oracle.py               (1362) manual-only test-oracle dump, needs duckdb==1.5.5; never in a build
+tests/oracle/duckdb-1.5.5-case.tsv              (1362) test data only: DuckDB 1.5.5 upper/lower per scalar value
+tests/oracle/duckdb-1.5.5-case-expected-diff.tsv (1362) reviewed list of code points where the core differs from DuckDB
 tests/gen_unicode_test.py                        generator self-test (unittest)
 include/bolt/unicode/
   bolt_unicode.h                 umbrella (1350): includes limits, data, props, utf8, segment, normalize, case.
-                                 It does NOT include profiles (§9).
+                                 There are no profiles (§9).
   bolt_unicode_limits.h          (1350) every cap of the epic, §3
   bolt_unicode_data.h            GENERATED (1350): constants, enums, record structs, extern table decls
   bolt_unicode_props.h           (1350) inline property lookups, §4
@@ -73,8 +78,6 @@ include/bolt/unicode/
   bolt_unicode_segment.h         (1359) §6
   bolt_unicode_normalize.h       (1360) §7
   bolt_unicode_case.h            (1361) §8
-  bolt_unicode_profile_duckdb.h       (1362) §9, created by 1362 (not a 1350 placeholder)
-  bolt_unicode_profile_duckdb_data.h  GENERATED (1362)
 src/unicode/
   bolt_unicode_data.cpp          GENERATED (1350): table definitions
   bolt_unicode_segment.cpp       (1359)
@@ -91,8 +94,8 @@ Unicode License V3 requires its notice to accompany copies of the Data Files and
 - **1350** edits `NOTICE`:
   - It replaces the sentence "No third-party source is vendored into this repository." with: "Bolt vendors Unicode Character Database 16.0.0 data files under THIRD_PARTY/unicode and generates tables from them (include/bolt/unicode/bolt_unicode_data.h, src/unicode/bolt_unicode_data.cpp). That data is © Unicode, Inc., licensed under the Unicode License V3 (SPDX: Unicode-3.0); see THIRD_PARTY/unicode-LICENSE. No other third-party source is vendored."
   - It adds a "Unicode (Unicode-3.0)" section that lists the 21 files and the generated outputs and points to `THIRD_PARTY/unicode-LICENSE`.
-- **1362** adds a NOTICE line: "include/bolt/unicode/bolt_unicode_profile_duckdb_data.h and THIRD_PARTY/unicode/profiles/duckdb-1.5.5-case.tsv record case-mapping behaviour observed from DuckDB 1.5.5 (MIT, © DuckDB Foundation)." The existing DuckDB attribution, if any, is reused.
-- Every generated file carries `SPDX-License-Identifier: Unicode-3.0` (for the profile data: `Unicode-3.0 AND MIT`).
+- **1362** removes any NOTICE wording that says bolt's case tables come from DuckDB. The oracle TSVs under `tests/oracle/` carry a header comment naming DuckDB 1.5.5 (MIT) as the program that produced them; they are test data, not shipped.
+- Every generated file carries `SPDX-License-Identifier: Unicode-3.0`.
 - `gen_unicode_test.py` asserts that NOTICE mentions `THIRD_PARTY/unicode-LICENSE` and `Unicode-3.0`.
 
 ### 1.2 Library target
@@ -125,7 +128,6 @@ target_link_libraries(bolt INTERFACE bolt::unicode)
   - `license_file == "THIRD_PARTY/unicode-LICENSE"` and its sha256 is e7a93b00...d96.
   - The provenance fields `archive_source` (`.../16.0.0/ucd/UCD.zip`) and `archive_sha256` (c86dd81f...4eb2) are recorded but not re-verified, because the zip is not checked in.
   - `specifications` lists UAX #29 rev 45 (tr29-45), UAX #15 rev 56 (tr15-56) and UAX #44 rev 34, with URLs.
-  - From 1362 on: `profiles: [{path, sha256, oracle: "duckdb 1.5.5"}]`.
 - **UCD parsing rules.** The generator and the independent C++ test reader (§12) must both follow these:
   - Every `# @missing: <range>; <value>` line is applied in file order **before** the explicit entries of that file, overwriting earlier `@missing` lines for the ranges they name. This covers GCB/WB/SB Other, InCB None, EAW N (and the `@missing` W ranges), Script Unknown, Script_Extensions `<script>`, the DerivedNormalizationProps QC defaults (Yes) and the Age default.
   - A code point not listed in UnicodeData is gc Cn, ccc 0, with no decomposition and no case mapping.
@@ -430,16 +432,16 @@ The earlier `caseless_scratch_bound` and the scratch-taking `caseless_equal_nf` 
 - **Invalid UTF-8.** Both caseless functions treat each invalid maximal subpart as U+FFFD, so `"\x80"` equals `"\xFF"`. This is documented and tested.
 - **Delivery order inside 1361.** Upper, lower, fold and `caseless_equal` (D144) land first. `to_title` follows 1359 on main, and `caseless_equal_nf` follows 1360 on main, each landing as its own green slice.
 
-## 9. Profiles (G2CHK-1362): DuckDB only, no Spark/JDK profile
+## 9. G2CHK-1362: one Unicode source, no runtime profiles
 
-- **DuckDB** (`bolt_unicode_profile_duckdb.h`, namespace `bolt::unicode::profile::duckdb`). The umbrella does **not** include profiles; kernels include the profile header directly.
-  - `uint32_t upper(uint32_t cp)` and `uint32_t lower(uint32_t cp)` are the core simple mapping, overridden by a generated sorted diff list (`{cp, upper, lower}`, binary search).
-  - `bool has_special_casing(uint32_t cp)` is generated as `(full_upper(cp) != [upper(cp)]) || (full_lower(cp) != [lower(cp)]) || cp == U+03A3`. Title and fold mappings are not considered. It drives the XPath full-mapping refusal. The commit and the ticket list the set difference against today's 94-entry `kSpecialCasing`, because XPath refusals change.
-  - **Byte-growth proof.** For every profile entry and every mapped direction, `gen_unicode.py` asserts that `utf8_len(mapped) <= utf8_len(cp)`, or that `utf8_len(cp) == 2 && utf8_len(mapped) == 3`. So `utf8_case_map_bound(len) = len + len/2` stays valid. If DuckDB 1.5.5 violates this, the generator fails and 1362 stops to ask the owner; it does not silently change the bound.
-  - The diff list comes from `THIRD_PARTY/unicode/profiles/duckdb-1.5.5-case.tsv`, which `tools/gen_unicode_duckdb_oracle.py` writes. That script runs only by hand, needs `duckdb==1.5.5`, and queries all scalar values. The TSV is hashed in the manifest and turned into a header by `gen_unicode.py`, so `--check` stays offline and duckdb-free.
-  - `kernels::utf8::utf8_cp_upper`, `utf8_cp_lower` and `utf8_cp_has_special_casing` in `bolt_utf8_cp.h` become thin forwards to the profile (kernel → core, which §0 permits). `utf8_case_map`, `utf8_upper` and `utf8_lower` keep their signatures, their copy-through of invalid units and their bound.
-  - Deleted: `bolt_utf8_case_tables.h` and `scripts/gen_utf8_case_tables.py`.
-  - Code points outside the old dense ranges now follow DuckDB instead of identity. The changed-answer list goes in the commit and the ticket.
+- **Kernel case mapping uses the core.** `kernels::utf8::utf8_cp_upper` and `utf8_cp_lower` in `bolt_utf8_cp.h` become thin forwards to the core simple mappings (UnicodeData fields 12/13). `utf8_cp_has_special_casing` forwards to a generated core predicate, `bool has_special_casing(uint32_t cp)` = `(full_upper(cp) != [upper(cp)]) || (full_lower(cp) != [lower(cp)]) || cp == U+03A3` (title and fold not considered). It drives the XPath full-mapping refusal; the commit and the ticket list the set difference against today's 94-entry `kSpecialCasing`.
+  - `utf8_case_map`, `utf8_upper` and `utf8_lower` keep their signatures, their copy-through of invalid units and their bound.
+  - **Byte-growth proof.** `gen_unicode.py` asserts, for every simple upper/lower mapping in UCD 16.0.0, that `utf8_len(mapped) <= utf8_len(cp)` or `utf8_len(cp) == 2 && utf8_len(mapped) == 3`, so `utf8_case_map_bound(len) = len + len/2` stays valid. If UCD violates it, the generator fails and 1362 stops to ask the owner; it does not silently change the bound.
+  - Deleted: `bolt_utf8_case_tables.h` and `scripts/gen_utf8_case_tables.py`. No DuckDB-derived table, header or namespace ships in bolt.
+- **DuckDB is a test oracle only.**
+  - `tools/gen_unicode_duckdb_oracle.py` runs only by hand, needs `duckdb==1.5.5`, and writes `tests/oracle/duckdb-1.5.5-case.tsv` (upper/lower for every scalar value). It is never called by CMake, ctest or `gen_unicode.py`, and `--check` stays offline and duckdb-free.
+  - `test_bolt_unicode_duckdb_oracle` (GTest, label `unicode`) compares the kernel answers against the TSV and asserts that the set of differing code points equals `tests/oracle/duckdb-1.5.5-case-expected-diff.tsv` exactly. That file is the reviewed list of where UCD 16.0.0 and DuckDB 1.5.5 disagree (version skew, dense-range gaps); a new difference fails the test, so drift is visible, but the core is the authority, not DuckDB.
+  - Where existing tests (`test_bolt_utf8_cp`, `test_bolt_utf8`, `test_bolt_text_fn`, `test_bolt_strtemp`) encode a DuckDB answer that differs from UCD, the expectation changes to the UCD answer, and every such change is in the changed-answer list in the commit and the ticket. ASCII and all unchanged answers must stay byte-identical.
 - **Spark-facing kernels use the core directly.**
   - In `bolt_text_spark.h`, `mask()` uses `general_category` with Lu, Ll and Nd over all planes. A supplementary code point is classified and emits **one** replacement character, not the UTF-16-pair behaviour.
   - In `bolt_text_numfmt.h`, `digit_cp_value` becomes `decimal_digit_value`.
@@ -551,7 +553,7 @@ token_scratch_bound(o) = 2 * H                                // buf_cap >= this
 | 1359 | bolt_unicode_segment.h (incl. `wb_bit`, `kAllowedWbTailorMask`), src/unicode/bolt_unicode_segment.cpp, tests/test_bolt_unicode_segment.cpp, benchmarks/bench_unicode_segment.cpp | 1350 on main |
 | 1360 | bolt_unicode_normalize.h, src/unicode/bolt_unicode_normalize.cpp, tests/test_bolt_unicode_normalize.cpp, benchmarks/bench_unicode_normalize.cpp | 1350 on main |
 | 1361 | bolt_unicode_case.h, src/unicode/bolt_unicode_case.cpp, tests/test_bolt_unicode_case.cpp, benchmarks/bench_unicode_case.cpp | 1350; to_title needs 1359 on main; caseless_equal_nf needs 1360 on main |
-| 1362 | bolt_unicode_profile_duckdb.h + _data.h (new files, not placeholders), tools/gen_unicode_duckdb_oracle.py, profiles TSV, gen_unicode.py profile section + manifest `profiles`, NOTICE DuckDB line, bolt_utf8_cp.h, bolt_text_spark.h, bolt_text_numfmt.h, test_bolt_text_spark.cpp, deletions (§9) | 1350 on main (runs in parallel with 1359–1361) |
+| 1362 | core `has_special_casing` generation + byte-growth assertion in gen_unicode.py, tools/gen_unicode_duckdb_oracle.py, tests/oracle/*.tsv, tests/test_bolt_unicode_duckdb_oracle.cpp, NOTICE cleanup, bolt_utf8_cp.h, bolt_text_spark.h, bolt_text_numfmt.h, test_bolt_text_spark.cpp, deletions (§9) | 1350 on main (runs in parallel with 1359–1361) |
 | 1351 | include/bolt/kernels/bolt_text_tokenize.h, tests/test_bolt_text_tokenize.cpp, benchmarks/bench_text_tokenize.cpp | 1359 + 1361 on main (+1360 for norm/strip) |
 | 1363 | tests/test_bolt_unicode_fuzz.cpp, tests/fuzz/fuzz_unicode_*.cpp, the `BOLT_BUILD_FUZZERS` CMake block, the "Unicode" section of docs/BOLT_PERFORMANCE.md | all of the above |
 
@@ -560,14 +562,14 @@ token_scratch_bound(o) = 2 * H                                // buf_cap >= this
 2. `tests/CMakeLists.txt`:
    - the gen check and the selftest;
    - `test_bolt_unicode_{props,segment,normalize,case,fuzz}` and `test_bolt_text_tokenize`, each with `bolt_apply_hardening`, `LABELS unicode` and `target_compile_definitions(... PRIVATE BOLT_UNICODE_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY/unicode/16.0.0")`;
-   - **the header check.** A `file(GLOB CONFIGURE_DEPENDS include/bolt/unicode/*.h)` loop writes one TU per header that includes only that header, plus two order TUs: `bolt_utf8_cp.h` then `bolt/unicode/bolt_unicode.h`, and the reverse. They compile into object library `bolt_unicode_header_check`, which is part of the test build. Because the loop globs, headers that 1362 adds (the profile) get a standalone TU automatically. The order TUs are generated from a list in the same block, and 1362 may append `bolt_unicode_profile_duckdb.h` to that list. That is the one permitted 1362 edit to tests/CMakeLists.txt.
+   - **the header check.** A `file(GLOB CONFIGURE_DEPENDS include/bolt/unicode/*.h)` loop writes one TU per header that includes only that header, plus two order TUs: `bolt_utf8_cp.h` then `bolt/unicode/bolt_unicode.h`, and the reverse. They compile into object library `bolt_unicode_header_check`, which is part of the test build. The order TUs are generated from a list in the same block. 1362 adds no headers under include/bolt/unicode/; its one permitted tests/CMakeLists.txt edit is registering `test_bolt_unicode_duckdb_oracle`.
 3. `benchmarks/CMakeLists.txt`: the five `bench_unicode_*` executables and `bench_text_tokenize`.
 
 **Placeholders.** Placeholder `.h`/`.cpp`/test/bench files hold only the namespace, an owner comment (`// owned by G2CHK-13xx`) and, for tests, one trivial `TEST(..., Placeholder)`. Each later ticket replaces only its own files. The exceptions are:
-- the 1362 edits to the generator, the manifest and NOTICE, and the profile-list line above;
+- the 1362 edits to the generator (has_special_casing, byte-growth assertion) and NOTICE;
 - the 1363 fuzzer CMake block.
 
-No placeholder exists for the profile, because the umbrella does not include it.
+1362 adds tests/test_bolt_unicode_duckdb_oracle.cpp to tests/CMakeLists.txt itself (label unicode).
 
 **Order and landing.** The dependent lanes branch from main **after 1350 lands**. No lane stacks on an unlanded branch. Each lane merges origin/main at least daily and is handed to the lander when green.
 
@@ -663,12 +665,14 @@ The official test files are read at runtime from `BOLT_UNICODE_DATA_DIR`, the pi
   - `case_bound` is checked at worst inputs.
   - Bench: ASCII against today's `utf8_case_map`.
 - **1362**
-  - `test_bolt_utf8_cp`, `test_bolt_utf8`, `test_bolt_text_fn` and `test_bolt_strtemp` must pass **unchanged**.
+  - `test_bolt_utf8_cp`, `test_bolt_utf8`, `test_bolt_text_fn` and `test_bolt_strtemp` pass; any expectation changed from a DuckDB answer to the UCD answer is in the changed-answer list (§9). ASCII answers are unchanged.
+  - `test_bolt_unicode_duckdb_oracle` passes with the reviewed expected-diff list.
   - `test_bolt_text_spark` is updated, with the changed-answer list in the commit and the ticket.
   - The generator's byte-growth assertion (§9) passes.
   - The chukonu suite runs against the bolt branch.
   - **Acceptance greps:**
-    1. `grep -rn "GenUnicodeClass\|bolt_unicode_class\|bolt_utf8_case_tables\|gen_utf8_case_tables\|kernels::unicode::" include src tools scripts tests benchmarks` is empty.
+    1. `grep -rn "GenUnicodeClass\|bolt_unicode_class\|bolt_utf8_case_tables\|gen_utf8_case_tables\|kernels::unicode::\|profile::duckdb\|bolt_unicode_profile" include src tools scripts tests benchmarks` is empty.
+    1b. `grep -rln -i duckdb include src` lists no file that holds Unicode data or mappings.
     2. `grep -n "JDK\|Character\.\|UnicodeClass\|kSparkUnicode" include/bolt/kernels/bolt_text_numfmt.h include/bolt/kernels/bolt_text_spark.h` shows no Unicode-classification references. Each remaining hit is justified in the commit as not Unicode data.
     3. Other `JDK` mentions in bolt (bolt_math_spark.h, bolt_encode_spark.h, bolt_json_spark*.h, bolt_hash_spark.h, bolt_fdlibm_base.h, bolt_url.h) are out of scope and left alone.
 - **1351**
@@ -696,11 +700,11 @@ The official test files are read at runtime from `BOLT_UNICODE_DATA_DIR`, the pi
 
 - 100% of GraphemeBreakTest, WordBreakTest, SentenceBreakTest and NormalizationTest pass.
 - The CaseFolding and SpecialCasing checks pass.
-- The DuckDB-compat tests are unchanged.
+- The DuckDB oracle test passes against its reviewed expected-diff list; no DuckDB-derived data ships in include/ or src/.
 - The 1362 acceptance greps (§12) pass. No JDK Unicode-class or DuckDB-table artefact remains, and unrelated JDK mentions are out of scope.
 - `bolt_unicode_gen_check` and `bolt_unicode_gen_selftest` are in bolt's ctest gate.
 - `bolt_unicode` is exported, and the find_package smoke test passes.
-- NOTICE carries the Unicode-3.0 attribution, plus the DuckDB line after 1362.
+- NOTICE carries the Unicode-3.0 attribution and no DuckDB data claim.
 - ASan/UBSan are clean, and the MSVC build and `ctest -L unicode` are green.
 - Fuzzers run for a bounded time without findings.
 - Benchmarks are recorded.
@@ -730,8 +734,8 @@ The official test files are read at runtime from `BOLT_UNICODE_DATA_DIR`, the pi
 18. **Python version / -I import (major).** Accepted. Python 3.9 stdlib, `importlib.util.spec_from_file_location`, and `unicodedata` never used (§0, §2).
 19. **Tokenizer scratch budget vs 1353 (major).** Accepted. There is an exact `token_scratch_bound` formula with two-half partitioning. `kTokenizeChunkBytes` is lowered to 256 (cursor about 2.2 KiB). `kTokenStackScratchBytes` is added, with a static_assert for the default options at `kBloomWordMaxBytes` = 64. Norm/strip options require arena scratch, and 1353/1354/1356 are named.
 20. **WordBreakTest oracle ambiguous (major).** Accepted. There is a three-part oracle (§12, 1351).
-21. **Umbrella vs profile ownership (major).** Accepted. The umbrella does not include profiles, so no profile placeholder is needed. The header-check glob picks the profile up. This is recorded in §1 and §11.
-22. **DuckDB bound proof / has_special_casing (minor).** Accepted. The generator asserts byte growth (§9), has_special_casing is defined exactly, and the diff against the 94-entry set goes in the commit.
+21. **Umbrella vs profile ownership (major).** Accepted (moot after revision 3: there are no profiles). The umbrella does not include profiles, so no profile placeholder is needed. The header-check glob picks the profile up. This is recorded in §1 and §11.
+22. **DuckDB bound proof / has_special_casing (minor).** Accepted; revision 3 moves both onto the UCD core. The generator asserts byte growth (§9), has_special_casing is defined exactly, and the diff against the 94-entry set goes in the commit.
 23. **Link propagation (minor).** Accepted. `target_link_libraries(bolt_kernels INTERFACE bolt::unicode)` (§1.2).
 24. **Cursor ASCII binding (minor).** Accepted. The binding protocol and the cursor fields are spelled out (§10).
 25. **Legacy rule unnamed (minor).** Accepted. Word rule 0 is `ascii-word-v0`, and word-rule versions are separate from Bloom tags (§10).
@@ -794,6 +798,67 @@ No issue was rejected.
   A per-pair ASCII decision table is the follow-up if a consumer needs more.
 - MSVC: no Windows host was available, so the §0 MSVC build and `ctest -L unicode` on MSVC were
   not run for this branch. The lander runs them before landing (§0, open question 2).
+
+## Implementation notes (G2CHK-1362, 2026-12-07)
+
+- §9 `has_special_casing` is computed from the generated case records: `full_upper != 0 ||
+  full_lower != 0 || cp == U+03A3` (the generator stores a full mapping only when it differs from
+  the simple one). The generator emits `kSpecialCasingCount` (104 for 16.0.0) and the oracle test
+  checks the definition over every code point. Against the retired 94-entry `kSpecialCasing`:
+  added U+FB00..FB06 and U+FB13..FB17 (ligatures, outside the old DuckDB dense ranges); removed
+  U+019B and U+0264 (Unicode 16 gave them simple upper mappings U+A7DC and U+A7CB).
+- §9 byte-growth proof: `Tables._kernel_case` in tools/gen_unicode.py checks every simple
+  upper/lower mapping; 22 mappings grow 2 -> 3 bytes, none grows otherwise.
+- Kernel answers that changed (UCD 16.0.0 replaces DuckDB 1.5.5 / JDK 21): `utf8_cp_upper(U+00DF)`
+  is U+00DF (DuckDB: U+1E9E); U+019B and U+0264 now upper-case; 1,527 further (code point,
+  direction) pairs outside the retired tables' dense ranges (U+0000..058F, U+1E00..1FFF, three
+  letterlike signs) now map instead of being identity. The 1,527 is measured against the retired
+  bolt `bolt_utf8_case_tables.h` at bolt `63cd190` (which covered only those ranges), not against
+  DuckDB itself, which maps all planes and differs from the core in only the 55 expected-diff
+  rows below. Method: parse kUpperA/kLowerA/kUpperB/kLowerB/kLowerSparse from
+  `git show 63cd190:include/bolt/kernels/bolt_utf8_case_tables.h`, and for every scalar value
+  and direction compare with UnicodeData.txt fields 12/13 (16.0.0); 3 pairs differ inside the old
+  ranges (the three above) and 1,527 outside. `mask()` classifies all planes with one
+  replacement per code point (726 Lu, 810 Ll, 390 Nd supplementary code points newly classified;
+  BMP Lu gains U+1C89 U+A7CB U+A7CC U+A7DA U+A7DC, Ll gains U+1C8A U+A7CD U+A7DB, Nd unchanged).
+  `to_number` accepts the 390 supplementary Nd digits; BMP digit values are unchanged.
+- `mask()` replacements that are not scalar values (a surrogate, or above U+10FFFF, other than
+  `kMaskKeep`) assert in debug builds and are written as U+FFFD in release builds, so the output
+  stays well-formed (`test_bolt_text_spark_ndebug`).
+- `mask_bound(slen)` is now `slen * 4` (one replacement of at most 4 bytes per unit; it was
+  `slen * 8` for the UTF-16 surrogate-pair behaviour).
+- The DuckDB oracle (`tests/oracle/`) stores only rows where DuckDB's answer is not the input
+  (2,880 rows); the expected-diff list has 55 rows: U+00DF upper, and Unicode 16 additions DuckDB
+  1.5.5 does not know (U+019B, U+0264, U+1C89/1C8A, U+A7CB..A7DC pairs, Garay U+10D50..10D85).
+- §11 deviation: besides registering `test_bolt_unicode_duckdb_oracle`, 1362 edits
+  tests/CMakeLists.txt twice more. It adds `test_bolt_text_spark_ndebug` (the same source built
+  with `NDEBUG`, so the release-mode U+FFFD guard in `mask()` runs in Debug and sanitizer builds,
+  where `test_bolt_text_spark` hits the debug assert instead). It also labels both spark targets
+  `unicode`, so `ctest -L unicode` covers them. In a Release build the two binaries are the same.
+- `utf8_cp_upper`/`utf8_cp_lower` assert the §9 byte-growth invariant per mapping
+  (`utf8_cp_case_growth_ok`), as well as the range check. The generator proves the same invariant
+  offline, and the per-call assert also catches a table/generator mismatch.
+- Performance (review of c6b6dcd, `bench_unicode_case`, Release, 1 thread, bench lock, shared
+  box, 5 runs each). On mixed non-ASCII input, `kernels::utf8_case_map upper` gave 765, 592,
+  780, 720 and 660 MB/s on main `63cd190`, and 642, 616, 678, 580 and 578 MB/s on the branch,
+  about 10-15% slower. ASCII rows did not change (about 1.1-1.19 GB/s on both): the per-byte path
+  is the same code. The cost is the two-stage `case_rec` lookup plus `apply_delta`, which replace
+  the old dense-array index. That buys coverage of every plane, and main gave wrong answers for
+  part of the bench buffer (Deseret). If it matters, a follow-up can add a Latin-1/BMP direct-index
+  fast path in `utf8_cp_upper`/`utf8_cp_lower`. G2CHK-1363 copies these numbers into
+  docs/BOLT_PERFORMANCE.md.
+- Not verified on the macOS host: the MSVC (or clang-cl) build and `ctest -L unicode` on MSVC.
+  The lander runs them before landing (`bolt_unicode`, `bolt_unicode_header_check`,
+  `test_bolt_unicode_duckdb_oracle`, `test_bolt_text_spark`, `test_bolt_text_spark_ndebug`). The
+  oracle TSV is read at run time, not compiled, so the MSVC literal and initializer limits do not
+  apply to it.
+- Cross-repo landing: the case and `mask()` answers change chukonu's expectations (chukonu
+  `tests/test_g2chk294_utf8_strings.cpp` "STRAẞE" -> "STRAßE", and the `mask()` rows). bolt and
+  chukonu `feat/g2chk-1362-unicode-profiles` land together, bottom-up, in one landing. Do not bump
+  a chukonu or Gestalt2 bolt pin to this branch without the chukonu commit.
+- The CPython 3.13 / Unicode 15.1 pycase tables (`bolt_utf8_pycase_tables.h`) are outside 1362's
+  greps. G2CHK-1370 removes them (§9), and until then bolt carries a second Unicode version for
+  Python `str` case mapping.
 
 ## Implementation notes (G2CHK-1351, 2026-12-07)
 
