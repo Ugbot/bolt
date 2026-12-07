@@ -27,7 +27,7 @@
 //   simple_title under kSimple) and every later character to its
 //   Lowercase_Mapping (full, with Final_Sigma, under kFull; simple_lower under
 //   kSimple). Final_Sigma context is the whole string, not the word. Words are
-//   produced by streaming the segmenter over kCaseTitleChunkBytes chunks; no
+//   produced by streaming the segmenter over kTokenizeChunkBytes chunks; no
 //   boundary array is held.
 // - case_fold: kSimple is CaseFolding C+S, kFull is C+F. turkic = true
 //   replaces only the two T entries (U+0049 -> U+0131, U+0130 -> U+0069).

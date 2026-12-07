@@ -299,6 +299,27 @@ BOLT_FORCE_INLINE char title_ascii(uint8_t c, bool* BOLT_RESTRICT seen) noexcept
     return static_cast<char>(out);
 }
 
+// Title-cases the ASCII run s[0..n) inside a word with one capacity check:
+// title_ascii until the first letter, then a plain lower-case map. Returns
+// false on overflow (nothing of the run is written then).
+BOLT_FORCE_INLINE bool title_ascii_run(Sink* BOLT_RESTRICT k, const char* BOLT_RESTRICT s, uint32_t n,
+                                       bool* BOLT_RESTRICT seen) noexcept {
+    assert(k != nullptr && s != nullptr && seen != nullptr);
+    assert(n > 0);
+    uint32_t i = 0;
+    if (k->measure) {
+        for (; i < n && !*seen; ++i) (void)title_ascii(static_cast<uint8_t>(s[i]), seen);   // bounded: n
+        k->n += n;
+        return true;
+    }
+    if (k->n + n > k->cap) return false;
+    char* BOLT_RESTRICT d = k->dst + k->n;
+    for (; i < n && !*seen; ++i) d[i] = title_ascii(static_cast<uint8_t>(s[i]), seen);   // bounded: n
+    for (; i < n; ++i) d[i] = static_cast<char>(ascii_map(Op::kLower, static_cast<uint8_t>(s[i])));   // bounded: n
+    k->n += n;
+    return true;
+}
+
 // Title-cases the word s[start..end) (end is a word boundary of the whole
 // string). *before carries the Final_Sigma "before" state across words.
 // Returns 0, kUnicodeOverflow or kUnicodeInvalid.
@@ -311,10 +332,11 @@ int64_t title_word(const CaseJob& j, Sink* BOLT_RESTRICT k, const char* BOLT_RES
     for (uint32_t guard = start; guard < end && pos < end; ++guard) {   // bounded: each step consumes >= 1 byte
         const uint8_t c = static_cast<uint8_t>(s[pos]);
         if (c < 0x80u) {
-            const char o = title_ascii(c, &seen);
-            if (j.full) *before = sigma_before_next(*before, c);
-            if (!sink_put(k, &o, 1)) return kUnicodeOverflow;
-            ++pos;
+            const uint32_t run = ascii_run(false, s + pos, end - pos);
+            assert(run >= 1 && pos + run <= end);
+            if (!title_ascii_run(k, s + pos, run, &seen)) return kUnicodeOverflow;
+            if (j.full) *before = sigma_before_ascii(*before, s + pos, run);
+            pos += run;
             continue;
         }
         const Decoded d = utf8_decode(s, len, pos);
@@ -367,13 +389,16 @@ int64_t title_run(const CaseJob& j, const char* BOLT_RESTRICT s, uint32_t len, c
     Sink k{dst, cap, 0, dst == nullptr && cap == 0};
     SegmentState st;
     segment_init(&st, BreakKind::kWord, nullptr);
-    uint64_t b[kCaseTitleChunkBytes + 2];
+    // Same chunking as the tokenizer cursor (contract §10): b[kTokenizeChunkBytes + 2]
+    // holds segment_feed_bound(chunk) or segment_finish_bound() boundaries.
+    constexpr uint32_t kChunk = kTokenizeChunkBytes;
+    uint64_t b[kChunk + 2];
     constexpr uint32_t kB = static_cast<uint32_t>(sizeof b / sizeof b[0]);
-    assert(segment_feed_bound(kCaseTitleChunkBytes) <= kB && segment_finish_bound() <= kB);
+    assert(segment_feed_bound(kChunk) <= kB && segment_finish_bound() <= kB);
     bool before = false;   // Final_Sigma, whole string
     uint32_t start = 0;
     for (uint32_t off = 0; off < len;) {   // bounded: off advances by >= 1 chunk byte per iteration
-        const uint32_t n = len - off < kCaseTitleChunkBytes ? len - off : kCaseTitleChunkBytes;
+        const uint32_t n = len - off < kChunk ? len - off : kChunk;
         const uint32_t cnt = segment_feed(&st, s + off, n, b, kB);
         const int64_t r = title_words(j, &k, s, len, b, cnt, &start, &before);
         if (r < 0) return r;
@@ -402,6 +427,7 @@ struct NfSide {
     uint32_t qh, qn;        // queue head and size
     uint32_t on, oi;        // segment output a[0..on), next index oi
     bool compat;            // D146
+    bool err;               // sticky: a size proof failed; the comparison answers "not equal"
     uint32_t a[kCaselessSegCp];
     uint32_t b[kCaselessSegCp];
 };
@@ -437,6 +463,27 @@ int64_t nf_pipeline(NfSide* BOLT_RESTRICT d, uint32_t n) noexcept {
     return m;
 }
 
+// Single-code-point segment whose every D145/D146 stage is one starter: cp
+// has no canonical decomposition, its C+F fold f is one code point with no
+// canonical (D145) / compatibility (D146) decomposition, and under D146 f
+// folds to itself. Then the pipeline image is exactly f; *out = f.
+BOLT_FORCE_INLINE bool nf_trivial_image(bool compat, uint32_t cp, uint32_t* BOLT_RESTRICT out) noexcept {
+    assert(out != nullptr);
+    assert(cp <= kLastCodePoint);
+    const CharProps& p = props(cp);
+    if (p.ccc != 0 || detail::nf_record_qc(p, NormForm::kNFD) != QcValue::Yes) return false;
+    uint32_t f[kCaseFullCp];
+    if (full_fold(cp, f) != 1) return false;
+    const CharProps& q = props(f[0]);
+    if (q.ccc != 0 || detail::nf_record_qc(q, compat ? NormForm::kNFKD : NormForm::kNFD) != QcValue::Yes) return false;
+    if (compat) {
+        uint32_t g[kCaseFullCp];
+        if (full_fold(f[0], g) != 1 || g[0] != f[0]) return false;
+    }
+    *out = f[0];
+    return true;
+}
+
 // Decodes the next input code point into the queue, with the stream-safe step.
 BOLT_FORCE_INLINE void nf_side_pull(NfSide* BOLT_RESTRICT d) noexcept {
     assert(d->qh == d->qn && d->pos < d->len);
@@ -450,17 +497,34 @@ BOLT_FORCE_INLINE void nf_side_pull(NfSide* BOLT_RESTRICT d) noexcept {
     assert(d->qn <= 2);
 }
 
-// Fills a[0..on) with the next segment's output; false at end of input.
+// Fills a[0..on) with the next output; false at end of input or on d->err.
 bool nf_side_refill(NfSide* BOLT_RESTRICT d) noexcept {
     assert(d != nullptr && d->oi >= d->on);
-    if (d->qh == d->qn && d->pos < d->len && static_cast<uint8_t>(d->s[d->pos]) < 0x80u) {
-        // ASCII: a starter whose every pipeline stage is its one ASCII fold, so
-        // it is a segment of its own (canonical ordering never crosses it).
-        d->a[0] = ascii_map(Op::kFold, static_cast<uint8_t>(d->s[d->pos]));
-        ++d->pos;
-        d->ss = 0;
-        d->on = 1;
-        d->oi = 0;
+    d->on = 0;
+    d->oi = 0;
+    if (d->err) return false;
+    // ASCII: a starter whose every pipeline stage is its one ASCII fold, so
+    // each ASCII code point is a segment of its own (canonical ordering never
+    // crosses it) and a run of them is a run of one-code-point segments. The
+    // first may already be queued (pulled while the last segment looked for
+    // its end), with its stream-safe step applied.
+    uint32_t w = 0;
+    if (d->qh < d->qn && d->q[d->qh] < 0x80u) {
+        assert(d->qh + 1 == d->qn);   // a queued CGJ always precedes its code point
+        d->a[w++] = ascii_map(Op::kFold, static_cast<uint8_t>(d->q[d->qh]));
+        ++d->qh;
+    }
+    if (d->qh == d->qn) {
+        for (; w < kCaselessSegCp && d->pos < d->len; ++w) {   // bounded: kCaselessSegCp
+            const uint8_t c = static_cast<uint8_t>(d->s[d->pos]);
+            if (c >= 0x80u) break;
+            d->a[w] = ascii_map(Op::kFold, c);
+            ++d->pos;
+            d->ss = 0;   // a starter with no trailing non-starters
+        }
+    }
+    if (w > 0) {
+        d->on = w;
         return true;
     }
     uint32_t n = 0;
@@ -471,15 +535,26 @@ bool nf_side_refill(NfSide* BOLT_RESTRICT d) noexcept {
         }
         const uint32_t cp = d->q[d->qh];
         if (n > 0 && caseless_boundary(cp)) break;
-        if (n == kCaselessSegCp) break;   // unreachable: the generator proves the segment size
+        if (n == kCaselessSegCp) {   // unreachable: the generator proves the segment size
+            assert(false && "caseless segment exceeds kCaselessSegCp");
+            d->err = true;           // fail closed in release: never cut a segment silently
+            return false;
+        }
         d->b[n++] = cp;
         ++d->qh;
     }
     if (n == 0) return false;
+    if (n == 1 && nf_trivial_image(d->compat, d->b[0], &d->a[0])) {
+        d->on = 1;
+        return true;
+    }
     const int64_t m = nf_pipeline(d, n);
-    d->on = m > 0 ? static_cast<uint32_t>(m) : 0;
-    d->oi = 0;
-    return d->on > 0;
+    if (m <= 0) {   // unreachable (generator-proven sizes); fail closed in release
+        d->err = true;
+        return false;
+    }
+    d->on = static_cast<uint32_t>(m);
+    return true;
 }
 
 BOLT_FORCE_INLINE bool nf_side_next(NfSide* BOLT_RESTRICT d, uint32_t* BOLT_RESTRICT cp) noexcept {
@@ -500,6 +575,7 @@ void nf_side_init(NfSide* BOLT_RESTRICT d, const char* BOLT_RESTRICT s, uint32_t
     d->qh = d->qn = 0;
     d->on = d->oi = 0;
     d->compat = compat;
+    d->err = false;
 }
 
 // Both sides all ASCII: equal length and equal ASCII folds.
@@ -582,6 +658,7 @@ bool caseless_equal_nf(const char* BOLT_RESTRICT a, uint32_t alen, const char* B
         uint32_t cx = 0, cy = 0;
         const bool hx = nf_side_next(&x, &cx);
         const bool hy = nf_side_next(&y, &cy);
+        if (x.err || y.err) return false;   // fail closed: an impossible size never reads as end of input
         if (hx != hy) return false;
         if (!hx) return true;
         if (cx != cy) return false;

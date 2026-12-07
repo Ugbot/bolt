@@ -174,7 +174,6 @@ inline constexpr uint32_t kNfReorderCp         = 64;    // canonical-ordering bu
 inline constexpr uint32_t kNfExpansionCanon    = 3;     // UTF-8 byte expansion NFC/NFD (UAX #15 §9; generator proves)
 inline constexpr uint32_t kNfExpansionCompat   = 11;    // UTF-8 byte expansion NFKC/NFKD (generator proves)
 inline constexpr uint32_t kCaselessSegCp       = 256;   // per-side segment buffer for caseless_equal_nf (§8)
-inline constexpr uint32_t kCaseTitleChunkBytes = 256;   // bytes per segment_feed call inside to_title (§8; added by G2CHK-1361)
 inline constexpr uint32_t kScriptExtCap        = 32;    // max scripts in one Script_Extensions set
 inline constexpr uint32_t kSegStateBytes       = 64;    // static_assert(sizeof(SegmentState) <= this)
 inline constexpr uint32_t kTokenizeChunkBytes  = 256;   // bytes per segment_feed call inside the tokenizer

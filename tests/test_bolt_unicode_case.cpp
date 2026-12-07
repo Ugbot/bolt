@@ -757,7 +757,7 @@ TEST(UnicodeCase, TitleAgreesWithReference) {
 
 TEST(UnicodeCase, TitleAcrossChunks) {
     // Words, Σ contexts and pending WB6/7 candidates that straddle the
-    // kCaseTitleChunkBytes feed chunks, including a word held pending across
+    // kTokenizeChunkBytes feed chunks, including a word held pending across
     // thousands of bytes (an Extend run between a MidLetter and the letter).
     std::mt19937 rng(29);
     const char* const words[] = {"ΌΣΟΣ ", "ΣΑΣ ", "can't ", "e.g. ", "3.14 ", "STRASSE ", "ǆemal ", "ŉ ",
@@ -935,6 +935,37 @@ TEST(UnicodeCase, CaselessNfSegmentSplitAtEveryPosition) {
         EXPECT_TRUE(ceq_nf(xs, y, Caseless::kCompatibility)) << i;
         const std::string z = pre + "\xEF\xBF\xBD" + suf;   // one extra character at the split
         EXPECT_FALSE(ceq_nf(xs, z, Caseless::kCanonical)) << i;
+    }
+}
+
+TEST(UnicodeCase, CaselessNfLongAsciiRuns) {
+    // ASCII runs longer than kCaselessSegCp, ASCII queued behind a segment
+    // that looked for its end, and marks right after ASCII (a segment that
+    // starts with a non-starter), against the whole-string reference.
+    std::mt19937 rng(1361);
+    const uint32_t rare[] = {0x301, 0x323, 0x345, 0x344, 0xDF, 0x130, 0xC5, 0x212B, 0x3A3, 0xFB01, 0x3392, 0x390};
+    const uint32_t nr = sizeof rare / sizeof rare[0];
+    for (int it = 0; it < 400; ++it) {
+        Cps x;
+        const uint32_t n = 1 + rng() % (3 * kCaselessSegCp);
+        for (uint32_t i = 0; i < n; ++i) {
+            x.push_back(rng() % 64 == 0 ? rare[rng() % nr] : uint32_t('A' + rng() % 58));
+        }
+        Cps y = x;
+        for (uint32_t& c : y) {
+            if (rng() % 2 == 0) c = exp_upper(c, false)[0];
+        }
+        if (rng() % 8 == 0) y[rng() % y.size()] = uint32_t('0' + rng() % 10);
+        const std::string a = enc(x), b = enc(y);
+        ASSERT_EQ(ceq_nf(a, b, Caseless::kCanonical), ref145(a) == ref145(b)) << it;
+        ASSERT_EQ(ceq_nf(a, b, Caseless::kCompatibility), ref146(a) == ref146(b)) << it;
+    }
+    std::string p(3 * kCaselessSegCp + 7, 'q'), q(3 * kCaselessSegCp + 7, 'Q');
+    for (Caseless k : {Caseless::kDefault, Caseless::kCanonical, Caseless::kCompatibility}) {
+        EXPECT_TRUE(ceq_nf(p, q, k));
+        EXPECT_FALSE(ceq_nf(p, q.substr(1), k));
+        EXPECT_FALSE(ceq_nf(p + "\xCC\x81", q, k));
+        EXPECT_TRUE(ceq_nf(p + "\xCC\x81" + p, q + "\xCC\x81" + q, k));
     }
 }
 

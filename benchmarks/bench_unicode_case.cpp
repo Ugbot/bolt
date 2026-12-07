@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "bolt/kernels/bolt_text_fn.h"
 #include "bolt/kernels/bolt_utf8_cp.h"
 #include "bolt/unicode/bolt_unicode.h"
 
@@ -27,6 +28,9 @@ char g_mixed[kBufBytes];
 char g_out[kBufBytes * kCaseExpansion];
 char g_upper[kBufBytes * kCaseExpansion];
 char g_ascii_lower[kBufBytes];
+char g_polish[kBufBytes];
+char g_polish_upper[kBufBytes * kCaseExpansion];
+uint32_t g_bounds[kBufBytes + 1];
 
 template <typename F>
 void run_bytes(const char* name, const char* buf, uint32_t len, F f) {
@@ -50,6 +54,15 @@ uint32_t fill_mixed(char* dst, uint32_t cap) {
         memcpy(dst + n, w, k);
         n += k;
     }
+    return n;
+}
+
+// Mostly ASCII with Polish diacritics (precomposed, so D145/D146 decompose them).
+uint32_t fill_polish(char* dst, uint32_t cap) {
+    static const char kText[] = "Zażółć gęślą jaźń. Kradzież w Łodzi, sąd orzekł karę grzywny. ";
+    const uint32_t k = static_cast<uint32_t>(sizeof kText - 1);
+    uint32_t n = 0;
+    for (; n + k <= cap; n += k) memcpy(dst + n, kText, k);   // bounded: cap / k
     return n;
 }
 
@@ -79,8 +92,16 @@ int main() {
     if (ascii_lower_len != int64_t(kBufBytes)) return 1;
     run_bytes("ascii  unicode::caseless_equal (vs lower)", g_ascii, kBufBytes,
               [](const char* s, uint32_t n) { return int64_t(caseless_equal(s, n, g_ascii_lower, n)); });
+    run_bytes("ascii  kernels::text::utf8_initcap", g_ascii, kBufBytes,
+              [](const char* s, uint32_t n) { return bolt::kernels::text::utf8_initcap(s, n, g_out); });
+    run_bytes("ascii  unicode::segment_boundaries word", g_ascii, kBufBytes, [](const char* s, uint32_t n) {
+        return segment_boundaries(BreakKind::kWord, nullptr, s, n, g_bounds, kBufBytes + 1);
+    });
     run_bytes("ascii  unicode::to_title full", g_ascii, kBufBytes,
               [](const char* s, uint32_t n) { return to_title(s, n, g_out, kOut); });
+    run_bytes("ascii  unicode::to_title simple", g_ascii, kBufBytes, [](const char* s, uint32_t n) {
+        return to_title(s, n, g_out, kOut, CaseMapping::kSimple);
+    });
     run_bytes("ascii  unicode::caseless_equal_nf D145 (vs lower)", g_ascii, kBufBytes, [](const char* s, uint32_t n) {
         return int64_t(caseless_equal_nf(s, n, g_ascii_lower, n, Caseless::kCanonical));
     });
@@ -116,6 +137,21 @@ int main() {
     run_bytes("mixed  unicode::caseless_equal_nf D146 (vs upper)", g_mixed, mixed,
               [upper_len](const char* s, uint32_t n) {
                   return int64_t(caseless_equal_nf(s, n, g_upper, upper_len, Caseless::kCompatibility));
+              });
+
+    const uint32_t polish = fill_polish(g_polish, kBufBytes);
+    const uint32_t polish_upper = static_cast<uint32_t>(to_upper(g_polish, polish, g_polish_upper, kOut));
+    run_bytes("polish unicode::caseless_equal D144 (vs upper)", g_polish, polish,
+              [polish_upper](const char* s, uint32_t n) {
+                  return int64_t(caseless_equal(s, n, g_polish_upper, polish_upper));
+              });
+    run_bytes("polish unicode::caseless_equal_nf D145 (vs upper)", g_polish, polish,
+              [polish_upper](const char* s, uint32_t n) {
+                  return int64_t(caseless_equal_nf(s, n, g_polish_upper, polish_upper, Caseless::kCanonical));
+              });
+    run_bytes("polish unicode::caseless_equal_nf D146 (vs upper)", g_polish, polish,
+              [polish_upper](const char* s, uint32_t n) {
+                  return int64_t(caseless_equal_nf(s, n, g_polish_upper, polish_upper, Caseless::kCompatibility));
               });
     return 0;
 }
