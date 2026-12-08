@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 #include "bolt/kernels/bolt_float_chars.h"
 #include "bolt/kernels/bolt_utf8_cp.h"
@@ -278,7 +279,8 @@ inline int64_t emit_float(FormatOut* o, const FormatSpec& s, const FormatArg& a)
     char raw[kFormatMaxWidth + 400];
     int n = 0;
     if (v != v) { n = 3; std::memcpy(raw, "NaN", 3); }
-    else if (v == 1.0 / 0.0 || v == -1.0 / 0.0) {
+    // numeric_limits, not 1.0 / 0.0: MSVC rejects a constant division by zero (C2124).
+    else if (v == std::numeric_limits<double>::infinity() || v == -std::numeric_limits<double>::infinity()) {
         n = v > 0 ? 8 : 9;
         std::memcpy(raw, v > 0 ? "Infinity" : "-Infinity", static_cast<size_t>(n));
     } else if (s.conv == 'f') {

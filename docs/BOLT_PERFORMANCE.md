@@ -799,13 +799,14 @@ Sources: `benchmarks/bench_1brc.cpp`,
 Single thread, 1 MiB inputs unless noted, Release Clang, Apple M-series.
 Benches: `bench_unicode_{props,segment,normalize,case}`, `bench_text_tokenize`.
 
-Status, 2026-12-08: the ASCII table is **one same-host run**, the G2CHK-1363
+Status, 2026-12-08: both tables are **one same-host run**, the G2CHK-1363
 review run under `with-lock bench` at bolt `ad5bfd3` (Release, Apple clang).
-Where that run reported a row only as "matches the recorded number within
-noise", the recorded number is kept and its column says so. The non-ASCII
-table is still collected from the measurements recorded when each kernel
-landed (commit named per row); several were taken on a loaded host, so read
-ratios, not absolutes.
+The library and bench sources are unchanged from `ad5bfd3` to the branch head
+(later commits touch tests, CI and docs only), so it is a run of the head's
+kernels. Where that run reported an ASCII row only as "matches the recorded
+number within noise", the recorded number is kept and its column says so. A
+second review run at `e220617` agreed within about 10% (tokenizer mixed: 5.35
+and 11.64 ns/B against 5.91 and 12.23 below), so read ratios, not absolutes.
 
 ### ASCII path against today's ASCII-only kernels
 
@@ -844,32 +845,66 @@ until fixed or accepted by the owner there:
 
 ### Non-ASCII throughput
 
-| Kernel | Input | Throughput | Reference | Source |
-|---|---|---|---|---|
-| `utf8_valid` | multi-byte mixed | 404 MB/s | `encx::utf8_valid` 535 MB/s | 4ecb21c (1350) |
-| `segment_boundaries` | mixed scripts | 1.7-2.2 ns/B | - | f8b1c7b (1359) |
-| `nf_normalize` NFC | already-NFC non-ASCII (fast-path scan) | 0.56-0.72 GB/s | - | d78ba7a (1360) |
-| `nf_normalize` NFC | Polish, one decomposed char first | 0.70 GB/s | - | 130c22f (1360) |
-| `nf_normalize` | slow path (decompose/reorder/compose) | 95-215 MB/s | - | 130c22f (1360) |
-| `to_upper` full | mixed scripts | 668-688 MB/s | `utf8_case_map` 874-882 MB/s | c8a86f9 (1361) |
-| `to_lower` full | mixed scripts | 476-534 MB/s | `utf8_case_map` 874-882 MB/s | c8a86f9 (1361) |
-| `caseless_equal_nf` D145 / D146 | Polish | 111-114 / 110-111 MB/s | - | d99b01a (1361) |
-| tokenizer, general path | 96 B rows | ~3.8 ns/B | - | contract §10 note (1351) |
+Same run as the ASCII table. "mixed" is each bench's own mixed-script buffer
+(for `bench_unicode_case`: German, Polish, Greek, Cyrillic, CJK, Deseret and
+ASCII words); "Polish" is Polish prose.
 
-On mixed text the full mappings and Final_Sigma context run about 20-45%
-below the DuckDB-derived `utf8_case_map` (c8a86f9). After G2CHK-1362 moved
-`utf8_case_map` itself onto the core, its mixed non-ASCII upper runs about
-10-15% slower than before and ASCII is unchanged at 1.1-1.19 GB/s (8e711ed).
+| Kernel | Input | Throughput | Reference | Ratio |
+|---|---|---|---|---|
+| `utf8_valid` | mixed | 390 MB/s | `encx::utf8_valid` 555 MB/s | 0.70x |
+| `utf8_decode` loop | mixed | 426 MB/s | `utf8_cp_decode` 452 MB/s | 0.94x |
+| `segment_boundaries` grapheme | mixed | 1.71 ns/B (stream256: 2.08) | - | - |
+| `segment_boundaries` word | mixed | 2.50 ns/B (stream256: 2.40) | - | - |
+| `segment_boundaries` sentence | mixed | 1.37 ns/B (stream256: 1.36) | - | - |
+| `grapheme_count` | mixed | 1.77 ns/B | - | - |
+| `nf_normalize` NFC / NFKC | Polish, already NFC (fast-path scan) | 637 / 678 MB/s | - | - |
+| `nf_normalize` NFC | Polish, one decomposed char first | 698 MB/s | - | - |
+| `nf_normalize` NFD | Polish, already NFD (fast-path scan) | 591 MB/s | - | - |
+| `nf_normalize` NFC | Hangul syllables (fast-path scan) | 605 MB/s | - | - |
+| `nf_normalize` NFC | compatibility chars (fast-path scan) | 531 MB/s | - | - |
+| `nf_normalize` NFD | Polish precomposed / Hangul / Vietnamese-Greek | 190 / 194 / 176 MB/s | - | - |
+| `nf_normalize` NFC | Polish decomposed / Vietnamese-Greek | 183 / 100 MB/s | - | - |
+| `nf_normalize` NFKC / NFKD | compatibility chars | 188 / 211 MB/s | - | - |
+| `to_upper` full / simple | mixed | 644 / 628 MB/s | `utf8_case_map` upper 853 MB/s | 0.75x |
+| `to_lower` full (Final_Sigma) | mixed | 522 MB/s | `utf8_case_map_python` lower 863 MB/s | 0.60x |
+| `case_fold` full / simple Turkic | mixed | 647 / 657 MB/s | - | - |
+| `to_title` full / simple | mixed | 215 / 231 MB/s | `to_upper` full 644 MB/s | 0.33x |
+| `caseless_equal` (D144) | mixed / Polish | 582 / 701 MB/s | - | - |
+| `caseless_equal_nf` D145 | mixed / Polish | 130 / 123 MB/s | - | - |
+| `caseless_equal_nf` D146 | mixed / Polish | 129 / 118 MB/s | - | - |
+| `utf8_case_map` (DuckDB profile) upper | mixed | 853 MB/s | - | - |
+| `utf8_case_map_python` upper / lower | mixed | 1000 / 863 MB/s | - | - |
+| tokenizer, default (full fold), 96 B rows | mixed | 169 MB/s, 5.91 ns/B | `words_add_bytes` (rule 0) 810 MB/s | 0.21x (different semantics) |
+| tokenizer, NFC + strip_diacritics, 96 B rows | mixed | 82 MB/s, 12.23 ns/B | - | - |
+
+On mixed text the full mappings and Final_Sigma context run about 25-40%
+below the core-backed DuckDB-profile `utf8_case_map`, which maps one code
+point to one with no context. `to_title` full runs at about a third of
+`to_upper`: it segments words (D139) as it maps. After G2CHK-1362 moved
+`utf8_case_map` itself onto the core, its mixed non-ASCII upper ran about
+10-15% slower than before, with ASCII unchanged at 1.1-1.19 GB/s (8e711ed).
 
 ### Sanitizer and fuzz gates
 
 CI job `unicode-hardening` runs `ctest -L unicode` under ASan + UBSan
 (Debug with -O1, recover off) and 60 s per libFuzzer target (`ctest -L
 fuzz`, `-DBOLT_BUILD_FUZZERS=ON`). The job runs on pull requests and on
-main; until it has a green run, the local results on G2CHK-1363 are the only
-record. Those are local macOS runs (Apple clang ASan + UBSan, Homebrew clang
-libFuzzer). MSVC `ctest -L unicode` has not been run (no Windows host): the
-lander runs it or records an owner waiver on G2CHK-1363.
+main. Its first green run is GitHub Actions run 47967297051 (PR #6, bolt
+`e220617`); local macOS runs (Apple clang ASan + UBSan, Homebrew clang
+libFuzzer) are recorded on G2CHK-1363.
+
+MSVC: the `windows-msvc` job of that run (job 147144207975) built and failed
+on MSVC breaks that are already on main, outside bolt::unicode:
+`__builtin_add_overflow` in `bolt_groupby_fold.inc:185`, `__int128` in
+`bolt_frame_bounds.h:46` and several tests, and C2124 (a constant `1.0 / 0.0`)
+in `bolt_text_fn.h:281`. bolt_unicode and the unicode test executables
+compiled, except `test_bolt_text_spark` (labelled `unicode`) and
+`bench_unicode_case`, which include `bolt_text_fn.h`. G2CHK-1363 fixes the
+C2124 and adds two Windows-only steps to the job, which build
+`bolt_unicode_tests` and run `ctest -L unicode` even when the full MSVC build
+fails. Until one of those runs is green, `ctest -L unicode` on MSVC
+(contract §12) is still owed: the lander holds G2CHK-1363 until it is green,
+or until the owner records a waiver on the ticket.
 
 ---
 

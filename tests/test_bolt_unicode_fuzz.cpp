@@ -92,6 +92,16 @@ TEST(UnicodeFuzz, Tokenize) {
          [](const std::string& s, uint64_t k, Rng*) { return check_tokenize(s, k); });
 }
 
+TEST(UnicodeFuzz, Kernels) {
+    fuzz("kernels", 0x77, iters(3000), 512, [](const std::string& s, uint64_t, Rng*) { return check_kernels(s); });
+}
+
+// Every scalar value, not sampled: the helpers are O(1) each.
+TEST(UnicodeFuzz, PerCodePointHelpers) {
+    const std::string err = check_codepoints(0, ::bolt::unicode::kLastCodePoint);
+    EXPECT_TRUE(err.empty()) << err;
+}
+
 // Fixed long inputs: lookahead and runs spanning many kTokenizeChunkBytes chunks.
 std::vector<std::string> long_inputs() {
     std::vector<std::string> v;

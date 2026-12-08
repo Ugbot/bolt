@@ -64,6 +64,17 @@ jobs:
       - name: Test
         run: ctest --preset ${{ matrix.preset }} --parallel 2 --timeout 600
 
+      # G2CHK-1363 (contract §12): an MSVC `ctest -L unicode` is recorded even
+      # while unrelated targets still break the full MSVC build above, so these
+      # run whenever the job was not cancelled.
+      - name: Build unicode tests (MSVC)
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: cmake --build --preset ${{ matrix.preset }} --parallel 4 --target bolt_unicode_tests
+
+      - name: ctest -L unicode (MSVC)
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: ctest --preset ${{ matrix.preset }} -L unicode --output-on-failure --parallel 2 --timeout 1500
+
       - name: Perf gate (Linux Clang)
         if: matrix.label == 'linux-clang'
         run: python3 ci/perf_check.py --build-dir build/${{ matrix.preset }}

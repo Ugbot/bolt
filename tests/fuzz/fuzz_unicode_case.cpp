@@ -1,4 +1,5 @@
-// fuzz_unicode_case.cpp — libFuzzer target (G2CHK-1363): to_upper/to_lower/to_title/case_fold, caseless_equal, caseless_equal_nf.
+// fuzz_unicode_case.cpp — libFuzzer target (G2CHK-1363): to_upper/to_lower/to_title/case_fold, caseless_equal, caseless_equal_nf,
+// and the core-backed kernels utf8_case_map / utf8_case_map_python.
 //
 // Built only with -DBOLT_BUILD_FUZZERS=ON on Clang (tests/CMakeLists.txt).
 // The first 8 bytes are the knob (chunk partitions / option choices), the
@@ -23,7 +24,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     if (k) std::memcpy(&knob, data, k);
     const std::string s(reinterpret_cast<const char*>(data) + k, size - k);
     Rng r{knob};
-    const std::string err = check_case(s, gen_other(&r, s));
+    std::string err = check_case(s, gen_other(&r, s));
+    if (err.empty()) err = check_kernels(s);
     if (!err.empty()) {
         std::fprintf(stderr, "fuzz_unicode_case: %s\n", err.c_str());
         std::abort();

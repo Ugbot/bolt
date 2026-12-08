@@ -23,7 +23,12 @@
 //   output is always well-formed, kCopy output is well-formed iff the input is;
 // - cross-API agreement: grapheme_next / grapheme_count vs
 //   segment_boundaries, caseless_equal vs caseless_equal_nf(kDefault), the
-//   tokenizer's ASCII path vs its general path.
+//   tokenizer's ASCII path vs its general path, every token vs ref_token
+//   (an independent source cut / strip / fold / NF / truncate pipeline);
+// - core-backed kernels: utf8_case_map (DuckDB profile) and
+//   utf8_case_map_python (pystr) bounds and determinism;
+// - per-code-point helpers with caller buffers (check_codepoints): every
+//   scalar, exact-limit arrays with guard words.
 //
 // Test code: std::string / std::vector are allowed here (bolt CLAUDE.md
 // applies the kernel subset to library code only).
@@ -39,6 +44,8 @@
 #include <vector>
 
 #include "bolt/kernels/bolt_text_tokenize.h"
+#include "bolt/kernels/bolt_utf8_cp.h"
+#include "bolt/kernels/bolt_utf8_pycase.h"
 #include "bolt/unicode/bolt_unicode.h"
 
 namespace bolt_ufz {
@@ -566,16 +573,110 @@ inline tx::TokenizerOptions pick_options(Rng* r) {
     return o;
 }
 
+// Reference token for the word segment src under o, built from the core's
+// public entry points (segment_boundaries, nf_normalize, case_fold) rather
+// than tokenize_detail, so the tokenizer's source cut, Mn strip, fold/NF order
+// and code-point truncation are checked independently (bolt_text_tokenize.h
+// header, steps 1-5). The source cut is the longest grapheme-boundary prefix of
+// at most S = kTokenSrcFactor * max_token_bytes bytes (contract §12, 1351: a
+// 300-mark grapheme is cut at a grapheme boundary); when the first grapheme is
+// longer than S, the longest code-point-boundary prefix. *ok is false when a
+// core call failed (the tokenizer drops the token then).
+struct RefTok {
+    std::string text;
+    uint8_t trunc;
+};
+
+inline std::string ref_utf8_replaced(const char* p, uint32_t n) {
+    std::string o;
+    for (uint32_t i = 0; i < n;) {
+        const uc::Decoded d = uc::utf8_decode(p, n, i);
+        if (d.ok) o.append(p + i, d.len);
+        else o += "\xEF\xBF\xBD";
+        i += d.len;
+    }
+    return o;
+}
+
+inline uint32_t ref_cp_prefix(const std::string& t, uint32_t lim) {
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < u32(t);) {
+        const uc::Decoded d = uc::utf8_decode(t.data(), u32(t), i);
+        if (i + d.len > lim) break;
+        i += d.len;
+        k = i;
+    }
+    return k;
+}
+
+inline std::string ref_token(const std::string& src, const tx::TokenizerOptions& o, RefTok* out) {
+    const uint32_t n = u32(src);
+    const uint32_t S = uc::kTokenSrcFactor * o.max_token_bytes;
+    uint32_t cut = n;
+    if (n > S) {
+        std::vector<uint32_t> gb(size_t(n) + 1);
+        const uint32_t m = uc::segment_boundaries(uc::BreakKind::kGrapheme, nullptr, src.data(), n, gb.data(), n + 1);
+        UFZ_REQUIRE(m >= 1 && gb[m - 1] == n, "grapheme boundaries of a token source do not end at %u", n);
+        cut = 0;
+        for (uint32_t i = 0; i < m && gb[i] <= S; ++i) cut = gb[i];
+        if (cut == 0) {
+            for (uint32_t i = 0; i < n;) {
+                const uc::Decoded d = uc::utf8_decode(src.data(), n, i);
+                if (i + d.len > S) break;
+                i += d.len;
+                cut = i;
+            }
+        }
+        UFZ_REQUIRE(cut >= 1 && cut <= S, "reference source cut %u outside [1,%u]", cut, S);
+    }
+    std::string t = ref_utf8_replaced(src.data(), cut);
+    const bool nf = tx::tokenize_detail::needs_nf(o);
+    const bool compat = o.norm == tx::TokenNorm::kNFKC;
+    auto norm = [&](uc::NormForm f) -> std::string {
+        std::vector<char> b(uc::nf_bound(f, u32(t)) + 1);
+        const int64_t w = uc::nf_normalize(f, t.data(), u32(t), b.data(), uint32_t(b.size()));
+        UFZ_REQUIRE(w >= 0, "reference nf_normalize(%d) failed: %lld", int(f), (long long)w);
+        t.assign(b.data(), size_t(w));
+        return "";
+    };
+    if (nf) {
+        UFZ_CHAIN(norm(compat ? uc::NormForm::kNFKD : uc::NormForm::kNFD));
+        if (o.strip_diacritics) {
+            std::string kept;
+            for (uint32_t i = 0; i < u32(t);) {
+                const uc::Decoded d = uc::utf8_decode(t.data(), u32(t), i);
+                if (uc::general_category(d.cp) != uc::GeneralCategory::Mn) kept.append(t, i, d.len);
+                i += d.len;
+            }
+            t.swap(kept);
+        }
+    }
+    if (o.fold != tx::TokenFold::kNone) {
+        std::vector<char> b(uc::case_bound(u32(t)) + 1);
+        const int64_t w =
+            uc::case_fold(t.data(), u32(t), b.data(), uint32_t(b.size()),
+                          o.fold == tx::TokenFold::kFull ? uc::CaseFolding::kFull : uc::CaseFolding::kSimple);
+        UFZ_REQUIRE(w >= 0, "reference case_fold failed: %lld", (long long)w);
+        t.assign(b.data(), size_t(w));
+    }
+    if (nf) UFZ_CHAIN(norm(compat ? uc::NormForm::kNFKC : uc::NormForm::kNFC));
+    const uint32_t k = ref_cp_prefix(t, o.max_token_bytes);
+    out->trunc = (cut < n || k < u32(t)) ? 1 : 0;
+    out->text = t.substr(0, k);
+    return "";
+}
+
 inline std::string check_tokenize(const std::string& s, uint64_t knob) {
     Rng r{knob};
-    // Completeness: every word segment (search tailoring v1, rule 1) yields
-    // exactly one token with that source range, so no word is dropped. The
-    // word predicate needs a code point in {L*, N*, Pc}, which no fold or NF
-    // form removes, so without the Mn strip the output is never empty. Two
-    // drops are legitimate: a first code point wider than max_token_bytes,
-    // possible only when max_token_bytes < 4 (bolt_text_tokenize.h header),
-    // and a strip that empties the token, e.g. U+FF9F (Lm, WB Extend) alone,
-    // whose NFKC is U+309A (Mn) (libFuzzer reproducer, 2026-12-08).
+    // Completeness and content: every word segment (search tailoring v1, rule
+    // 1) yields exactly one token with that source range whose bytes and
+    // truncated flag equal ref_token's, unless ref_token's output is empty.
+    // That happens only when the first code point after steps 1-4 is wider
+    // than max_token_bytes (needs max_token_bytes < 4, bolt_text_tokenize.h
+    // header), or under strip when nothing survives the Mn strip, e.g. U+FF9F
+    // (Lm, WB Extend) alone, whose NFKD is U+309A (Mn) (libFuzzer reproducer,
+    // 2026-12-08). A strip-path bug that drops a word still holding letters
+    // ("Łódź" under norm + strip) fails here.
     std::vector<std::pair<uint32_t, uint32_t>> words;
     {
         const uint32_t len = u32(s);
@@ -600,16 +701,26 @@ inline std::string check_tokenize(const std::string& s, uint64_t knob) {
         }
         size_t ti = 0;
         for (size_t wi = 0; wi < words.size(); ++wi) {
-            if (ti < a.size() && a[ti].b == words[wi].first && a[ti].e == words[wi].second) {
-                ++ti;
+            const uint32_t wb = words[wi].first, we = words[wi].second;
+            RefTok ref{};
+            UFZ_CHAIN(ref_token(s.substr(wb, we - wb), o, &ref));
+            if (ref.text.empty()) {
+                UFZ_REQUIRE(o.max_token_bytes < 4u || o.strip_diacritics != 0,
+                            "reference token of [%u,%u) is empty without strip and max %u", wb, we,
+                            o.max_token_bytes);
+                UFZ_REQUIRE(ti >= a.size() || a[ti].b != wb, "token emitted for [%u,%u) whose reference is empty",
+                            wb, we);
                 continue;
             }
-            UFZ_REQUIRE(o.max_token_bytes < 4u || o.strip_diacritics != 0,
-                        "word segment [%u,%u) has no token (round %d, max %u)", words[wi].first, words[wi].second,
-                        round, o.max_token_bytes);
+            UFZ_REQUIRE(ti < a.size() && a[ti].b == wb && a[ti].e == we,
+                        "word segment [%u,%u) has no token (round %d, max %u, strip %u)", wb, we, round,
+                        o.max_token_bytes, unsigned(o.strip_diacritics));
+            UFZ_REQUIRE(a[ti].text == ref.text, "token [%u,%u) is %zu B, reference %zu B (round %d)", wb, we,
+                        a[ti].text.size(), ref.text.size(), round);
+            UFZ_REQUIRE(a[ti].trunc == ref.trunc, "token [%u,%u) truncated=%u, reference %u (round %d)", wb, we,
+                        unsigned(a[ti].trunc), unsigned(ref.trunc), round);
+            ++ti;
         }
-        UFZ_REQUIRE(ti == a.size(), "token %zu source [%u,%u) is not a word segment (round %d)", ti,
-                    ti < a.size() ? a[ti].b : 0u, ti < a.size() ? a[ti].e : 0u, round);
         for (const Tok& t : a) {
             const std::string src = s.substr(t.b, t.e - t.b);
             UFZ_REQUIRE(tx::token_segment_is_word(src.data(), u32(src)), "token source [%u,%u) is not a word", t.b, t.e);
@@ -632,6 +743,123 @@ inline std::string check_tokenize(const std::string& s, uint64_t knob) {
     return "";
 }
 
+// ---------------------------------------------------------------------------
+// Core-backed kernels outside include/bolt/unicode: utf8_case_map (DuckDB
+// case profile, G2CHK-1362) and utf8_case_map_python (pystr, G2CHK-1370).
+// Exact bound + guard bytes, measure == write, determinism, ASCII bytes map
+// as ASCII, and well-formed input gives well-formed output. Their semantics
+// are pinned by the exhaustive and oracle tests (test_bolt_utf8_case_profile,
+// test_bolt_utf8_pycase); this adds arbitrary bytes under the sanitizers.
+
+inline std::string check_kernels(const std::string& s) {
+    namespace u8 = ::bolt::kernels::utf8;
+    const uint32_t len = u32(s);
+    const bool valid = uc::utf8_valid(s.data(), len);
+    for (int up = 0; up < 2; ++up) {
+        for (int py = 0; py < 2; ++py) {
+            const uint32_t bound = py ? u8::utf8_pycase_bound(len) : u8::utf8_case_map_bound(len);
+            auto run = [&](char* d) {
+                return py ? u8::utf8_case_map_python(s.data(), len, up != 0, d)
+                          : u8::utf8_case_map(s.data(), len, up != 0, d);
+            };
+            std::vector<char> b1(size_t(bound) + kGuard, kGuardByte), b2(size_t(bound) + kGuard, kGuardByte);
+            const uint32_t m = run(nullptr);
+            const uint32_t w1 = run(b1.data());
+            const uint32_t w2 = run(b2.data());
+            UFZ_REQUIRE(m == w1 && w1 == w2 && w1 <= bound, "%s(%s): measure %u, writes %u/%u, bound %u",
+                        py ? "utf8_case_map_python" : "utf8_case_map", up ? "upper" : "lower", m, w1, w2, bound);
+            UFZ_REQUIRE(std::memcmp(b1.data(), b2.data(), w1) == 0, "case map not deterministic");
+            for (uint32_t g = 0; g < kGuard; ++g) UFZ_REQUIRE(b1[bound + g] == kGuardByte, "case map wrote past bound");
+            if (valid) UFZ_REQUIRE(uc::utf8_valid(b1.data(), w1), "case map of valid input is ill-formed");
+            if (uc::utf8_is_ascii(s.data(), len)) {
+                UFZ_REQUIRE(w1 == len, "ASCII case map changed the length");
+                for (uint32_t i = 0; i < len; ++i) {
+                    const uint8_t c = static_cast<uint8_t>(s[i]);
+                    const bool hit = up ? (c >= 'a' && c <= 'z') : (c >= 'A' && c <= 'Z');
+                    UFZ_REQUIRE(static_cast<uint8_t>(b1[i]) == (hit ? (c ^ 0x20u) : c), "ASCII byte %u mismapped", i);
+                }
+            }
+        }
+    }
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// Per-code-point helpers with caller buffers (bolt_unicode_props.h), over
+// every scalar in [lo, hi]: each writes into an array of exactly its limit
+// followed by guard words, returns a count within the generated kLongest*
+// maximum, and emits only code points <= kLastCodePoint. script_extensions is
+// in strictly increasing Script order; compose_pair results have a canonical
+// decomposition. script_extensions with cap < kScriptExtCap is a debug-assert
+// precondition, so caps 0 and 1 are exercised in NDEBUG builds only (the
+// release contract: never more than cap entries).
+
+inline std::string check_codepoints(uint32_t lo, uint32_t hi) {
+    constexpr uint32_t kG = 4;
+    uint32_t out[uc::kNfDecompCp + kG];
+    uc::Script scx[uc::kScriptExtCap + kG];
+    auto arm = [&](uint32_t n) {
+        for (uint32_t g = 0; g < kG; ++g) out[n + g] = uint32_t(kGuardWord);
+    };
+    auto intact = [&](uint32_t n) {
+        for (uint32_t g = 0; g < kG; ++g)
+            if (out[n + g] != uint32_t(kGuardWord)) return false;
+        return true;
+    };
+    const uint32_t kMarks[5] = {0x0301, 0x0308, 0x0327, 0x1161, 0x11A8};
+    for (uint32_t cp = lo; cp <= hi && cp <= uc::kLastCodePoint; ++cp) {
+        using Fn = uint32_t (*)(uint32_t, uint32_t*) noexcept;
+        const Fn fns[5] = {&uc::full_upper, &uc::full_lower, &uc::full_title, &uc::full_fold, &uc::fold_turkic_full};
+        for (int f = 0; f < 5; ++f) {
+            arm(uc::kCaseFullCp);
+            const uint32_t n = fns[f](cp, out);
+            UFZ_REQUIRE(n >= 1 && n <= uc::kLongestCaseMappingCp, "U+%04X case fn %d count %u", cp, f, n);
+            UFZ_REQUIRE(intact(uc::kCaseFullCp), "U+%04X case fn %d wrote past kCaseFullCp", cp, f);
+            for (uint32_t i = 0; i < n; ++i) UFZ_REQUIRE(out[i] <= uc::kLastCodePoint, "U+%04X case fn %d", cp, f);
+        }
+        UFZ_REQUIRE(uc::fold_turkic_simple(cp) <= uc::kLastCodePoint, "U+%04X fold_turkic_simple", cp);
+        for (int compat = 0; compat < 2; ++compat) {
+            arm(uc::kNfDecompCp);
+            const uint32_t n = uc::decompose(cp, compat != 0, out);
+            UFZ_REQUIRE(n <= uc::kLongestDecompositionCp && intact(uc::kNfDecompCp),
+                        "U+%04X decompose(compat=%d) count %u or wrote past kNfDecompCp", cp, compat, n);
+            for (uint32_t i = 0; i < n; ++i) UFZ_REQUIRE(out[i] <= uc::kLastCodePoint, "U+%04X decompose", cp);
+        }
+        for (uint32_t g = 0; g < kG; ++g) scx[uc::kScriptExtCap + g] = static_cast<uc::Script>(0xA5);
+        const uint32_t n = uc::script_extensions(cp, scx, uc::kScriptExtCap);
+        UFZ_REQUIRE(n >= 1 && n <= uc::kLongestScriptExtensions, "U+%04X script_extensions count %u", cp, n);
+        for (uint32_t g = 0; g < kG; ++g)
+            UFZ_REQUIRE(static_cast<uint8_t>(scx[uc::kScriptExtCap + g]) == 0xA5, "U+%04X scx wrote past cap", cp);
+        for (uint32_t i = 0; i < n; ++i) {
+            UFZ_REQUIRE(static_cast<uint32_t>(scx[i]) < uc::kScriptCount, "U+%04X scx[%u] out of range", cp, i);
+            UFZ_REQUIRE(i == 0 || scx[i - 1] < scx[i], "U+%04X scx not strictly increasing", cp);
+        }
+#ifdef NDEBUG
+        {
+            uc::Script one[1 + kG];
+            for (uint32_t g = 0; g < 1 + kG; ++g) one[g] = static_cast<uc::Script>(0xA5);
+            UFZ_REQUIRE(uc::script_extensions(cp, one, 0) == 0 && static_cast<uint8_t>(one[0]) == 0xA5,
+                        "U+%04X script_extensions cap 0 wrote", cp);
+            UFZ_REQUIRE(uc::script_extensions(cp, one, 1) == 1 && one[0] == scx[0] &&
+                            static_cast<uint8_t>(one[1]) == 0xA5,
+                        "U+%04X script_extensions cap 1", cp);
+        }
+#endif
+        for (uint32_t m : kMarks) {
+            for (int order = 0; order < 2; ++order) {
+                const uint32_t a = order ? m : cp, b = order ? cp : m;
+                const uint32_t c = uc::compose_pair(a, b);
+                if (c == uc::kNoComposite) continue;
+                UFZ_REQUIRE(c <= uc::kLastCodePoint, "compose_pair(U+%04X, U+%04X) = %X", a, b, c);
+                arm(uc::kNfDecompCp);
+                UFZ_REQUIRE(uc::decompose(c, false, out) >= 2, "compose_pair(U+%04X, U+%04X) = U+%04X has no "
+                            "canonical decomposition", a, b, c);
+            }
+        }
+    }
+    return "";
+}
+
 // Everything, for one input. other: a second string for the binary predicates.
 inline std::string check_all(const std::string& s, const std::string& other, uint64_t knob) {
     UFZ_CHAIN(check_utf8(s));
@@ -639,6 +867,7 @@ inline std::string check_all(const std::string& s, const std::string& other, uin
     UFZ_CHAIN(check_normalize(s, knob));
     UFZ_CHAIN(check_case(s, other));
     UFZ_CHAIN(check_tokenize(s, knob));
+    UFZ_CHAIN(check_kernels(s));
     return "";
 }
 
