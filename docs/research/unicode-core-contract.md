@@ -924,9 +924,17 @@ tokenizer, NFKC_Casefold and word-rule versions returned this contract and the B
   the 1,182 NFKC_CF-stable lines, 100%; the ticket's examples; ASCII byte-identity with rule 1; a
   reference model; window-size invariance 1..256; forced unit cuts), plus `check_nfkc_casefold`
   and `check_tokenize_v2` in `tests/fuzz/unicode_fuzz_checks.h` (seeded GTest and libFuzzer).
-- Bench (`bench_text_tokenize`, Release, Apple M-series, 96 B rows, 1 thread, shared host):
-  mixed Polish/German/Greek/CJK rows 14.2 ns/B under rule 2 against 6.0 ns/B under rule 1 (the
-  same as rule 1 with NFC + strip); ASCII rows take the shared ASCII path (2.2 vs 2.3 ns/B);
-  the forced general path on ASCII is 8.5 vs 5.9 ns/B.
+- Bench (`bench_text_tokenize`, Release, Apple M-series, 96 B rows, 1 thread, shared host, two
+  runs): mixed Polish/German/Greek/CJK rows 12.1-14.2 ns/B under rule 2 against 5.8-6.0 ns/B under
+  rule 1, about the cost of rule 1 with NFC + strip_diacritics (12.4-14.4 ns/B). ASCII rows take
+  the shared ASCII path (2.0 ns/B under both). The forced general path on ASCII is 7.9-8.5 against
+  5.9 ns/B.
 - Known effects of rule 2: see the `bolt_text_tokenize.h` header. NFKC_CF removes no Mn, so
   "kradzież" does not match "kradziez"; diacritic folding would be a later rule.
+- CI (bolt PR #7, CI only; run 48027883106): `windows-msvc` built `bolt_unicode_tests` and ran
+  `ctest -L unicode` green, 14 of 14 including `test_bolt_text_tokenize_v2`. As on main, the full
+  MSVC build still fails outside bolt::unicode. `unicode-asan-ubsan-fuzz` (ASan + UBSan ctest and
+  60 s per libFuzzer target) passed. `linux-clang` built and passed every test; only the perf gate
+  failed, as it already does on main (run 47980236131). `macos-clang` failed only
+  `BoltHttpClient.StreamDeadlineIsRenewedByProgressButBoundsAStall`, a timing test of the HTTP
+  client that this change does not touch.
