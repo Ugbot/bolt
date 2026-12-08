@@ -899,12 +899,15 @@ on MSVC breaks that are already on main, outside bolt::unicode:
 `bolt_frame_bounds.h:46` and several tests, and C2124 (a constant `1.0 / 0.0`)
 in `bolt_text_fn.h:281`. bolt_unicode and the unicode test executables
 compiled, except `test_bolt_text_spark` (labelled `unicode`) and
-`bench_unicode_case`, which include `bolt_text_fn.h`. G2CHK-1363 fixes the
-C2124 and adds two Windows-only steps to the job, which build
+`bench_unicode_case`, which include `bolt_text_fn.h`. G2CHK-1363 fixes that
+C2124 and adds two Windows-only steps to the job that build
 `bolt_unicode_tests` and run `ctest -L unicode` even when the full MSVC build
-fails. Until one of those runs is green, `ctest -L unicode` on MSVC
-(contract §12) is still owed: the lander holds G2CHK-1363 until it is green,
-or until the owner records a waiver on the ticket.
+fails. Their first run (run 47971492413, bolt `d5eebb5`) passed 10 of 13:
+`test_bolt_text_spark` still hit C2124 in its own test file, and
+`bolt_unicode_gen_selftest` wrote CRLF in a temporary copy (Python
+`write_text` on Windows). Both are fixed in the commit after it. Until a
+green MSVC `ctest -L unicode` is recorded (contract §12), the lander holds
+G2CHK-1363, or the owner records a waiver on the ticket.
 
 ---
 
