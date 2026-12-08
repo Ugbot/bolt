@@ -103,15 +103,24 @@ std::vector<std::string> texts(const std::vector<Tok>& v) {
     return r;
 }
 
-std::vector<std::string> toks(const std::string& s, TokenizerOptions o = TokenizerOptions{}) {
+TokenizerOptions v1o();
+
+std::vector<std::string> toks(const std::string& s, TokenizerOptions o = v1o()) {
     const std::vector<Tok> a = run(s, o, false);
     const std::vector<Tok> g = run(s, o, true);
     EXPECT_EQ(a, g) << "ASCII path and general path differ";
     return texts(a);
 }
 
-TokenizerOptions opts(TokenFold f, TokenNorm n = TokenNorm::kNone, bool strip = false, uint32_t max = 255) {
+// This file tests word rule 1; word rule 2 (the default) is test_bolt_text_tokenize_v2.cpp.
+TokenizerOptions v1o() {
     TokenizerOptions o;
+    o.word_rule = kWordRuleVersionV1;
+    return o;
+}
+
+TokenizerOptions opts(TokenFold f, TokenNorm n = TokenNorm::kNone, bool strip = false, uint32_t max = 255) {
+    TokenizerOptions o = v1o();
     o.fold = f;
     o.norm = n;
     o.strip_diacritics = strip ? 1 : 0;
@@ -340,13 +349,23 @@ std::vector<Tok> reference(const std::string& s, const TokenizerOptions& o) {
 TEST(TextTokenize, RuleConstants) {
     EXPECT_EQ(kWordRuleVersionAsciiV0, 0u);
     EXPECT_STREQ(kWordRuleNameAsciiV0, "ascii-word-v0");
-    EXPECT_EQ(kWordRuleVersion, 1u);
-    EXPECT_STREQ(kWordRuleName, "uax29-16.0.0-search-v1");
-    EXPECT_EQ(kSearchWordTailoringV1.version, kWordRuleVersion);
+    EXPECT_EQ(kWordRuleVersionV1, 1u);
+    EXPECT_STREQ(kWordRuleNameV1, "uax29-16.0.0-search-v1");
+    EXPECT_EQ(kWordRuleVersionV2, 2u);
+    EXPECT_STREQ(kWordRuleNameV2, "uax29-16.0.0-nfkccf-v2");
+    // New indexes default to rule 2 (owner decision 2026-12-08).
+    EXPECT_EQ(kWordRuleVersion, kWordRuleVersionV2);
+    EXPECT_STREQ(kWordRuleName, kWordRuleNameV2);
+    EXPECT_STREQ(word_rule_name(1), kWordRuleNameV1);
+    EXPECT_STREQ(word_rule_name(2), kWordRuleNameV2);
+    EXPECT_EQ(word_rule_name(0), nullptr);   // rule 0 is the legacy ASCII kernels, not this tokenizer
+    EXPECT_EQ(word_rule_name(3), nullptr);
+    EXPECT_EQ(kSearchWordTailoringV1.version, kWordRuleVersionV1);
     EXPECT_EQ(kSearchWordTailoringV1.wb_as_other,
               uc::wb_bit(uc::WordBreak::MidLetter) | uc::wb_bit(uc::WordBreak::MidNum) |
                   uc::wb_bit(uc::WordBreak::MidNumLet) | uc::wb_bit(uc::WordBreak::Single_Quote));
     const TokenizerOptions d;
+    EXPECT_EQ(d.word_rule, kWordRuleVersion);
     EXPECT_EQ(d.fold, TokenFold::kFull);
     EXPECT_EQ(d.norm, TokenNorm::kNone);
     EXPECT_EQ(d.strip_diacritics, 0);
@@ -355,10 +374,10 @@ TEST(TextTokenize, RuleConstants) {
 
 TEST(TextTokenize, ScratchBoundFormula) {
     // Contract §10: default options at kBloomWordMaxBytes: S = 256, H = 768, bound 1,536.
-    constexpr TokenizerOptions kBloom{TokenFold::kFull, TokenNorm::kNone, 0, kBloomWordMaxBytes};
+    constexpr TokenizerOptions kBloom{TokenFold::kFull, TokenNorm::kNone, 0, kBloomWordMaxBytes, kWordRuleVersionV1};
     static_assert(token_scratch_bound(kBloom) == 1536u, "contract §10 figure");
     static_assert(sizeof(TokenCursor) + token_scratch_bound(kBloom) <= uc::kTokenStackScratchBytes, "stack budget");
-    EXPECT_LE(sizeof(TokenCursor), 2304u);   // "about 2.2 KiB"
+    EXPECT_LE(offsetof(TokenCursor, wbase), 2304u);   // rule 1's part: "about 2.2 KiB"
     for (TokenFold f : {TokenFold::kNone, TokenFold::kSimple, TokenFold::kFull})
         for (TokenNorm n : {TokenNorm::kNone, TokenNorm::kNFC, TokenNorm::kNFKC})
             for (bool strip : {false, true})
@@ -570,7 +589,7 @@ TEST(TextTokenize, WordBreakTestC_RemappedClassesHandTable) {
     EXPECT_GE(cases.size(), 30u);
     for (const Case& c : cases) {
         EXPECT_EQ(toks(c.in), c.want) << "input: " << Tok{c.in};
-        EXPECT_EQ(run(c.in, TokenizerOptions{}, false), reference(c.in, TokenizerOptions{})) << Tok{c.in};
+        EXPECT_EQ(run(c.in, v1o(), false), reference(c.in, v1o())) << Tok{c.in};
     }
     // Untailored, the same inputs keep the joins the search rule drops.
     EXPECT_EQ(boundaries("can't", nullptr), (std::vector<uint32_t>{5}));
@@ -747,7 +766,7 @@ TEST(TextTokenize, SourceCutAtGraphemeBoundary) {
     // With strip, the marks go and the cut prefix is "e".
     EXPECT_EQ(texts(run(m, opts(TokenFold::kFull, TokenNorm::kNone, true, 16), false)), (std::vector<std::string>{"e"}));
     // A 300-mark grapheme under the default options fits S = 1020: no cut.
-    t = run(s, TokenizerOptions{}, false);
+    t = run(s, v1o(), false);
     EXPECT_EQ(t[0].text, s.substr(0, 255));
     EXPECT_EQ(t[0].trunc, 1);
 }
@@ -869,7 +888,7 @@ TEST(TextTokenize, WordsSpanningChunkBoundaries) {
     s += "Kradzie" + u(0x017C);                                     // straddles the first chunk edge
     for (int i = 0; i < 400; ++i) s += u(0x0301);                   // 800 bytes of Extend
     s += " " + std::string(uc::kTokenizeChunkBytes, 'x') + " end";
-    const TokenizerOptions o;
+    const TokenizerOptions o = v1o();
     const std::vector<Tok> t = run(s, o, false);
     EXPECT_EQ(t, reference(s, o));
     ASSERT_EQ(t.size(), 3u);
@@ -885,7 +904,7 @@ TEST(TextTokenize, EmptyAndSeparatorOnly) {
 }
 
 TEST(TextTokenize, OptionsValid) {
-    const TokenizerOptions d;
+    const TokenizerOptions d = v1o();
     EXPECT_TRUE(tokenizer_options_valid(d, token_scratch_bound(d)));
     EXPECT_FALSE(tokenizer_options_valid(d, token_scratch_bound(d) - 1));
     TokenizerOptions o = d;
@@ -915,7 +934,7 @@ TEST(TextTokenize, OptionsValid) {
     EXPECT_FALSE(tokenizer_options_valid(e, big));
     e.strip_diacritics = 1;
     EXPECT_TRUE(tokenizer_options_valid(e, token_scratch_bound(e)));
-    e = TokenizerOptions{static_cast<TokenFold>(7), static_cast<TokenNorm>(9), 5, 255};
+    e = TokenizerOptions{static_cast<TokenFold>(7), static_cast<TokenNorm>(9), 5, 255, kWordRuleVersionV1};
     EXPECT_FALSE(tokenizer_options_valid(e, big));
     // Contract §10 arena figure: NFKC at kBloomWordMaxBytes is 188,180 B (2 x 94,090).
     EXPECT_EQ(token_scratch_bound(opts(TokenFold::kFull, TokenNorm::kNFKC, false, kBloomWordMaxBytes)), 188180u);
@@ -932,7 +951,7 @@ TEST(TextTokenize, InitOnDirtyCursor) {
         TokenCursor c;
         std::memset(&c, 0xA5, sizeof c);
         token_cursor_init(&c);
-        const TokenizerOptions o;
+        const TokenizerOptions o = v1o();
         std::vector<char> buf(token_scratch_bound(o));
         if (general)
             tokenize_detail::bind(&c, s.data(), static_cast<uint32_t>(s.size()), o,
@@ -965,7 +984,7 @@ TEST(TextTokenize, MaxBelowFourDropsWideFirstCodePoint) {
 }
 
 TEST(TextTokenizeDeathTest, SmallScratchAsserts) {
-    const TokenizerOptions o;
+    const TokenizerOptions o = v1o();
     std::vector<char> buf(token_scratch_bound(o));
     TokenCursor c;
     token_cursor_init(&c);
@@ -978,7 +997,7 @@ TEST(TextTokenizeDeathTest, SmallScratchAsserts) {
 }
 
 TEST(TextTokenizeDeathTest, RebindingAsserts) {
-    const TokenizerOptions o;
+    const TokenizerOptions o = v1o();
     std::vector<char> buf(token_scratch_bound(o));
     const std::string a = "alpha beta", b = "gamma delta";
     TokenCursor c;
@@ -992,7 +1011,7 @@ TEST(TextTokenizeDeathTest, RebindingAsserts) {
 
 TEST(TextTokenizeDeathTest, InvalidEnumOptionsRefused) {
     // Release: an out-of-range option tuple yields no tokens, never tokens of another rule.
-    TokenizerOptions o{static_cast<TokenFold>(7), static_cast<TokenNorm>(9), 5, 255};
+    TokenizerOptions o{static_cast<TokenFold>(7), static_cast<TokenNorm>(9), 5, 255, kWordRuleVersionV1};
     std::vector<char> buf(1u << 20);
     TokenCursor c;
     token_cursor_init(&c);
@@ -1005,7 +1024,7 @@ TEST(TextTokenizeDeathTest, InvalidEnumOptionsRefused) {
 
 TEST(TextTokenizeDeathTest, OptionsChangedMidValueAsserts) {
     // Options and buf_cap are latched at bind; changing them mid-value is a caller bug.
-    const TokenizerOptions o;
+    const TokenizerOptions o = v1o();
     std::vector<char> buf(token_scratch_bound(opts(TokenFold::kFull, TokenNorm::kNFKC, true, 255)));
     const std::string a = "alpha beta gamma";
     const uint32_t n = static_cast<uint32_t>(a.size());

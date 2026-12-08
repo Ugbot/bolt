@@ -3017,6 +3017,7 @@ set_tests_properties(bolt_unicode_gen_check bolt_unicode_gen_selftest PROPERTIES
 # Official UCD files are read at run time from the pinned, checked-in copies.
 foreach(_bolt_ut IN ITEMS test_bolt_unicode_props test_bolt_unicode_segment test_bolt_unicode_normalize
                           test_bolt_unicode_case test_bolt_unicode_fuzz test_bolt_text_tokenize
+                          test_bolt_text_tokenize_v2
                           test_bolt_pystr)
     add_executable(${_bolt_ut} ${_bolt_ut}.cpp)
     target_link_libraries(${_bolt_ut} PRIVATE bolt::kernels bolt::unicode GTest::gtest_main)
@@ -3028,7 +3029,7 @@ foreach(_bolt_ut IN ITEMS test_bolt_unicode_props test_bolt_unicode_segment test
 endforeach()
 # The 10^5 / 10^6-string ASCII sweep runs ~160 s under ASan/UBSan Debug before
 # the debug scaling; give sanitizer runners on slower hosts room.
-set_tests_properties(test_bolt_text_tokenize PROPERTIES TIMEOUT 1200)
+set_tests_properties(test_bolt_text_tokenize test_bolt_text_tokenize_v2 PROPERTIES TIMEOUT 1200)
 
 # G2CHK-1362: DuckDB 1.5.5 is a test oracle only. The kernels' case mapping is
 # compared with the checked-in dump under tests/oracle/ and must differ from it

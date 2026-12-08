@@ -25,6 +25,10 @@
 //   segment_boundaries, caseless_equal vs caseless_equal_nf(kDefault), the
 //   tokenizer's ASCII path vs its general path, every token vs ref_token
 //   (an independent source cut / strip / fold / NF / truncate pipeline);
+//   word rule 2 vs a reference built from nfkc_casefold and
+//   segment_boundaries, for every window size (G2CHK-1393);
+// - nfkc_casefold: bounds, policies, idempotence and the restart-point
+//   property (G2CHK-1393);
 // - core-backed kernels: utf8_case_map (DuckDB profile) and
 //   utf8_case_map_python (pystr) bounds and determinism;
 // - per-code-point helpers with caller buffers (check_codepoints): every
@@ -297,6 +301,77 @@ inline std::string nf_exact(uc::NormForm f, const std::string& s, uc::InvalidUtf
     return "";
 }
 
+// toNFKC_Casefold (bolt_unicode_normalize.h nfkc_casefold, G2CHK-1393): exact
+// bound with guards, measure == write, overflow at the exact size - 1,
+// determinism, InvalidUtf8 policies, well-formed output, idempotence when no
+// stream-safe CGJ was added, and the restart-point property: cut at every
+// restart point (ASCII, an invalid subpart, nfkc_cf_restart) and at a random
+// subset of them, the pieces map to the whole.
+inline std::string cf_run(const std::string& s, uc::InvalidUtf8 inv, NfOut* res) {
+    const uint32_t len = u32(s);
+    const uint64_t bound = uc::nfkc_casefold_bound(len);
+    UFZ_REQUIRE(bound < (1ull << 31), "input too long for the harness");
+    const uint32_t cap = static_cast<uint32_t>(bound);
+    std::vector<char> b(size_t(cap) + kGuard, kGuardByte);
+    res->rc = uc::nfkc_casefold(s.data(), len, b.data(), cap, inv);
+    for (uint32_t g = 0; g < kGuard; ++g) UFZ_REQUIRE(b[cap + g] == kGuardByte, "nfkc_casefold wrote past its bound");
+    UFZ_REQUIRE(uc::nfkc_casefold(s.data(), len, nullptr, 0, inv) == res->rc, "nfkc_casefold measure != write");
+    res->out.assign(b.data(), res->rc > 0 ? size_t(res->rc) : 0u);
+    if (res->rc > 0) {
+        std::vector<char> o(size_t(res->rc) - 1 + kGuard, kGuardByte);
+        UFZ_REQUIRE(uc::nfkc_casefold(s.data(), len, o.data(), uint32_t(res->rc - 1), inv) == uc::kUnicodeOverflow,
+                    "nfkc_casefold at size - 1 did not overflow");
+        for (uint32_t g = 0; g < kGuard; ++g)
+            UFZ_REQUIRE(o[size_t(res->rc) - 1 + g] == kGuardByte, "nfkc_casefold overflow wrote past cap");
+    }
+    return "";
+}
+
+inline std::string check_nfkc_casefold(const std::string& s, uint64_t knob) {
+    Rng r{knob ^ 0x1393u};
+    const bool valid = uc::utf8_valid(s.data(), u32(s));
+    NfOut rep, rep2, cpy, rej;
+    UFZ_CHAIN(cf_run(s, uc::InvalidUtf8::kReplace, &rep));
+    UFZ_REQUIRE(rep.rc >= 0, "nfkc_casefold kReplace rc %lld", (long long)rep.rc);
+    UFZ_CHAIN(cf_run(s, uc::InvalidUtf8::kReplace, &rep2));
+    UFZ_REQUIRE(rep2.out == rep.out, "nfkc_casefold not deterministic");
+    UFZ_REQUIRE(uc::utf8_valid(rep.out.data(), u32(rep.out)), "nfkc_casefold output ill-formed");
+    UFZ_CHAIN(cf_run(s, uc::InvalidUtf8::kCopy, &cpy));
+    UFZ_REQUIRE(cpy.rc >= 0 && uc::utf8_valid(cpy.out.data(), u32(cpy.out)) == valid, "kCopy validity");
+    if (valid) UFZ_REQUIRE(cpy.out == rep.out, "kCopy != kReplace on valid input");
+    UFZ_CHAIN(cf_run(s, uc::InvalidUtf8::kReject, &rej));
+    UFZ_REQUIRE(valid ? (rej.rc >= 0 && rej.out == rep.out) : rej.rc == uc::kUnicodeInvalid, "kReject rc %lld",
+                (long long)rej.rc);
+    if (count_cp(rep.out, uc::kCgj) == 0) {
+        NfOut again;
+        UFZ_CHAIN(cf_run(rep.out, uc::InvalidUtf8::kReplace, &again));
+        UFZ_REQUIRE(again.out == rep.out, "nfkc_casefold not idempotent");
+    }
+    // Restart points: all of them, then a random subset.
+    for (int round = 0; round < 2; ++round) {
+        std::string joined;
+        uint32_t from = 0, pos = 0;
+        for (uint32_t g = 0; g <= u32(s) && pos < u32(s); ++g) {
+            const uc::Decoded d = uc::utf8_decode(s.data(), u32(s), pos);
+            const bool rp = static_cast<uint8_t>(s[pos]) < 0x80u || !d.ok || uc::nfkc_cf_restart(d.cp);
+            if (rp && pos > from && (round == 0 || r.below(2) == 0)) {
+                NfOut piece;
+                UFZ_CHAIN(cf_run(s.substr(from, pos - from), uc::InvalidUtf8::kReplace, &piece));
+                joined += piece.out;
+                from = pos;
+            }
+            pos += d.len;
+        }
+        NfOut last;
+        UFZ_CHAIN(cf_run(s.substr(from), uc::InvalidUtf8::kReplace, &last));
+        joined += last.out;
+        // Both stream-safe counts restart at a restart point too, so this holds
+        // with CGJs as well.
+        UFZ_REQUIRE(joined == rep.out, "cutting at restart points changed nfkc_casefold (round %d)", round);
+    }
+    return "";
+}
+
 inline std::string check_normalize(const std::string& s, uint64_t knob) {
     Rng r{knob};
     const bool valid = uc::utf8_valid(s.data(), u32(s));
@@ -362,6 +437,7 @@ inline std::string check_normalize(const std::string& s, uint64_t knob) {
     UFZ_REQUIRE(t.out == nf[2].out, "NFKC(NFC(x)) != NFKC(x)");
     UFZ_CHAIN(nf_run(uc::NormForm::kNFKD, nf[1].out, uc::InvalidUtf8::kReject, uc::NfOverlong::kStreamSafe, &t));
     UFZ_REQUIRE(t.out == nf[3].out, "NFKD(NFD(x)) != NFKD(x)");
+    UFZ_CHAIN(check_nfkc_casefold(s, knob));
     return "";
 }
 
@@ -561,8 +637,14 @@ inline std::string tok_run(const std::string& s, const tx::TokenizerOptions& o, 
     return "";
 }
 
-inline tx::TokenizerOptions pick_options(Rng* r) {
+inline tx::TokenizerOptions v1_options() {
     tx::TokenizerOptions o;
+    o.word_rule = tx::kWordRuleVersionV1;
+    return o;
+}
+
+inline tx::TokenizerOptions pick_options(Rng* r) {
+    tx::TokenizerOptions o = v1_options();
     o.fold = static_cast<tx::TokenFold>(r->below(3));
     o.norm = static_cast<tx::TokenNorm>(r->below(3));
     o.strip_diacritics = static_cast<uint8_t>(r->below(2));
@@ -666,6 +748,115 @@ inline std::string ref_token(const std::string& src, const tx::TokenizerOptions&
     return "";
 }
 
+// Word rule 2 (G2CHK-1393): the default options at a random max_token_bytes,
+// through every path and window size, against a reference built from public
+// entry points: the documented unit walk (restart points, a cut before
+// kTokenCfUnitBytes), nfkc_casefold per unit, segment_boundaries over the
+// mapped text with the search tailoring, the word predicate, code-point
+// truncation, and source ranges at unit granularity.
+inline std::string tok_run_v2(const std::string& s, const tx::TokenizerOptions& o, int mode, uint32_t chunk,
+                              std::vector<Tok>* out) {
+    tx::TokenCursor c;
+    std::memset(static_cast<void*>(&c), 0xA5, sizeof c);
+    tx::token_cursor_init(&c);
+    const uint32_t len = u32(s);
+    const uint64_t bound = tx::token_scratch_bound(o);
+    UFZ_REQUIRE(tx::tokenizer_options_valid(o, bound), "rule 2 options invalid");
+    const uint32_t cap = static_cast<uint32_t>(bound);
+    if (mode != 0) tx::tokenize_detail::bind(&c, s.data(), len, o, cap, true, chunk);
+    std::vector<char> buf(cap + kGuard, kGuardByte);
+    out->clear();
+    tx::Token t{};
+    uint32_t prev = 0;
+    for (uint64_t g = 0; g <= 16ull * len + 2; ++g) {   // bounded: mapped bytes <= 15 * len
+        if (!tx::tokenize_next(&c, s.data(), len, o, &t, buf.data(), cap)) break;
+        UFZ_REQUIRE(t.len >= 1 && t.len <= o.max_token_bytes, "rule 2 token len %u", t.len);
+        UFZ_REQUIRE(t.src_begin < t.src_end && t.src_end <= len && t.src_begin >= prev,
+                    "rule 2 token source [%u,%u) after %u", t.src_begin, t.src_end, prev);
+        UFZ_REQUIRE(uc::utf8_valid(buf.data(), t.len), "rule 2 token bytes ill-formed");
+        out->push_back(Tok{std::string(buf.data(), t.len), t.src_begin, t.src_end, t.truncated});
+        prev = t.src_begin;
+    }
+    UFZ_REQUIRE(tx::tokenize_next(&c, s.data(), len, o, &t, buf.data(), cap) == 0, "rule 2 end not idempotent");
+    for (uint32_t g = 0; g < kGuard; ++g) UFZ_REQUIRE(buf[cap + g] == kGuardByte, "rule 2 scratch past bound");
+    return "";
+}
+
+inline std::string ref_tokens_v2(const std::string& s, uint32_t max, std::vector<Tok>* out) {
+    struct U { uint32_t sb, se; size_t mb, me; };
+    std::vector<U> us;
+    std::string m;
+    const uint32_t len = u32(s);
+    for (uint32_t pos = 0, g = 0; pos < len && g <= len; ++g) {
+        uint32_t i = pos + uc::utf8_decode(s.data(), len, pos).len;
+        for (uint32_t h = 0; h <= len && i < len; ++h) {
+            const uc::Decoded d = uc::utf8_decode(s.data(), len, i);
+            if (static_cast<uint8_t>(s[i]) < 0x80u || !d.ok || uc::nfkc_cf_restart(d.cp)) break;
+            if (i + d.len - pos > uc::kTokenCfUnitBytes) break;
+            i += d.len;
+        }
+        NfOut piece;
+        UFZ_CHAIN(cf_run(s.substr(pos, i - pos), uc::InvalidUtf8::kReplace, &piece));
+        us.push_back(U{pos, i, m.size(), m.size() + piece.out.size()});
+        m += piece.out;
+        pos = i;
+    }
+    std::vector<uint32_t> bnd(m.size() + 1);
+    const uint32_t nb = uc::segment_boundaries(uc::BreakKind::kWord, &tx::kSearchWordTailoringV1, m.data(), u32(m),
+                                               bnd.data(), u32(m) + 1);
+    out->clear();
+    uint32_t beg = 0;
+    for (uint32_t bi = 0; bi < nb; ++bi) {
+        const uint32_t e = bnd[bi];
+        bool word = false;
+        for (uint32_t i = beg; i < e;) {
+            const uc::Decoded d = uc::utf8_decode(m.data(), e, i);
+            const uint32_t gm = uc::gc_bit(uc::general_category(d.cp));
+            word = word || (gm & (uc::kGcL | uc::kGcN | uc::gc_bit(uc::GeneralCategory::Pc))) != 0;
+            i += d.len;
+        }
+        if (word) {
+            Tok t{std::string(), 0, 0, 0};
+            for (const U& x : us) if (x.me > beg) { t.b = x.sb; break; }
+            for (const U& x : us) if (x.me >= e) { t.e = x.se; break; }
+            const std::string seg = m.substr(beg, e - beg);
+            const uint32_t k = ref_cp_prefix(seg, max);
+            t.text = seg.substr(0, k);
+            t.trunc = k < u32(seg) ? 1 : 0;
+            if (!t.text.empty()) out->push_back(t);
+        }
+        beg = e;
+    }
+    return "";
+}
+
+inline std::string check_tokenize_v2(const std::string& s, uint64_t knob) {
+    Rng r{knob ^ 0x2222u};
+    tx::TokenizerOptions o;   // the default: word rule 2
+    UFZ_REQUIRE(o.word_rule == tx::kWordRuleVersionV2, "default is not rule 2");
+    const uint32_t maxes[6] = {1, 3, 8, 64, 255, 0};
+    uint32_t m = maxes[r.below(6)];
+    if (m == 0) m = 1 + r.below(uc::kTokenMaxBytesCap);
+    o.max_token_bytes = m;
+    std::vector<Tok> a, g, w, ref;
+    UFZ_CHAIN(tok_run_v2(s, o, 0, 0, &a));
+    UFZ_CHAIN(tok_run_v2(s, o, 1, uc::kTokenizeChunkBytes, &g));
+    UFZ_REQUIRE(g == a, "rule 2: ASCII/general path choice changed the tokens");
+    const uint32_t chunk = 1 + r.below(uc::kTokenizeChunkBytes);
+    UFZ_CHAIN(tok_run_v2(s, o, 1, chunk, &w));
+    UFZ_REQUIRE(w == a, "rule 2: window size %u changed the tokens (%zu vs %zu)", chunk, w.size(), a.size());
+    UFZ_CHAIN(ref_tokens_v2(s, m, &ref));
+    UFZ_REQUIRE(ref == a, "rule 2: %zu tokens, reference %zu (max %u)", a.size(), ref.size(), m);
+    if (uc::utf8_is_ascii(s.data(), u32(s))) {
+        std::vector<Tok> v1;
+        tx::TokenizerOptions o1 = v1_options();
+        o1.max_token_bytes = m;
+        UFZ_CHAIN(tok_run(s, o1, false, &v1));
+        UFZ_REQUIRE(v1 == a, "rule 2 differs from rule 1 on ASCII input");
+    }
+    return "";
+}
+
 inline std::string check_tokenize(const std::string& s, uint64_t knob) {
     Rng r{knob};
     // Completeness and content: every word segment (search tailoring v1, rule
@@ -690,7 +881,7 @@ inline std::string check_tokenize(const std::string& s, uint64_t knob) {
         }
     }
     for (int round = 0; round < 2; ++round) {
-        const tx::TokenizerOptions o = round == 0 ? tx::TokenizerOptions{} : pick_options(&r);
+        const tx::TokenizerOptions o = round == 0 ? v1_options() : pick_options(&r);
         std::vector<Tok> a, b, g;
         UFZ_CHAIN(tok_run(s, o, false, &a));
         UFZ_CHAIN(tok_run(s, o, false, &b));
@@ -740,6 +931,7 @@ inline std::string check_tokenize(const std::string& s, uint64_t knob) {
             }
         }
     }
+    UFZ_CHAIN(check_tokenize_v2(s, knob));
     return "";
 }
 

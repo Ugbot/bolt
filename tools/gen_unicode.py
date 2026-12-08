@@ -27,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = "16.0.0"
 VERSION_PARTS = (16, 0, 0)
-TABLE_VERSION = 2   # bump when the generated layout or a derivation changes
+TABLE_VERSION = 3   # bump when the generated layout or a derivation changes
 UCD_BASE = "https://www.unicode.org/Public/16.0.0/ucd/"
 ARCHIVE_SOURCE = UCD_BASE + "UCD.zip"
 ARCHIVE_SHA256 = "c86dd81f2b14a43b0cc064aa5f89aa7241386801e35c59c7984e579832634eb2"
@@ -136,7 +136,7 @@ BIN_SOURCES = {
 # @missing lines of properties this generator does not derive; declared so that an
 # unknown @missing line still fails (contract §2).
 UNUSED_MISSING = {
-    "DerivedNormalizationProps.txt": ("NFKC_CF", "NFKC_SCF"),
+    "DerivedNormalizationProps.txt": ("NFKC_SCF",),
 }
 # PropertyValueAliases.txt documents defaults; the ones for properties derived here
 # must agree with the built-in defaults. Others document properties not derived here.
@@ -148,7 +148,7 @@ PVA_DEFAULTS = {
     "Uppercase_Mapping": "<code point>", "Titlecase_Mapping": "<code point>",
 }
 CAPS = ("kCaseFullCp", "kCaseExpansion", "kNfDecompCp", "kNfStreamSafeRun", "kNfReorderCp",
-        "kNfExpansionCanon", "kNfExpansionCompat", "kCaselessSegCp", "kScriptExtCap")
+        "kNfExpansionCanon", "kNfExpansionCompat", "kCaselessSegCp", "kScriptExtCap", "kNfkcCfExpansion")
 HEX = set("0123456789ABCDEFabcdef")
 
 
@@ -500,6 +500,7 @@ class Ucd:
         self.qc = {qc: dnp.enum(qc, spec.canon, 0) for qc, spec in self.qc_specs.items()}
         for prop in UNUSED_MISSING["DerivedNormalizationProps.txt"]:
             dnp.declare_unused(prop)
+        self.nfkc_cf = self._nfkc_cf_map(dnp)
         age = load("DerivedAge.txt").enum(None, lambda v, w: v, None)
         proplist = load("PropList.txt")
         emoji = load("emoji/emoji-data.txt")
@@ -532,6 +533,33 @@ class Ucd:
                 raise GenError("ScriptExtensions.txt:%d: empty set" % n)
             for cp in r:
                 out[cp] = tuple(vals)
+        return out
+
+    def _nfkc_cf_map(self, f):
+        """NFKC_Casefold (G2CHK-1393): {cp: mapping} for every listed code point; an empty
+        list is a code point the mapping removes. @missing <code point> (identity) is the default."""
+        applied = False
+        for i, (n, r, fl) in enumerate(f.missing):
+            if len(fl) == 2 and fl[0] == "NFKC_CF":
+                if fl[1] != "<code point>" or r != range(0, NCP):
+                    raise GenError("DerivedNormalizationProps.txt:%d: unexpected NFKC_CF @missing" % n)
+                f.handled.add(i)
+                applied = True
+        if not applied:
+            raise GenError("DerivedNormalizationProps.txt: no NFKC_CF @missing line")
+        out = {}
+        for n, r, fl in f.entries:
+            if fl[0] != "NFKC_CF":
+                continue
+            if len(fl) != 2:
+                raise GenError("DerivedNormalizationProps.txt:%d: NFKC_CF entry without one mapping field" % n)
+            m = cps(fl[1])
+            for cp in r:
+                if cp in out:
+                    raise GenError("DerivedNormalizationProps.txt:%d: duplicate NFKC_CF entry" % n)
+                out[cp] = m
+        if len(out) < 1000 or out.get(0x41) != [0x61] or out.get(0xAD) != []:
+            raise GenError("DerivedNormalizationProps.txt: NFKC_CF section changed shape")
         return out
 
     def _variation_bases(self, path):
@@ -730,6 +758,7 @@ class Tables:
         self._py_space()
         self._caseless()
         self._composition()
+        self._nfkc_cf()
         self._expansion()
         self._props()
         self._scx()
@@ -950,6 +979,110 @@ class Tables:
             raise GenError("composition table too large for one initializer")
         self.comp = pairs
 
+    def _nfkc_cf(self):
+        """toNFKC_Casefold tables (G2CHK-1393; UAX #44 5.7.5: map each code point of NFD(X) by
+        NFKC_CF, then NFC). At run time stage A takes the input to NFD, stage B maps each NFD code
+        point x to E(x) = NFD(NFKC_CF(x)) and composes. One record per distinct
+        (pool offset, length, flags); index 0 is never used for a code point, so a record is
+        always read. flags:
+          bit 0     mapped: E(x) is kNfkcCfPool[off .. off+len) (len 0 = removed); else E(x) = x
+          bit 1     restart: the input may be cut before this code point (see bolt_unicode_normalize.h)
+          bits 2-3  leading non-starters of E(x)
+          bits 4-5  trailing non-starters of E(x)
+          bit 6     E(x) is non-empty and all non-starters (stream-safe counting, stage B)"""
+        u, memo = self.ucd, self.memo
+        cf = u.nfkc_cf
+        seconds = set(k & 0x1FFFFF for k, _ in self.comp)
+        seconds.update(range(V_BASE, V_BASE + V_COUNT))
+        seconds.update(range(T_BASE + 1, T_BASE + T_COUNT))
+        ccc = u.ccc
+
+        def mapped(x):
+            m = cf.get(x)
+            return [x] if m is None else u.nfd(m, memo)
+
+        pool = []
+        seen = {}
+        recs = [(0, 0, 0)]
+        rec_index = {}
+        idx = [0] * NCP
+        longest = 0
+        lead_max = 0
+        worst = 3           # an invalid subpart becomes U+FFFD (3 bytes)
+        e_memo = {}
+        for cp in range(NCP):
+            e = mapped(cp)
+            e_memo[cp] = e
+        for cp in range(NCP):
+            e = e_memo[cp]
+            longest = max(longest, len(e))
+            a = 0
+            while a < len(e) and ccc[e[a]]:
+                a += 1
+            b = 0
+            while b < len(e) and ccc[e[len(e) - 1 - b]]:
+                b += 1
+            if a > 3 or b > 3:
+                raise GenError("U+%04X: NFKC_CF non-starter run does not fit 2 bits" % cp)
+            lead_max = max(lead_max, a)
+            all_ns = 1 if e and a == len(e) else 0
+            restart = 0
+            if not (0xD800 <= cp <= 0xDFFF):
+                s = u.nfd([cp], memo)
+                nfkd = self.nfkd1(cp)
+                nfkd_all_ns = self.lead[cp] != 0 and self.lead[cp] == len(nfkd)
+                e0 = e_memo[s[0]]
+                if (ccc[s[0]] == 0 and not nfkd_all_ns and e0 and ccc[e0[0]] == 0 and
+                        e0[0] not in seconds):
+                    restart = 1
+                f = []
+                for x in s:
+                    f.extend(e_memo[x])
+                n = utf8_len(cp)
+                worst = max(worst, -(-seq_bytes(f) // n))
+                if sum(1 for x in f if ccc[x]) > n:
+                    raise GenError("U+%04X: NFKC_CF gives more non-starters than UTF-8 bytes" % cp)
+            flags = restart << 1 | a << 2 | b << 4 | all_ns << 6
+            if e != [cp]:
+                key = tuple(e)
+                off = seen.get(key)
+                if off is None:
+                    off = len(pool)
+                    seen[key] = off
+                    pool.extend(e)
+                rec = (off if e else 0, len(e), flags | 1)
+            else:
+                rec = (0, 0, flags)
+            r = rec_index.get(rec)
+            if r is None:
+                r = len(recs)
+                rec_index[rec] = r
+                recs.append(rec)
+            idx[cp] = r
+        for cp in (0x41, 0x61, REPLACEMENT, L_BASE, S_BASE):
+            if not recs[idx[cp]][2] & 2:
+                raise GenError("U+%04X must be an NFKC_CF restart point" % cp)
+        for cp in (0xAD, 0x200D, 0x0301, V_BASE, CGJ):
+            if recs[idx[cp]][2] & 2:
+                raise GenError("U+%04X must not be an NFKC_CF restart point" % cp)
+        for cp in range(NCP):
+            off, ln, fl = recs[idx[cp]]
+            if (pool[off:off + ln] if fl & 1 else [cp]) != e_memo[cp]:
+                raise GenError("NFKC_CF record reconstruction failed at U+%04X" % cp)
+        for cp in range(0x80):
+            low = cp + 32 if 0x41 <= cp <= 0x5A else cp
+            if e_memo[cp] != [low] or not recs[idx[cp]][2] & 2:
+                raise GenError("U+%04X: NFKC_CF of ASCII must be ASCII lowercase at a restart point" % cp)
+        if len(pool) > 0xFFFF or len(recs) > 0xFFFF:
+            raise GenError("NFKC_CF tables exceed uint16 offsets")
+        if len(pool) > INIT_ELEMS:
+            raise GenError("NFKC_CF pool too large for one initializer")
+        self.cf_pool, self.cf_recs = pool or [0], recs
+        self.cf_stage1, self.cf_blocks = two_stage(idx, "nfkc_cf")
+        self.consts["kLongestNfkcCfCp"] = longest
+        self.consts["kLongestNfkcCfLeadingNonStarters"] = lead_max
+        self.consts["kWorstNfkcCfExpansion"] = worst
+
     def _expansion(self):
         """UTF-8 byte expansion proofs (contract §7, §8). An invalid byte becomes EF BF BD."""
         u, memo = self.ucd, self.memo
@@ -1081,6 +1214,11 @@ class Tables:
             ("kWorstNfExpansionCanon", "kNfExpansionCanon", c["kWorstNfExpansionCanon"], k["kNfExpansionCanon"]),
             ("kWorstNfExpansionCompat", "kNfExpansionCompat", c["kWorstNfExpansionCompat"],
              k["kNfExpansionCompat"]),
+            ("kLongestNfkcCfCp", "kNfDecompCp", c["kLongestNfkcCfCp"], k["kNfDecompCp"]),
+            ("kLongestNfkcCfLeadingNonStarters + kNfStreamSafeRun + kLongestNfkcCfCp + 1", "kNfReorderCp",
+             c["kLongestNfkcCfLeadingNonStarters"] + k["kNfStreamSafeRun"] + c["kLongestNfkcCfCp"] + 1,
+             k["kNfReorderCp"]),
+            ("kWorstNfkcCfExpansion", "kNfkcCfExpansion", c["kWorstNfkcCfExpansion"], k["kNfkcCfExpansion"]),
         ]
 
     def _check_caps(self):
@@ -1141,6 +1279,8 @@ class Emitter:
             "kDecompRecords": 8 * len(t.decomp_recs), "kDecompPool": 4 * len(t.decomp_pool),
             "kCompKeys": 8 * len(t.comp), "kCompValues": 4 * len(t.comp),
             "kScxRanges": 12 * len(t.scx_ranges), "kScxPool": len(t.scx_pool),
+            "kNfkcCfStage1": 2 * STAGE1, "kNfkcCfStage2": 2 * BLOCK * len(t.cf_blocks),
+            "kNfkcCfRecords": 4 * len(t.cf_recs), "kNfkcCfPool": 4 * len(t.cf_pool),
         }
         self.table_bytes = sum(self.sizes.values())
 
@@ -1253,6 +1393,17 @@ class Emitter:
             "    uint32_t cp, fold;",
             "};",
             "",
+            "// toNFKC_Casefold, stage B (G2CHK-1393): E(x) = NFD(NFKC_CF(x)) for an NFD code point x.",
+            "// flags: bit 0 mapped (E(x) = kNfkcCfPool[off..off+len), len 0 = removed; else E(x) = x),",
+            "// bit 1 restart point (input may be cut before x), bits 2-3 / 4-5 leading / trailing",
+            "// non-starters of E(x), bit 6 E(x) is non-empty and all non-starters.",
+            "struct NfkcCfRec {",
+            "    uint16_t off;",
+            "    uint8_t  len;",
+            "    uint8_t  flags;",
+            "};",
+            'static_assert(sizeof(NfkcCfRec) == 4, "NfkcCfRec is 4 bytes");',
+            "",
             "// ---- table geometry ----",
             "inline constexpr uint32_t kStage1Shift = 8;          // 256-cp blocks",
             "inline constexpr uint32_t kStage1Entries = 0x1100;",
@@ -1273,6 +1424,9 @@ class Emitter:
             "inline constexpr uint32_t kCompCount = %d;" % len(t.comp),
             "inline constexpr uint32_t kScxRangeCount = %d;" % len(t.scx_ranges),
             "inline constexpr uint32_t kScxPoolSize = %d;" % len(t.scx_pool),
+            "inline constexpr uint32_t kNfkcCfStage2Parts = %d;" % n_parts(t.cf_blocks),
+            "inline constexpr uint32_t kNfkcCfRecordCount = %d;" % len(t.cf_recs),
+            "inline constexpr uint32_t kNfkcCfPoolSize = %d;" % len(t.cf_pool),
             "inline constexpr uint32_t kUnicodeTableBytes = %d;" % self.table_bytes,
             "",
             "// ---- tables (src/unicode/bolt_unicode_data.cpp) ----",
@@ -1294,6 +1448,10 @@ class Emitter:
             "extern const uint32_t kCompValues[kCompCount];",
             "extern const ScxRange kScxRanges[kScxRangeCount];",
             "extern const uint8_t kScxPool[kScxPoolSize];",
+            "extern const uint16_t kNfkcCfStage1[kStage1Entries];",
+            "extern const uint16_t (*const kNfkcCfStage2[kNfkcCfStage2Parts])[256];",
+            "extern const NfkcCfRec kNfkcCfRecords[kNfkcCfRecordCount];",
+            "extern const uint32_t kNfkcCfPool[kNfkcCfPoolSize];",
             "extern const char* const kScriptNames[kScriptCount];   // PropertyValueAliases long names",
             "extern const char* const kScriptCodes[kScriptCount];   // ISO 15924 codes",
             "",
@@ -1314,6 +1472,7 @@ class Emitter:
             'static_assert(kWordBreakCount <= 32, "WordBreak fits a uint32_t mask");',
             'static_assert(kBinPropCount <= 64, "BinProp fits uint64_t");',
             'static_assert(kLongestLeadingNonStarters <= 3 && kLongestTrailingNonStarters <= 3, "2-bit counts");',
+            'static_assert(kLongestNfkcCfLeadingNonStarters <= 3, "NfkcCfRec 2-bit counts");',
             "",
             "}  // namespace bolt::unicode",
             "",
@@ -1367,6 +1526,16 @@ class Emitter:
         L += ["    {0x%04X, 0x%04X, %d, %d}," % r for r in t.scx_ranges]
         L += ["};", "const uint8_t kScxPool[kScxPoolSize] = {"]
         L += emit_list(t.scx_pool, 32)
+        L += ["};", "", "const uint16_t kNfkcCfStage1[kStage1Entries] = {"]
+        L += emit_list(t.cf_stage1, 32)
+        L.append("};")
+        lines, _ = emit_stage2("kNfkcCfStage2", t.cf_blocks)
+        L += lines
+        L.append("const NfkcCfRec kNfkcCfRecords[kNfkcCfRecordCount] = {")
+        for r in t.cf_recs:
+            L.append("    {%d, %d, 0x%02X}," % r)
+        L += ["};", "const uint32_t kNfkcCfPool[kNfkcCfPoolSize] = {"]
+        L += emit_list(t.cf_pool, 16, "0x%X")
         L += ["};", "", "const char* const kScriptNames[kScriptCount] = {"]
         L += ["    %s," % cpp_string(n) for n in self.u.script_names]
         L += ["};", "const char* const kScriptCodes[kScriptCount] = {"]

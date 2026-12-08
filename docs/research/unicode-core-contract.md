@@ -873,3 +873,60 @@ No issue was rejected.
   shipped does neither, and the tests pin that behaviour.
 - `test_bolt_text_tokenize` runs its ASCII sweep at 10^5 strings without `NDEBUG` (10^6 in
   release) and carries a 1,200 s ctest TIMEOUT for slow sanitizer runners.
+
+## Implementation notes (G2CHK-1393, 2026-12-08): word rule 2
+
+Owner decision 2026-12-08 answers the two §10 questions above: compatibility variants match
+(NFKC_Casefold) and default-ignorable code points are dropped before word splitting. That is word
+rule 2, `"uax29-16.0.0-nfkccf-v2"`, and it is the default for new indexes. KB: `kb_ask` on the
+tokenizer, NFKC_Casefold and word-rule versions returned this contract and the Bolt Decision Log
+(decided: no heap in kernels); nothing on NFKC_Casefold itself.
+
+- Constants (`bolt_text_tokenize.h`): `kWordRuleVersionAsciiV0 = 0` / `"ascii-word-v0"`,
+  `kWordRuleVersionV1 = 1` / `"uax29-16.0.0-search-v1"`, `kWordRuleVersionV2 = 2` /
+  `"uax29-16.0.0-nfkccf-v2"`; `kWordRuleVersion` / `kWordRuleName` now name rule 2.
+  `TokenizerOptions::word_rule` (default `kWordRuleVersion`) selects rule 1 or 2, so the persisted
+  tuple is (word_rule, fold, norm, strip_diacritics, max_token_bytes). Rule 2 fixes fold = kFull,
+  norm = kNone, strip = 0; `tokenizer_options_valid` refuses any other rule-2 tuple and any
+  word_rule other than 1 or 2. Rule 1 is unchanged byte for byte (its tests now set
+  `word_rule = 1`).
+- Data: NFKC_CF comes from the pinned `DerivedNormalizationProps.txt` (already in the §1 file set;
+  sha256 4d4c0389...abddc equals the staged `~/g2work/ucd/16.0.0/ucd` copy and the manifest, and the
+  staged UCD.zip matches the manifest's archive_sha256 c86dd81f...4eb2). `tools/gen_unicode.py`
+  parses the NFKC_CF field (its `@missing <code point>` line is now applied, not declared unused)
+  and emits `kNfkcCf{Stage1,Stage2,Records,Pool}`: for each code point x, E(x) = NFD(NFKC_CF(x))
+  plus flags (restart point, leading/trailing non-starters of E, all-non-starter). New proofs:
+  `kLongestNfkcCfCp` (18) <= `kNfDecompCp`, the stage-B reorder-buffer bound
+  `kLongestNfkcCfLeadingNonStarters + kNfStreamSafeRun + kLongestNfkcCfCp + 1 <= kNfReorderCp`,
+  and `kWorstNfkcCfExpansion` (11) <= the new cap `kNfkcCfExpansion` (11). The generator also
+  proves that NFKC_CF of ASCII is ASCII lowercase at a restart point and that no code point yields
+  more non-starters than its UTF-8 length. `kUnicodeTableVersion` is 3.
+- Core: `bolt::unicode::nfkc_casefold` (`bolt_unicode_normalize.h`) is toNFKC_Casefold (UAX #44
+  §5.7.5: NFD, map each code point by NFKC_CF, NFC) in two fixed-buffer stages. Stage A is NFD;
+  stage B maps and composes. Each stage runs the stream-safe process on its own input; stage B
+  counts in E terms and a removed code point leaves the count as it is (removing U+00AD between two
+  30-mark runs would otherwise overrun the reorder buffer). Bound:
+  `nfkc_casefold_bound(len) = len * kNfkcCfExpansion + 2 * (len / 16 + 1)`. `nfkc_cf_restart(cp)`
+  marks where input may be cut. U+0345 is why stage A must reorder before mapping:
+  "a" U+0345 U+0301 is "á" + "ι", not "a" + "ί".
+- Tokenizer: the value is mapped unit by unit (a unit runs from one restart point to the next and
+  is force-cut after `kTokenCfUnitBytes` = 64 source bytes), into a window of at most
+  `kTokenizeChunkBytes - 1 + nfkc_casefold_bound(64)` = 969 bytes with a unit table of
+  `kTokenCfWindowUnits` = 128 entries. A segment that began in an earlier window is rebuilt by
+  mapping its units again from its first unit, so state is bounded and work is linear. Source
+  ranges are exact at unit granularity and non-decreasing; two tokens from one unit ("½" -> "1",
+  "2") share its range. `token_scratch_bound` for rule 2 is `max_token_bytes + 714`;
+  `sizeof(TokenCursor)` grew from 2,160 B (rule 0/1 prefix) to 3,952 B (arm64 clang), and cursor + scratch for both
+  rules at `kBloomWordMaxBytes` stay under `kTokenStackScratchBytes` (static_asserts for both).
+  `token_cursor_init` still zeroes only the rule 0/1 prefix; rule-2 fields are set at bind.
+- Tests: `test_bolt_text_tokenize_v2` (conformance of nfkc_casefold over every scalar against an
+  independent reader of DerivedNormalizationProps.txt; restart-point soundness; WordBreakTest on
+  the 1,182 NFKC_CF-stable lines, 100%; the ticket's examples; ASCII byte-identity with rule 1; a
+  reference model; window-size invariance 1..256; forced unit cuts), plus `check_nfkc_casefold`
+  and `check_tokenize_v2` in `tests/fuzz/unicode_fuzz_checks.h` (seeded GTest and libFuzzer).
+- Bench (`bench_text_tokenize`, Release, Apple M-series, 96 B rows, 1 thread, shared host):
+  mixed Polish/German/Greek/CJK rows 14.2 ns/B under rule 2 against 6.0 ns/B under rule 1 (the
+  same as rule 1 with NFC + strip); ASCII rows take the shared ASCII path (2.2 vs 2.3 ns/B);
+  the forced general path on ASCII is 8.5 vs 5.9 ns/B.
+- Known effects of rule 2: see the `bolt_text_tokenize.h` header. NFKC_CF removes no Mn, so
+  "kradzież" does not match "kradziez"; diacritic folding would be a later rule.

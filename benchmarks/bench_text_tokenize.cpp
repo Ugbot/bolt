@@ -86,7 +86,7 @@ WordSet g_set;
 
 void reset_set() { wordset_init(&g_set, g_slots, kSetSlots, kSetSlots / 2); }
 
-// Rule-1 tokens of one row into g_set; general forces the general path.
+// Tokens of one row (rule per o) into g_set; general forces the general path.
 uint64_t tokenize_into_set(const char* s, uint32_t n, const TokenizerOptions& o, bool general) {
     TokenCursor c;
     token_cursor_init(&c);
@@ -105,7 +105,8 @@ uint64_t tokenize_into_set(const char* s, uint32_t n, const TokenizerOptions& o,
 uint64_t tokenize_has(const char* s, uint32_t n, const char* needle, uint32_t nlen, bool general) {
     TokenCursor c;
     token_cursor_init(&c);
-    const TokenizerOptions o;
+    TokenizerOptions o;
+    o.word_rule = kWordRuleVersionV1;
     Token t;
     const uint32_t cap = static_cast<uint32_t>(token_scratch_bound(o));
     if (general) tokenize_detail::bind(&c, s, n, o, cap, true);
@@ -130,6 +131,9 @@ int main() {
 
     TokenizerOptions bloom;
     bloom.max_token_bytes = kBloomWordMaxBytes;
+    bloom.word_rule = kWordRuleVersionV1;
+    TokenizerOptions bloom2;   // word rule 2, the default (G2CHK-1393)
+    bloom2.max_token_bytes = kBloomWordMaxBytes;
     reset_set();
     run_rows("ascii  bloom: words_add_bytes (rule 0)", g_ascii, g_ascii_len, [](const char* s, uint32_t n) {
         return uint64_t(words_add_bytes(reinterpret_cast<const uint8_t*>(s), n, &g_set));
@@ -140,6 +144,12 @@ int main() {
     reset_set();
     run_rows("ascii  bloom: tokenizer general path + hash (rule 1)", g_ascii, g_ascii_len,
              [&](const char* s, uint32_t n) { return tokenize_into_set(s, n, bloom, true); });
+    reset_set();
+    run_rows("ascii  bloom: tokenizer ASCII path + hash (rule 2)", g_ascii, g_ascii_len,
+             [&](const char* s, uint32_t n) { return tokenize_into_set(s, n, bloom2, false); });
+    reset_set();
+    run_rows("ascii  bloom: tokenizer general path + hash (rule 2)", g_ascii, g_ascii_len,
+             [&](const char* s, uint32_t n) { return tokenize_into_set(s, n, bloom2, true); });
 
     TokenPattern pat;
     if (!token_compile("latency_ms", 10, true, &pat)) return 1;
@@ -156,13 +166,16 @@ int main() {
                  return uint64_t(words_add_bytes(reinterpret_cast<const uint8_t*>(s), n, &g_set));
              });
     reset_set();
-    run_rows("mixed  bloom: tokenizer default (full fold)", g_mixed, g_mixed_len,
+    run_rows("mixed  bloom: tokenizer rule 1 (full fold)", g_mixed, g_mixed_len,
              [&](const char* s, uint32_t n) { return tokenize_into_set(s, n, bloom, false); });
+    reset_set();
+    run_rows("mixed  bloom: tokenizer rule 2 (NFKC_CF, default)", g_mixed, g_mixed_len,
+             [&](const char* s, uint32_t n) { return tokenize_into_set(s, n, bloom2, false); });
     TokenizerOptions folded = bloom;
     folded.norm = TokenNorm::kNFC;
     folded.strip_diacritics = 1;
     reset_set();
-    run_rows("mixed  bloom: tokenizer NFC + strip_diacritics", g_mixed, g_mixed_len,
+    run_rows("mixed  bloom: tokenizer rule 1 NFC + strip_diacritics", g_mixed, g_mixed_len,
              [&](const char* s, uint32_t n) { return tokenize_into_set(s, n, folded, false); });
 
     static const char* const kShortWords[] = {"user_id=4711 ok ", "GET ", "200 ", "level=INFO ", "id ", "ok ",

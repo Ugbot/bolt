@@ -109,11 +109,24 @@ struct NfBuf {
     uint8_t  compat;    // compatibility decomposition (NFKC, NFKD)
     uint8_t  compose;   // recompose (NFC, NFKC)
     Sink*    out;
+    // nfkc_casefold stage A only: emitted code points go to stage B (next,
+    // with its stream-safe count next_ss) instead of to out.
+    NfBuf*    next;
+    uint32_t* next_ss;
 };
+
+bool cf_stage_b(NfBuf* BOLT_RESTRICT b, uint32_t* BOLT_RESTRICT ss, uint32_t x) noexcept;
 
 bool buf_emit(NfBuf* BOLT_RESTRICT b) noexcept {
     assert(b != nullptr && b->out != nullptr);
     assert(b->n <= kNfReorderCp);
+    if (b->next != nullptr) {
+        for (uint32_t i = 0; i < b->n; ++i) {   // bounded: n <= kNfReorderCp
+            if (!cf_stage_b(b->next, b->next_ss, b->cp[i])) return false;
+        }
+        b->n = 0;
+        return true;
+    }
     for (uint32_t i = 0; i < b->n; ++i) {   // bounded: n <= kNfReorderCp
         if (!sink_cp(b->out, b->cp[i])) return false;
     }
@@ -321,6 +334,8 @@ int64_t nf_run(NormForm f, const char* BOLT_RESTRICT s, uint32_t len, uint32_t s
     b.compat = form_compat(f) ? 1 : 0;
     b.compose = form_compose(f) ? 1 : 0;
     b.out = k;
+    b.next = nullptr;
+    b.next_ss = nullptr;
     uint32_t pos = start;
     uint32_t backoff = 0;
     for (uint32_t guard = start; guard < len && pos < len; ++guard) {   // bounded: each step consumes >= 1 byte
@@ -467,7 +482,132 @@ uint32_t copy_ascii_prefix(const char* BOLT_RESTRICT s, uint32_t len, char* BOLT
     return a;
 }
 
+// ---------------------------------------------------------------------------
+// toNFKC_Casefold (G2CHK-1393). Stage A is an NfBuf (canonical, no
+// composition) whose emitted code points go to cf_stage_b; stage B is an
+// NfBuf (canonical, composing) that writes to the sink.
+// ---------------------------------------------------------------------------
+
+// Stage B: x is one NFD code point from stage A. Stream-safe step in E terms
+// (a removed code point leaves *ss as it is), then E(x) into the buffer.
+bool cf_stage_b(NfBuf* BOLT_RESTRICT b, uint32_t* BOLT_RESTRICT ss, uint32_t x) noexcept {
+    assert(b != nullptr && ss != nullptr && b->next == nullptr);
+    assert(x <= kLastCodePoint && *ss <= kNfStreamSafeRun);
+    const NfkcCfRec& r = detail::nfkc_cf_rec(x);
+    const bool mapped = (r.flags & detail::kNfkcCfMapped) != 0;
+    if ((r.flags & detail::kNfkcCfAllNs) != 0) {
+        const uint32_t lead = detail::nfkc_cf_lead_ns(r);
+        if (*ss + lead > kNfStreamSafeRun) {
+            *ss = 0;
+            if (!buf_push(b, kCgj)) return false;
+        }
+        *ss += lead;
+    } else if (!mapped || r.len != 0) {
+        *ss = detail::nfkc_cf_trail_ns(r);
+    }
+    if (!mapped) return buf_push(b, x);
+    assert(r.len <= kNfDecompCp && uint32_t(r.off) + r.len <= kNfkcCfPoolSize);
+    for (uint32_t i = 0; i < r.len; ++i) {   // bounded: len <= kLongestNfkcCfCp
+        if (!buf_push(b, kNfkcCfPool[r.off + i])) return false;
+    }
+    return true;
+}
+
+struct CfPipe {
+    NfBuf    a;      // stage A: NFD
+    NfBuf    b;      // stage B: E, canonical order, composition
+    uint32_t ss_a;   // stage A stream-safe count (NFKD terms)
+    uint32_t ss_b;   // stage B stream-safe count (E terms)
+};
+
+void cf_init(CfPipe* p, Sink* k) noexcept {
+    assert(p != nullptr && k != nullptr);
+    p->a.n = 0;
+    p->a.compat = 0;
+    p->a.compose = 0;
+    p->a.out = k;
+    p->a.next = &p->b;
+    p->a.next_ss = &p->ss_b;
+    p->b.n = 0;
+    p->b.compat = 0;
+    p->b.compose = 1;
+    p->b.out = k;
+    p->b.next = nullptr;
+    p->b.next_ss = nullptr;
+    p->ss_a = 0;
+    p->ss_b = 0;
+    assert(p->a.next == &p->b);
+}
+
+// Both stages flushed, in order: nothing after this point interacts with
+// anything before it (the caller only does this before a restart point).
+BOLT_FORCE_INLINE bool cf_flush(CfPipe* p) noexcept {
+    assert(p != nullptr);
+    const bool ok = buf_flush(&p->a) && buf_flush(&p->b);
+    assert(!ok || (p->a.n == 0 && p->b.n == 0));
+    return ok;
+}
+
+// One valid code point through stage A.
+BOLT_FORCE_INLINE bool cf_feed(CfPipe* p, uint32_t cp) noexcept {
+    assert(p != nullptr && cp <= kLastCodePoint);
+    assert(p->a.next == &p->b && p->ss_a <= kNfStreamSafeRun);
+    if (detail::nf_stream_safe_step(cp, &p->ss_a) && !buf_push(&p->a, kCgj)) return false;
+    return buf_feed(&p->a, cp);
+}
+
+int64_t cf_run(const char* BOLT_RESTRICT s, uint32_t len, InvalidUtf8 inv, Sink* BOLT_RESTRICT k) noexcept {
+    assert(s != nullptr || len == 0);
+    assert(k != nullptr);
+    CfPipe p;
+    cf_init(&p, k);
+    uint32_t pos = 0;
+    for (uint32_t guard = 0; guard < len && pos < len; ++guard) {   // bounded: each step consumes >= 1 byte
+        const uint8_t c0 = static_cast<uint8_t>(s[pos]);
+        bool ok;
+        if (c0 < 0x80u && (pos + 1u == len || static_cast<uint8_t>(s[pos + 1u]) < 0x80u)) {
+            // ASCII followed by ASCII (or the end): a restart point that composes
+            // with nothing after it, and NFKC_CF of ASCII is ASCII lowercase
+            // (both proved by the generator). Written directly.
+            const char lo = static_cast<char>((c0 >= 'A' && c0 <= 'Z') ? c0 + 32u : c0);
+            ok = cf_flush(&p) && sink_put(k, &lo, 1);
+            p.ss_a = 0;
+            p.ss_b = 0;
+            ++pos;
+        } else {
+            const Decoded d = utf8_decode(s, len, pos);
+            assert(d.len >= 1 && pos + d.len <= len);
+            if (!d.ok) {
+                if (inv == InvalidUtf8::kReject) return kUnicodeInvalid;
+                ok = cf_flush(&p);
+                ok = ok && (inv == InvalidUtf8::kCopy ? sink_put(k, s + pos, d.len) : sink_cp(k, kReplacementChar));
+                p.ss_a = 0;
+                p.ss_b = 0;
+            } else {
+                ok = cf_feed(&p, d.cp);
+            }
+            pos += d.len;
+        }
+        if (!ok) return kUnicodeOverflow;
+    }
+    assert(pos == len);
+    return cf_flush(&p) ? 0 : kUnicodeOverflow;
+}
+
 }  // namespace
+
+int64_t nfkc_casefold(const char* BOLT_RESTRICT s, uint32_t len, char* BOLT_RESTRICT dst, uint32_t cap,
+                      InvalidUtf8 inv) noexcept {
+    assert(s != nullptr || len == 0);
+    assert(dst != nullptr || cap == 0);
+    const bool measure = dst == nullptr;
+    Sink k{dst, nullptr, 0, cap, measure ? SinkMode::kMeasure : SinkMode::kWrite, 0};
+    const int64_t rc = cf_run(s, len, inv, &k);
+    if (rc < 0) return rc;
+    if (k.failed) return kUnicodeOverflow;
+    assert(k.n <= nfkc_casefold_bound(len));
+    return static_cast<int64_t>(k.n);
+}
 
 QcValue nf_quick_check(NormForm f, const char* BOLT_RESTRICT s, uint32_t len) noexcept {
     assert(s != nullptr || len == 0);

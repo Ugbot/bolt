@@ -2,7 +2,7 @@
 // Unicode 16.0.0
 // SPDX-License-Identifier: Unicode-3.0
 // Manifest SHA-256: c9578633c44e74a2ca66a8379c2ee07dd936a8bae172e0b4a1c9f8237a293263
-// Table bytes: 289741
+// Table bytes: 395113
 //
 // Derived from the Unicode Character Database (c) Unicode, Inc., under the Unicode
 // License V3; see THIRD_PARTY/unicode-LICENSE and THIRD_PARTY/unicode/manifest.json.
@@ -20,7 +20,7 @@ inline constexpr char     kUnicodeVersion[] = "16.0.0";
 inline constexpr uint32_t kUnicodeVersionMajor = 16;
 inline constexpr uint32_t kUnicodeVersionMinor = 0;
 inline constexpr uint32_t kUnicodeVersionUpdate = 0;
-inline constexpr uint32_t kUnicodeTableVersion = 2;   // bumped on layout/derivation change
+inline constexpr uint32_t kUnicodeTableVersion = 3;   // bumped on layout/derivation change
 inline constexpr char     kUnicodeManifestSha256[] = "c9578633c44e74a2ca66a8379c2ee07dd936a8bae172e0b4a1c9f8237a293263";
 inline constexpr uint32_t kLastCodePoint = 0x10FFFF;
 inline constexpr uint32_t kReplacementChar = 0xFFFD;
@@ -32,11 +32,14 @@ inline constexpr uint32_t kLongestCaselessNonStarterCp = 2;
 inline constexpr uint32_t kLongestCaselessStarterCp = 18;
 inline constexpr uint32_t kLongestDecompositionCp = 18;
 inline constexpr uint32_t kLongestLeadingNonStarters = 2;
+inline constexpr uint32_t kLongestNfkcCfCp = 18;
+inline constexpr uint32_t kLongestNfkcCfLeadingNonStarters = 2;
 inline constexpr uint32_t kLongestScriptExtensions = 23;
 inline constexpr uint32_t kLongestTrailingNonStarters = 3;
 inline constexpr uint32_t kWorstCaseExpansion = 3;
 inline constexpr uint32_t kWorstNfExpansionCanon = 3;
 inline constexpr uint32_t kWorstNfExpansionCompat = 11;
+inline constexpr uint32_t kWorstNfkcCfExpansion = 11;
 
 // ---- enums (numeric values are not an on-disk format; persist names) ----
 
@@ -434,6 +437,17 @@ struct TurkicFold {
     uint32_t cp, fold;
 };
 
+// toNFKC_Casefold, stage B (G2CHK-1393): E(x) = NFD(NFKC_CF(x)) for an NFD code point x.
+// flags: bit 0 mapped (E(x) = kNfkcCfPool[off..off+len), len 0 = removed; else E(x) = x),
+// bit 1 restart point (input may be cut before x), bits 2-3 / 4-5 leading / trailing
+// non-starters of E(x), bit 6 E(x) is non-empty and all non-starters.
+struct NfkcCfRec {
+    uint16_t off;
+    uint8_t  len;
+    uint8_t  flags;
+};
+static_assert(sizeof(NfkcCfRec) == 4, "NfkcCfRec is 4 bytes");
+
 // ---- table geometry ----
 inline constexpr uint32_t kStage1Shift = 8;          // 256-cp blocks
 inline constexpr uint32_t kStage1Entries = 0x1100;
@@ -453,7 +467,10 @@ inline constexpr uint32_t kDecompPoolSize = 6764;
 inline constexpr uint32_t kCompCount = 961;
 inline constexpr uint32_t kScxRangeCount = 174;
 inline constexpr uint32_t kScxPoolSize = 501;
-inline constexpr uint32_t kUnicodeTableBytes = 289741;
+inline constexpr uint32_t kNfkcCfStage2Parts = 1;
+inline constexpr uint32_t kNfkcCfRecordCount = 3950;
+inline constexpr uint32_t kNfkcCfPoolSize = 6137;
+inline constexpr uint32_t kUnicodeTableBytes = 395113;
 
 // ---- tables (src/unicode/bolt_unicode_data.cpp) ----
 // Lookup: blk = kXStage1[cp >> 8]; idx = kXStage2[blk >> kStage2PartShift][blk & kStage2PartMask][cp & 0xFF].
@@ -474,6 +491,10 @@ extern const uint64_t kCompKeys[kCompCount];     // first << 21 | second, sorted
 extern const uint32_t kCompValues[kCompCount];
 extern const ScxRange kScxRanges[kScxRangeCount];
 extern const uint8_t kScxPool[kScxPoolSize];
+extern const uint16_t kNfkcCfStage1[kStage1Entries];
+extern const uint16_t (*const kNfkcCfStage2[kNfkcCfStage2Parts])[256];
+extern const NfkcCfRec kNfkcCfRecords[kNfkcCfRecordCount];
+extern const uint32_t kNfkcCfPool[kNfkcCfPoolSize];
 extern const char* const kScriptNames[kScriptCount];   // PropertyValueAliases long names
 extern const char* const kScriptCodes[kScriptCount];   // ISO 15924 codes
 
@@ -495,11 +516,15 @@ static_assert(kLongestCaselessStarterCp + kNfStreamSafeRun * kLongestCaselessNon
 static_assert(kWorstCaseExpansion <= kCaseExpansion, "kWorstCaseExpansion <= kCaseExpansion");
 static_assert(kWorstNfExpansionCanon <= kNfExpansionCanon, "kWorstNfExpansionCanon <= kNfExpansionCanon");
 static_assert(kWorstNfExpansionCompat <= kNfExpansionCompat, "kWorstNfExpansionCompat <= kNfExpansionCompat");
+static_assert(kLongestNfkcCfCp <= kNfDecompCp, "kLongestNfkcCfCp <= kNfDecompCp");
+static_assert(kLongestNfkcCfLeadingNonStarters + kNfStreamSafeRun + kLongestNfkcCfCp + 1 <= kNfReorderCp, "kLongestNfkcCfLeadingNonStarters + kNfStreamSafeRun + kLongestNfkcCfCp + 1 <= kNfReorderCp");
+static_assert(kWorstNfkcCfExpansion <= kNfkcCfExpansion, "kWorstNfkcCfExpansion <= kNfkcCfExpansion");
 static_assert(kGeneralCategoryCount <= 32, "GeneralCategory fits 5 bits and GcMask");
 static_assert(kGraphemeBreakCount <= 16 && kIndicConjunctBreakCount <= 4, "gcb_incb packing");
 static_assert(kSentenceBreakCount <= 16 && kEastAsianWidthCount <= 8, "sb_eaw packing");
 static_assert(kWordBreakCount <= 32, "WordBreak fits a uint32_t mask");
 static_assert(kBinPropCount <= 64, "BinProp fits uint64_t");
 static_assert(kLongestLeadingNonStarters <= 3 && kLongestTrailingNonStarters <= 3, "2-bit counts");
+static_assert(kLongestNfkcCfLeadingNonStarters <= 3, "NfkcCfRec 2-bit counts");
 
 }  // namespace bolt::unicode

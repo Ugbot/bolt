@@ -93,6 +93,42 @@ int64_t nf_normalize(NormForm f, const char* BOLT_RESTRICT s, uint32_t len, char
                      NfOverlong ol = NfOverlong::kStreamSafe) noexcept;
 
 // ---------------------------------------------------------------------------
+// toNFKC_Casefold (G2CHK-1393; UAX #44 §5.7.5, the NFKC_CF property of
+// DerivedNormalizationProps.txt): map each code point of NFD(X) by NFKC_CF,
+// then NFC. Removes case, compatibility and Default_Ignorable_Code_Point
+// variation ("ﬁ" -> "fi", "Ｆ" -> "f", "²" -> "2", U+00AD -> nothing,
+// "İ" -> "i̇"). Two stages over fixed buffers, no heap:
+//   A: NFD (canonical decomposition and ordering) of the input;
+//   B: each NFD code point x becomes E(x) = NFD(NFKC_CF(x)) (generated
+//      kNfkcCfPool), which is canonically ordered and composed (NFC).
+// Each stage runs the Stream-Safe Text Process (UAX #15 §13) on its own input:
+// stage A in NFKD terms as nf_normalize does, stage B in E terms (a code point
+// NFKC_CF removes leaves the count unchanged, so removing a starter between two
+// mark runs cannot overrun the buffer). A CGJ stage A inserts is removed by
+// NFKC_CF; one stage B inserts stays in the output. So for text with no run of
+// more than 30 non-starters the result is exactly toNFKC_Casefold; with one,
+// it is toNFKC_Casefold of the stream-safe form, as for nf_normalize.
+// Invalid UTF-8 is handled as by nf_normalize (InvalidUtf8). Output convention
+// as nf_normalize: bytes written, kUnicodeOverflow or kUnicodeInvalid;
+// dst == nullptr with cap == 0 measures. src and dst must not overlap.
+// ---------------------------------------------------------------------------
+
+// Proven worst-case output bytes for len input bytes:
+//   len * kNfkcCfExpansion + 2 * (len / 16 + 1)
+// kNfkcCfExpansion bounds the UTF-8 bytes of E over NFD(c) per byte of c
+// (tools/gen_unicode.py proves it over every code point; composition never
+// lengthens, also proved there). The second term is the stage B CGJ
+// allowance: a CGJ needs more than 26 counted non-starters since the previous
+// one, and the generator proves no code point yields more non-starters than
+// its UTF-8 length.
+constexpr uint64_t nfkc_casefold_bound(uint32_t len) noexcept {
+    return uint64_t(len) * kNfkcCfExpansion + 2u * (uint64_t(len / 16u) + 1u);
+}
+
+int64_t nfkc_casefold(const char* BOLT_RESTRICT s, uint32_t len, char* BOLT_RESTRICT dst, uint32_t cap,
+                      InvalidUtf8 inv = InvalidUtf8::kReplace) noexcept;
+
+// ---------------------------------------------------------------------------
 // Code-point-level building blocks shared with caseless_equal_nf (G2CHK-1361,
 // contract §8), so the stream-safe step and canonical ordering exist once.
 // Internal API: names and signatures may change with the contract.

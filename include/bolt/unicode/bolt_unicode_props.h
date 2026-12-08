@@ -330,4 +330,35 @@ BOLT_FORCE_INLINE uint32_t compose_pair(uint32_t a, uint32_t b) noexcept {
     return out;
 }
 
+// ---- toNFKC_Casefold data (G2CHK-1393; bolt_unicode_normalize.h nfkc_casefold) ----
+
+namespace detail {
+
+inline constexpr uint8_t kNfkcCfMapped = 1u;    // E(x) in kNfkcCfPool (length 0 = removed)
+inline constexpr uint8_t kNfkcCfRestart = 2u;   // input may be cut before this code point
+inline constexpr uint8_t kNfkcCfAllNs = 64u;    // E(x) non-empty and all non-starters
+
+BOLT_FORCE_INLINE const NfkcCfRec& nfkc_cf_rec(uint32_t cp) noexcept {
+    assert(cp <= kLastCodePoint);
+    const uint32_t i = cp > kLastCodePoint ? 0 : stage_index(kNfkcCfStage1, kNfkcCfStage2, cp);
+    assert(i < kNfkcCfRecordCount);
+    return kNfkcCfRecords[i];
+}
+BOLT_FORCE_INLINE uint32_t nfkc_cf_lead_ns(const NfkcCfRec& r) noexcept { return (r.flags >> 2) & 3u; }
+BOLT_FORCE_INLINE uint32_t nfkc_cf_trail_ns(const NfkcCfRec& r) noexcept { return (r.flags >> 4) & 3u; }
+
+}  // namespace detail
+
+// True iff toNFKC_Casefold of a string may be computed as the concatenation of
+// toNFKC_Casefold of the part before cp and of the part from cp on, for every
+// prefix: cp's canonical decomposition starts with a starter, NFKC_CF does not
+// remove that starter or map it to a non-starter, the result composes with
+// nothing before it, and cp is not counted as a non-starter by either
+// stream-safe step. ASCII and U+FFFD are restart points; marks, ZWJ, the soft
+// hyphen and Hangul V/T jamo are not.
+BOLT_FORCE_INLINE bool nfkc_cf_restart(uint32_t cp) noexcept {
+    assert(cp <= kLastCodePoint);
+    return (detail::nfkc_cf_rec(cp).flags & detail::kNfkcCfRestart) != 0;
+}
+
 }  // namespace bolt::unicode
