@@ -3391,16 +3391,18 @@ bolt_apply_hardening(test_bolt_iceberg_metadata_legacy)
 add_test(NAME test_bolt_iceberg_metadata_legacy COMMAND test_bolt_iceberg_metadata_legacy)
 # Spark string-core kernels: trim sets, overlay, mask, translate, levenshtein, UTF-8 repair,
 # format_number, to_char / to_number, url_encode / url_decode / parse_url.
+# Header-only kernels: link bolt::kernels, not bolt::bolt, so this unicode-labelled
+# test builds without the compiled libraries (MSVC ctest -L unicode, G2CHK-1363).
 add_executable(test_bolt_text_spark test_bolt_text_spark.cpp)
 target_link_libraries(test_bolt_text_spark
-    PRIVATE bolt::bolt GTest::gtest GTest::gtest_main)
+    PRIVATE bolt::kernels bolt::unicode GTest::gtest GTest::gtest_main)
 bolt_apply_hardening(test_bolt_text_spark)
 add_test(NAME test_bolt_text_spark COMMAND test_bolt_text_spark)
 # The same tests with -DNDEBUG: the release-mode guards (mask() writes U+FFFD for a
 # replacement that is not a scalar value) are only reachable with asserts off (G2CHK-1362).
 add_executable(test_bolt_text_spark_ndebug test_bolt_text_spark.cpp)
 target_link_libraries(test_bolt_text_spark_ndebug
-    PRIVATE bolt::bolt GTest::gtest GTest::gtest_main)
+    PRIVATE bolt::kernels bolt::unicode GTest::gtest GTest::gtest_main)
 target_compile_definitions(test_bolt_text_spark_ndebug PRIVATE NDEBUG)
 bolt_apply_hardening(test_bolt_text_spark_ndebug)
 add_test(NAME test_bolt_text_spark_ndebug COMMAND test_bolt_text_spark_ndebug)

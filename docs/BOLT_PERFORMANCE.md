@@ -905,7 +905,11 @@ C2124 and adds two Windows-only steps to the job that build
 fails. Their first run (run 47971492413, bolt `d5eebb5`) passed 10 of 13:
 `test_bolt_text_spark` still hit C2124 in its own test file, and
 `bolt_unicode_gen_selftest` wrote CRLF in a temporary copy (Python
-`write_text` on Windows). Both are fixed in the commit after it. Until a
+`write_text` on Windows). Both are fixed in the commit after it. The next run (47974639737, `643f291`)
+passed 11 of 13: `test_bolt_text_spark(_ndebug)` compiled but did not link,
+because they linked `bolt::bolt` and so needed `bolt_datetime`,
+`bolt_ingest` and `bolt_parse`, which hit the MSVC breaks above. They test
+header-only kernels and now link `bolt::kernels` only. Until a
 green MSVC `ctest -L unicode` is recorded (contract §12), the lander holds
 G2CHK-1363, or the owner records a waiver on the ticket.
 
