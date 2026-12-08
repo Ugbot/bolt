@@ -181,7 +181,7 @@ inline std::string gen_other(Rng* r, const std::string& s) {
         case 1: o = s; if (!o.empty()) o[r->below(uint32_t(o.size()))] ^= 0x20; return o;
         case 2: {
             std::vector<char> b(uc::case_bound(u32(s)) + 1);
-            const int64_t w = uc::to_upper(s.data(), u32(s), b.data(), u32(s) * 3u);
+            const int64_t w = uc::to_upper(s.data(), u32(s), b.data(), uint32_t(uc::case_bound(u32(s))));
             return std::string(b.data(), w > 0 ? size_t(w) : 0u);
         }
         default: return s;

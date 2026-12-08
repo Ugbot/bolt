@@ -35,6 +35,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "bolt/kernels/bolt_text_tokenize.h"
@@ -567,6 +568,26 @@ inline tx::TokenizerOptions pick_options(Rng* r) {
 
 inline std::string check_tokenize(const std::string& s, uint64_t knob) {
     Rng r{knob};
+    // Completeness: every word segment (search tailoring v1, rule 1) yields
+    // exactly one token with that source range, so no word is dropped. The
+    // word predicate needs a code point in {L*, N*, Pc}, which no fold or NF
+    // form removes, so without the Mn strip the output is never empty. Two
+    // drops are legitimate: a first code point wider than max_token_bytes,
+    // possible only when max_token_bytes < 4 (bolt_text_tokenize.h header),
+    // and a strip that empties the token, e.g. U+FF9F (Lm, WB Extend) alone,
+    // whose NFKC is U+309A (Mn) (libFuzzer reproducer, 2026-12-08).
+    std::vector<std::pair<uint32_t, uint32_t>> words;
+    {
+        const uint32_t len = u32(s);
+        std::vector<uint32_t> bnd(size_t(len) + 1);
+        const uint32_t n =
+            uc::segment_boundaries(uc::BreakKind::kWord, &tx::kSearchWordTailoringV1, s.data(), len, bnd.data(), len + 1);
+        uint32_t beg = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (tx::token_segment_is_word(s.data() + beg, bnd[i] - beg)) words.emplace_back(beg, bnd[i]);
+            beg = bnd[i];
+        }
+    }
     for (int round = 0; round < 2; ++round) {
         const tx::TokenizerOptions o = round == 0 ? tx::TokenizerOptions{} : pick_options(&r);
         std::vector<Tok> a, b, g;
@@ -577,6 +598,18 @@ inline std::string check_tokenize(const std::string& s, uint64_t knob) {
             UFZ_CHAIN(tok_run(s, o, true, &g));
             UFZ_REQUIRE(g == a, "ASCII path (%zu tokens) != general path (%zu tokens)", a.size(), g.size());
         }
+        size_t ti = 0;
+        for (size_t wi = 0; wi < words.size(); ++wi) {
+            if (ti < a.size() && a[ti].b == words[wi].first && a[ti].e == words[wi].second) {
+                ++ti;
+                continue;
+            }
+            UFZ_REQUIRE(o.max_token_bytes < 4u || o.strip_diacritics != 0,
+                        "word segment [%u,%u) has no token (round %d, max %u)", words[wi].first, words[wi].second,
+                        round, o.max_token_bytes);
+        }
+        UFZ_REQUIRE(ti == a.size(), "token %zu source [%u,%u) is not a word segment (round %d)", ti,
+                    ti < a.size() ? a[ti].b : 0u, ti < a.size() ? a[ti].e : 0u, round);
         for (const Tok& t : a) {
             const std::string src = s.substr(t.b, t.e - t.b);
             UFZ_REQUIRE(tx::token_segment_is_word(src.data(), u32(src)), "token source [%u,%u) is not a word", t.b, t.e);
@@ -588,7 +621,8 @@ inline std::string check_tokenize(const std::string& s, uint64_t knob) {
                 const uc::CaseFolding cf =
                     o.fold == tx::TokenFold::kFull ? uc::CaseFolding::kFull : uc::CaseFolding::kSimple;
                 std::vector<char> fb(uc::case_bound(u32(t.text)) + 1);
-                const int64_t w = uc::case_fold(t.text.data(), u32(t.text), fb.data(), u32(t.text) * 3u, cf);
+                const int64_t w = uc::case_fold(t.text.data(), u32(t.text), fb.data(),
+                                                 uint32_t(uc::case_bound(u32(t.text))), cf);
                 UFZ_REQUIRE(w >= 0 && std::string(fb.data(), size_t(w)) == t.text, "token is not fold-stable");
             } else if (!t.trunc) {
                 UFZ_REQUIRE(t.text == src || !uc::utf8_valid(src.data(), u32(src)), "unfolded token != its source");

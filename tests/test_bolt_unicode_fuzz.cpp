@@ -7,9 +7,11 @@
 // long ZWJ chains, RI runs, SB8 / WB6 lookahead over many chunks).
 //
 // Deterministic: BOLT_UNICODE_FUZZ_SEED (default 1363) and
-// BOLT_UNICODE_FUZZ_ITERS (0 or unset = the per-test defaults, aimed at about
-// half of a 30 s Debug ASan/UBSan budget: 2x the first cut, which measured
-// ~3.3 s at -O1 ASan; a number replaces every per-test count). A failure prints the seed, the
+// BOLT_UNICODE_FUZZ_ITERS (0 or unset = the per-test defaults; a number
+// replaces every per-test count). The defaults fit the contract's 30 s budget
+// in the CI sanitizer build (Debug at -O1, ASan + UBSan): 7-11 s measured on
+// Apple M-series, 2026-12-08. A plain -O0 ASan build is about 5x slower
+// (~44 s), so do not judge the budget there. A failure prints the seed, the
 // iteration, the knob and the input bytes in hex; rerun with the same seed to
 // replay.
 

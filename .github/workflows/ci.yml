@@ -69,7 +69,8 @@ jobs:
         run: python3 ci/perf_check.py --build-dir build/${{ matrix.preset }}
 
   # G2CHK-1363: bolt::unicode hardening. The unicode-labelled conformance and
-  # fuzz tests under ASan + UBSan (Debug, recover off), then each libFuzzer
+  # fuzz tests under ASan + UBSan (Debug at -O1 so asserts stay on, recover
+  # off), then each libFuzzer
   # target (tests/fuzz/fuzz_unicode_*.cpp) for a bounded 60 s from a fixed seed,
   # built -O1 without NDEBUG so the kernels' asserts stay on.
   unicode-hardening:
@@ -79,7 +80,11 @@ jobs:
     env:
       CC: clang
       CXX: clang++
-      SAN: -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all
+      # -O1: at -O0 under ASan, library code such as bolt_parquet_source.cpp
+      # (pulled in by the spark tests' bolt::bolt) exceeds the
+      # -Werror=frame-larger-than budget (BOLT_FRAME_BUDGET_BYTES). Debug's
+      # flags add only -g, so this -O1 holds and NDEBUG stays off.
+      SAN: -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all
     steps:
       - uses: actions/checkout@v4
 

@@ -798,12 +798,14 @@ Sources: `benchmarks/bench_1brc.cpp`,
 
 Single thread, 1 MiB inputs unless noted, Release Clang, Apple M-series.
 Benches: `bench_unicode_{props,segment,normalize,case}`, `bench_text_tokenize`.
-Status, 2026-12-08: the numbers below are **collected from the measurements
-recorded when each kernel landed** (commit named per row) plus the G2CHK-1363
-review run. They are not one fresh, same-host run: the G2CHK-1363 re-run under
-`with-lock bench` is still owed (the host was below the with-lock disk floor
-when this section was written). Several rows were taken on a loaded host;
-read ratios, not absolutes.
+
+Status, 2026-12-08: the ASCII table is **one same-host run**, the G2CHK-1363
+review run under `with-lock bench` at bolt `ad5bfd3` (Release, Apple clang).
+Where that run reported a row only as "matches the recorded number within
+noise", the recorded number is kept and its column says so. The non-ASCII
+table is still collected from the measurements recorded when each kernel
+landed (commit named per row); several were taken on a loaded host, so read
+ratios, not absolutes.
 
 ### ASCII path against today's ASCII-only kernels
 
@@ -811,25 +813,34 @@ Target (G2CHK-1363): within a few % of the ASCII-only kernel it replaces.
 
 | Kernel | ASCII path | ASCII-only reference | Ratio | Source |
 |---|---|---|---|---|
-| `utf8_valid` (4 MiB printable ASCII) | 33 GB/s | `encx::utf8_valid` 4.1 GB/s | 8x | 4ecb21c (1350) |
-| `nf_normalize` NFC | 38-40 GB/s (review: ~42) | memcpy 63 GB/s | 0.6x memcpy | d78ba7a (1360) |
-| `nf_normalize` NFC, 16 B / 64 B values | 5.54 / 18.6 GB/s | `utf8_is_ascii`+memcpy 6.68 / 20.6 | 0.83x / 0.90x | 8899ee6 (1360) |
-| `to_upper` / `to_lower` / `case_fold` | ~21 GB/s | `utf8_case_map` ~1.8 GB/s | ~12x | 6eeddbe (1361), 1363 review |
-| `to_title` full | 894-973 MB/s | `utf8_initcap` 1112-1126 MB/s | ~0.83x | d99b01a (1361) |
-| `caseless_equal` (D144) | 1270-1366 MB/s | (no ASCII-only equivalent) | - | d99b01a (1361) |
-| `segment_boundaries` grapheme | 0.49 ns/B (~2 GB/s) | - | - | f8b1c7b (1359) |
-| `segment_boundaries` word | 2.15 ns/B (~0.5 GB/s) | - | - | f8b1c7b (1359), 1363 review |
-| `segment_boundaries` sentence | 0.94 ns/B | - | - | f8b1c7b (1359) |
-| `grapheme_count` | 0.28 ns/B | - | - | f8b1c7b (1359) |
-| tokenizer, Bloom ingest (96 B rows) | 494-527 MB/s | `words_add_bytes` 712-737 MB/s | **~0.70x** | 1363 review |
-| tokenizer, 8 B rows | 371-382 MB/s (19 ns/row) | `words_add_bytes` 766-815 MB/s (9 ns/row) | **~0.48x** | 1363 review |
-| `has_word` via tokenizer | 1138-1326 MB/s | `token_match_one` 6056-6194 MB/s | **~0.2x** (different semantics) | 1363 review |
+| `utf8_valid` (4 MiB printable ASCII) | 33 GB/s | `encx::utf8_valid` 4.1 GB/s | 8x | 4ecb21c (1350); review run: within noise |
+| `utf8_decode` loop | 2834 MB/s | `utf8_cp_decode` 3966 MB/s | **0.71x** | review run |
+| `nf_normalize` NFC | ~42 GB/s | memcpy 63 GB/s | 0.6x memcpy | review run |
+| `nf_normalize` NFC, 16 B values | 5306 MB/s | `utf8_is_ascii`+memcpy 6519 MB/s | **0.81x** | review run |
+| `nf_normalize` NFC, 64 B values | 18.6 GB/s | `utf8_is_ascii`+memcpy 20.6 GB/s | 0.90x | 8899ee6 (1360); review run: within noise |
+| `to_upper` / `to_lower` / `case_fold` | ~20.8 GB/s | `utf8_case_map` 1.46 GB/s | ~14x | review run |
+| `to_title` full | 982 MB/s | `utf8_initcap` 1205 MB/s | **0.81x** | review run |
+| `caseless_equal` (D144) | 1333 MB/s | `to_lower` / `case_fold` ~20 GB/s (no ASCII-only equal) | **~0.07x** (no ASCII fast path) | review run |
+| `segment_boundaries` grapheme | 0.49 ns/B (~2 GB/s) | - | - | f8b1c7b (1359); review run: within noise |
+| `segment_boundaries` word | 2.04 ns/B (~0.5 GB/s) | - | - | review run |
+| `segment_boundaries` sentence | 0.94 ns/B | - | - | f8b1c7b (1359); review run: within noise |
+| `grapheme_count` | 0.28 ns/B | - | - | f8b1c7b (1359); review run: within noise |
+| tokenizer, Bloom ingest (96 B rows) | 498 MB/s | `words_add_bytes` 694 MB/s | **0.72x** | review run |
+| tokenizer, 8 B rows | 324 MB/s | `words_add_bytes` 724 MB/s | **0.45x** | review run |
+| `has_word` via tokenizer | 1331 MB/s | `token_match_one` 6347 MB/s | **0.21x** (different semantics) | review run |
 
-**Target not met** for the word-level kernels: the search tokenizer's ASCII
-path and word break have no whole-run ASCII scan. Tracked as G2CHK-1391; the
-gap is not accepted until the owner says so there. `token_match_one` is ASCII
-case-insensitive only, so it is a ceiling, not a like-for-like baseline
-(contract §10).
+**Target not met** (bold ratios) by these kernels, all tracked on G2CHK-1391
+until fixed or accepted by the owner there:
+
+- the search tokenizer's ASCII path (Bloom ingest, short rows, `has_word`)
+  and word break: no whole-run ASCII scan. `token_match_one` is ASCII
+  case-insensitive only, so it is a ceiling, not a like-for-like baseline
+  (contract §10);
+- `unicode::utf8_decode` against `utf8_cp_decode` (0.71x);
+- `to_title` full against `utf8_initcap` (0.81x);
+- `nf_normalize` NFC on 16 B ASCII values (0.81x): per-call overhead on
+  short values;
+- `caseless_equal`: no ASCII fast path; it runs at the general-path speed.
 
 ### Non-ASCII throughput
 
@@ -852,10 +863,13 @@ below the DuckDB-derived `utf8_case_map` (c8a86f9). After G2CHK-1362 moved
 
 ### Sanitizer and fuzz gates
 
-`ctest -L unicode` under ASan + UBSan (Debug, recover off) and 60 s per
-libFuzzer target (`ctest -L fuzz`, `-DBOLT_BUILD_FUZZERS=ON`) run in CI job
-`unicode-hardening`. Results are recorded on G2CHK-1363. MSVC `ctest -L
-unicode` has not been run (no Windows host); the lander must run it.
+CI job `unicode-hardening` runs `ctest -L unicode` under ASan + UBSan
+(Debug with -O1, recover off) and 60 s per libFuzzer target (`ctest -L
+fuzz`, `-DBOLT_BUILD_FUZZERS=ON`). The job runs on pull requests and on
+main; until it has a green run, the local results on G2CHK-1363 are the only
+record. Those are local macOS runs (Apple clang ASan + UBSan, Homebrew clang
+libFuzzer). MSVC `ctest -L unicode` has not been run (no Windows host): the
+lander runs it or records an owner waiver on G2CHK-1363.
 
 ---
 

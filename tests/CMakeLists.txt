@@ -3089,7 +3089,7 @@ bolt_apply_hardening(bolt_unicode_header_check)
 # no symbol is defined twice. ASan + UBSan are on, recover is off.
 # `ctest -L fuzz` runs each target for BOLT_FUZZ_SECONDS from a fixed seed
 # with a corpus under the build dir; on shared hosts run it as
-# `with-lock fuzz -- ctest -L fuzz`. The seeded GTest test_bolt_unicode_fuzz
+# `with-lock fuzz ctest -L fuzz`. The seeded GTest test_bolt_unicode_fuzz
 # checks the same properties (tests/fuzz/unicode_fuzz_checks.h) in every build.
 option(BOLT_BUILD_FUZZERS "Build the bolt::unicode libFuzzer targets (Clang only)" OFF)
 set(BOLT_FUZZ_SECONDS 60 CACHE STRING "Seconds per libFuzzer target under ctest -L fuzz")
@@ -3465,17 +3465,23 @@ bolt_apply_hardening(test_bolt_iceberg_statistics)
 add_test(NAME test_bolt_iceberg_statistics COMMAND test_bolt_iceberg_statistics)
 
 # G2CHK-1363: `cmake --build <dir> --target bolt_unicode_tests` builds every
-# executable a `unicode`-labelled test runs (derived from the labels, so a new
-# unicode test cannot be left out of CI's build step) plus the header check.
+# executable a `unicode`-labelled test runs plus the header check. The list is
+# derived from the labels: each unicode-labelled test must be named after the
+# target it runs, or be one of the Python-only tests below, and configuration
+# fails otherwise, so a new unicode test cannot be left out of CI's build step.
 # Keep this at the end of the file so every test is already declared.
+set(_bolt_unicode_script_tests bolt_unicode_gen_check bolt_unicode_gen_selftest)
 add_custom_target(bolt_unicode_tests)
 add_dependencies(bolt_unicode_tests bolt_unicode_header_check)
-get_property(_bolt_dir_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
-foreach(_bolt_t IN LISTS _bolt_dir_targets)
-    if(TEST ${_bolt_t})
-        get_test_property(${_bolt_t} LABELS _bolt_t_labels)
-        if(_bolt_t_labels AND "unicode" IN_LIST _bolt_t_labels)
+get_property(_bolt_dir_tests DIRECTORY PROPERTY TESTS)
+foreach(_bolt_t IN LISTS _bolt_dir_tests)
+    get_test_property(${_bolt_t} LABELS _bolt_t_labels)
+    if(_bolt_t_labels AND "unicode" IN_LIST _bolt_t_labels)
+        if(TARGET ${_bolt_t})
             add_dependencies(bolt_unicode_tests ${_bolt_t})
+        elseif(NOT _bolt_t IN_LIST _bolt_unicode_script_tests)
+            message(FATAL_ERROR "bolt_unicode_tests: unicode-labelled test '${_bolt_t}' has no target of the same "
+                                "name; name the test after its executable or add it to _bolt_unicode_script_tests")
         endif()
     endif()
 endforeach()
