@@ -886,32 +886,27 @@ point to one with no context. `to_title` full runs at about a third of
 
 ### Sanitizer and fuzz gates
 
-CI job `unicode-hardening` runs `ctest -L unicode` under ASan + UBSan
+CI job `unicode-asan-ubsan-fuzz` runs `ctest -L unicode` under ASan + UBSan
 (Debug with -O1, recover off) and 60 s per libFuzzer target (`ctest -L
 fuzz`, `-DBOLT_BUILD_FUZZERS=ON`). The job runs on pull requests and on
 main. Its first green run is GitHub Actions run 47967297051 (PR #6, bolt
 `e220617`); local macOS runs (Apple clang ASan + UBSan, Homebrew clang
 libFuzzer) are recorded on G2CHK-1363.
 
-MSVC: the `windows-msvc` job of that run (job 147144207975) built and failed
-on MSVC breaks that are already on main, outside bolt::unicode:
-`__builtin_add_overflow` in `bolt_groupby_fold.inc:185`, `__int128` in
-`bolt_frame_bounds.h:46` and several tests, and C2124 (a constant `1.0 / 0.0`)
-in `bolt_text_fn.h:281`. bolt_unicode and the unicode test executables
-compiled, except `test_bolt_text_spark` (labelled `unicode`) and
-`bench_unicode_case`, which include `bolt_text_fn.h`. G2CHK-1363 fixes that
-C2124 and adds two Windows-only steps to the job that build
-`bolt_unicode_tests` and run `ctest -L unicode` even when the full MSVC build
-fails. Their first run (run 47971492413, bolt `d5eebb5`) passed 10 of 13:
-`test_bolt_text_spark` still hit C2124 in its own test file, and
-`bolt_unicode_gen_selftest` wrote CRLF in a temporary copy (Python
-`write_text` on Windows). Both are fixed in the commit after it. The next run (47974639737, `643f291`)
-passed 11 of 13: `test_bolt_text_spark(_ndebug)` compiled but did not link,
-because they linked `bolt::bolt` and so needed `bolt_datetime`,
-`bolt_ingest` and `bolt_parse`, which hit the MSVC breaks above. They test
-header-only kernels and now link `bolt::kernels` only. Until a
-green MSVC `ctest -L unicode` is recorded (contract §12), the lander holds
-G2CHK-1363, or the owner records a waiver on the ticket.
+MSVC: the full `windows-msvc` build fails on breaks that are already on main,
+outside bolt::unicode: `__builtin_*_overflow` (`bolt_groupby_fold.inc:185`,
+`bolt_calendar_arith.h`), `__int128` (`bolt_frame_bounds.h:46` and several
+tests), `__builtin_bswap64` (`bolt_yaml.cpp`) and `std::aligned_alloc`
+(`bolt_zstd.cpp`). So the job has two Windows-only steps that build
+`bolt_unicode_tests` and run `ctest -L unicode` even when the full build
+fails. Getting them green took three fixes on G2CHK-1363: C2124 (a constant
+`1.0 / 0.0`) in `bolt_text_fn.h:281` and `test_bolt_text_spark.cpp`;
+`gen_unicode_test.py` writing CRLF through `write_text` on Windows; and
+`test_bolt_text_spark(_ndebug)` linking `bolt::bolt` (and so the broken
+compiled libraries) for header-only kernels, now `bolt::kernels`. Run
+47977437234 (job 147178200157, bolt `07ff591`) is the first green MSVC
+`ctest -L unicode`: 13 of 13 (contract §12). The job as a whole still fails
+on the full MSVC build.
 
 ---
 
