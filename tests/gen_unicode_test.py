@@ -50,10 +50,10 @@ class Outputs(unittest.TestCase):
             for rel, text in self.outputs.items():
                 p = Path(tmp) / rel
                 p.parent.mkdir(parents=True)
-                p.write_text(text, encoding="utf-8")
+                p.write_bytes(text.encode("utf-8"))   # bytes: write_text would emit CRLF on Windows
             gen.check(self.outputs, tmp)
             p = Path(tmp) / gen.OUT_SOURCE
-            p.write_text(p.read_text(encoding="utf-8").replace("0x", "0X", 1), encoding="utf-8")
+            p.write_bytes(p.read_bytes().replace(b"0x", b"0X", 1))
             with self.assertRaisesRegex(gen.GenError, "stale output"):
                 gen.check(self.outputs, tmp)
             p.unlink()

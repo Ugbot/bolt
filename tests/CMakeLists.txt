@@ -3081,6 +3081,49 @@ add_library(bolt_unicode_header_check OBJECT ${_bolt_unicode_hc_srcs})
 target_link_libraries(bolt_unicode_header_check PRIVATE bolt::kernels bolt::unicode)
 bolt_apply_hardening(bolt_unicode_header_check)
 
+# G2CHK-1363: libFuzzer targets for bolt::unicode (contract §12). Off by
+# default and Clang only. The core's sources are compiled again into
+# bolt_unicode_fuzzlib with -fsanitize=fuzzer-no-link so libFuzzer sees
+# coverage inside the kernels, not only in the harness; the targets link that
+# copy plus bolt::core (the tokenizer is header-only), never bolt::unicode, so
+# no symbol is defined twice. ASan + UBSan are on, recover is off.
+# `ctest -L fuzz` runs each target for BOLT_FUZZ_SECONDS from a fixed seed
+# with a corpus under the build dir; on shared hosts run it as
+# `with-lock fuzz ctest -L fuzz`. The seeded GTest test_bolt_unicode_fuzz
+# checks the same properties (tests/fuzz/unicode_fuzz_checks.h) in every build.
+option(BOLT_BUILD_FUZZERS "Build the bolt::unicode libFuzzer targets (Clang only)" OFF)
+set(BOLT_FUZZ_SECONDS 60 CACHE STRING "Seconds per libFuzzer target under ctest -L fuzz")
+if(BOLT_BUILD_FUZZERS)
+    if(MSVC OR NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "BOLT_BUILD_FUZZERS needs Clang with libFuzzer (got ${CMAKE_CXX_COMPILER_ID})")
+    endif()
+    set(_bolt_fuzz_san -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g)
+    file(GLOB _bolt_fuzz_core_srcs CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../src/unicode/*.cpp)
+    add_library(bolt_unicode_fuzzlib STATIC ${_bolt_fuzz_core_srcs})
+    target_link_libraries(bolt_unicode_fuzzlib PUBLIC bolt::core)
+    target_include_directories(bolt_unicode_fuzzlib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+    # Same no-exceptions / no-RTTI / warning policy as the shipped bolt_unicode.
+    bolt_apply_hardening(bolt_unicode_fuzzlib)
+    target_compile_options(bolt_unicode_fuzzlib PRIVATE -fsanitize=fuzzer-no-link ${_bolt_fuzz_san})
+    foreach(_bolt_fz IN ITEMS segment normalize case tokenize)
+        set(_t fuzz_unicode_${_bolt_fz})
+        add_executable(${_t} fuzz/${_t}.cpp)
+        target_link_libraries(${_t} PRIVATE bolt_unicode_fuzzlib)
+        bolt_apply_hardening(${_t})
+        target_compile_options(${_t} PRIVATE -fsanitize=fuzzer ${_bolt_fuzz_san})
+        target_link_options(${_t} PRIVATE -fsanitize=fuzzer ${_bolt_fuzz_san})
+        # Writable corpus under the build dir (new finds land there), seeded
+        # read-only from the checked-in tests/fuzz/corpus/<target> so CI does
+        # not start cold.
+        set(_corpus ${CMAKE_CURRENT_BINARY_DIR}/fuzz_corpus/${_bolt_fz})
+        file(MAKE_DIRECTORY ${_corpus})
+        add_test(NAME ${_t}
+                 COMMAND ${_t} -max_total_time=${BOLT_FUZZ_SECONDS} -seed=1363 -max_len=4096 -timeout=30
+                         -rss_limit_mb=4096 ${_corpus} ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus/${_bolt_fz})
+        set_tests_properties(${_t} PROPERTIES LABELS fuzz TIMEOUT 1800)
+    endforeach()
+endif()
+
 # L1a loud sweep: one injection per cap that used to drop/clamp/overrun.
 add_executable(test_bolt_loud_caps test_bolt_loud_caps.cpp)
 target_link_libraries(test_bolt_loud_caps
@@ -3348,16 +3391,18 @@ bolt_apply_hardening(test_bolt_iceberg_metadata_legacy)
 add_test(NAME test_bolt_iceberg_metadata_legacy COMMAND test_bolt_iceberg_metadata_legacy)
 # Spark string-core kernels: trim sets, overlay, mask, translate, levenshtein, UTF-8 repair,
 # format_number, to_char / to_number, url_encode / url_decode / parse_url.
+# Header-only kernels: link bolt::kernels, not bolt::bolt, so this unicode-labelled
+# test builds without the compiled libraries (MSVC ctest -L unicode, G2CHK-1363).
 add_executable(test_bolt_text_spark test_bolt_text_spark.cpp)
 target_link_libraries(test_bolt_text_spark
-    PRIVATE bolt::bolt GTest::gtest GTest::gtest_main)
+    PRIVATE bolt::kernels bolt::unicode GTest::gtest GTest::gtest_main)
 bolt_apply_hardening(test_bolt_text_spark)
 add_test(NAME test_bolt_text_spark COMMAND test_bolt_text_spark)
 # The same tests with -DNDEBUG: the release-mode guards (mask() writes U+FFFD for a
 # replacement that is not a scalar value) are only reachable with asserts off (G2CHK-1362).
 add_executable(test_bolt_text_spark_ndebug test_bolt_text_spark.cpp)
 target_link_libraries(test_bolt_text_spark_ndebug
-    PRIVATE bolt::bolt GTest::gtest GTest::gtest_main)
+    PRIVATE bolt::kernels bolt::unicode GTest::gtest GTest::gtest_main)
 target_compile_definitions(test_bolt_text_spark_ndebug PRIVATE NDEBUG)
 bolt_apply_hardening(test_bolt_text_spark_ndebug)
 add_test(NAME test_bolt_text_spark_ndebug COMMAND test_bolt_text_spark_ndebug)
@@ -3420,3 +3465,25 @@ add_executable(test_bolt_iceberg_statistics test_bolt_iceberg_statistics.cpp)
 target_link_libraries(test_bolt_iceberg_statistics PRIVATE bolt::bolt bolt::lakehouse GTest::gtest GTest::gtest_main)
 bolt_apply_hardening(test_bolt_iceberg_statistics)
 add_test(NAME test_bolt_iceberg_statistics COMMAND test_bolt_iceberg_statistics)
+
+# G2CHK-1363: `cmake --build <dir> --target bolt_unicode_tests` builds every
+# executable a `unicode`-labelled test runs plus the header check. The list is
+# derived from the labels: each unicode-labelled test must be named after the
+# target it runs, or be one of the Python-only tests below, and configuration
+# fails otherwise, so a new unicode test cannot be left out of CI's build step.
+# Keep this at the end of the file so every test is already declared.
+set(_bolt_unicode_script_tests bolt_unicode_gen_check bolt_unicode_gen_selftest)
+add_custom_target(bolt_unicode_tests)
+add_dependencies(bolt_unicode_tests bolt_unicode_header_check)
+get_property(_bolt_dir_tests DIRECTORY PROPERTY TESTS)
+foreach(_bolt_t IN LISTS _bolt_dir_tests)
+    get_test_property(${_bolt_t} LABELS _bolt_t_labels)
+    if(_bolt_t_labels AND "unicode" IN_LIST _bolt_t_labels)
+        if(TARGET ${_bolt_t})
+            add_dependencies(bolt_unicode_tests ${_bolt_t})
+        elseif(NOT _bolt_t IN_LIST _bolt_unicode_script_tests)
+            message(FATAL_ERROR "bolt_unicode_tests: unicode-labelled test '${_bolt_t}' has no target of the same "
+                                "name; name the test after its executable or add it to _bolt_unicode_script_tests")
+        endif()
+    endif()
+endforeach()

@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <limits>
 #include <string>
 
 #include "bolt/kernels/bolt_text_numfmt.h"
@@ -193,8 +194,9 @@ TEST(BoltTextNumfmt, FormatNumber) {
     EXPECT_EQ(fmt_f64(0.0005, 3), "0.000");              // ... except at 5e-n, n >= 4 (the JVM's DecimalFormat)
     EXPECT_EQ(fmt_f64(-0.00005, 4), "-0.0000");
     EXPECT_EQ(fmt_f64(-0.4, 0), "-0");
-    EXPECT_EQ(fmt_f64(0.0 / 0.0, 2), "NaN");
-    EXPECT_EQ(fmt_f64(1.0 / 0.0, 2), "\xE2\x88\x9E");
+    // numeric_limits, not 0.0 / 0.0 and 1.0 / 0.0: MSVC rejects a constant division by zero (C2124).
+    EXPECT_EQ(fmt_f64(std::numeric_limits<double>::quiet_NaN(), 2), "NaN");
+    EXPECT_EQ(fmt_f64(std::numeric_limits<double>::infinity(), 2), "\xE2\x88\x9E");
     EXPECT_EQ(fmt_f64(999.995, 2), "1,000.00");
     EXPECT_EQ(fmt_i64(-12345, 0), "-12,345");
     EXPECT_EQ(fmt_i64(5, 2), "5.00");
