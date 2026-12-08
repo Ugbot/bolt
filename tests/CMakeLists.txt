@@ -3081,6 +3081,43 @@ add_library(bolt_unicode_header_check OBJECT ${_bolt_unicode_hc_srcs})
 target_link_libraries(bolt_unicode_header_check PRIVATE bolt::kernels bolt::unicode)
 bolt_apply_hardening(bolt_unicode_header_check)
 
+# G2CHK-1363: libFuzzer targets for bolt::unicode (contract §12). Off by
+# default and Clang only. The core's sources are compiled again into
+# bolt_unicode_fuzzlib with -fsanitize=fuzzer-no-link so libFuzzer sees
+# coverage inside the kernels, not only in the harness; the targets link that
+# copy plus bolt::core (the tokenizer is header-only), never bolt::unicode, so
+# no symbol is defined twice. ASan + UBSan are on, recover is off.
+# `ctest -L fuzz` runs each target for BOLT_FUZZ_SECONDS from a fixed seed
+# with a corpus under the build dir; on shared hosts run it as
+# `with-lock fuzz -- ctest -L fuzz`. The seeded GTest test_bolt_unicode_fuzz
+# checks the same properties (tests/fuzz/unicode_fuzz_checks.h) in every build.
+option(BOLT_BUILD_FUZZERS "Build the bolt::unicode libFuzzer targets (Clang only)" OFF)
+set(BOLT_FUZZ_SECONDS 60 CACHE STRING "Seconds per libFuzzer target under ctest -L fuzz")
+if(BOLT_BUILD_FUZZERS)
+    if(MSVC OR NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "BOLT_BUILD_FUZZERS needs Clang with libFuzzer (got ${CMAKE_CXX_COMPILER_ID})")
+    endif()
+    set(_bolt_fuzz_san -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g)
+    file(GLOB _bolt_fuzz_core_srcs CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../src/unicode/*.cpp)
+    add_library(bolt_unicode_fuzzlib STATIC ${_bolt_fuzz_core_srcs})
+    target_link_libraries(bolt_unicode_fuzzlib PUBLIC bolt::core)
+    target_include_directories(bolt_unicode_fuzzlib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+    target_compile_options(bolt_unicode_fuzzlib PRIVATE -fsanitize=fuzzer-no-link ${_bolt_fuzz_san})
+    foreach(_bolt_fz IN ITEMS segment normalize case tokenize)
+        set(_t fuzz_unicode_${_bolt_fz})
+        add_executable(${_t} fuzz/${_t}.cpp)
+        target_link_libraries(${_t} PRIVATE bolt_unicode_fuzzlib)
+        target_compile_options(${_t} PRIVATE -fsanitize=fuzzer ${_bolt_fuzz_san})
+        target_link_options(${_t} PRIVATE -fsanitize=fuzzer ${_bolt_fuzz_san})
+        set(_corpus ${CMAKE_CURRENT_BINARY_DIR}/fuzz_corpus/${_bolt_fz})
+        file(MAKE_DIRECTORY ${_corpus})
+        add_test(NAME ${_t}
+                 COMMAND ${_t} -max_total_time=${BOLT_FUZZ_SECONDS} -seed=1363 -max_len=4096 -timeout=30
+                         -rss_limit_mb=4096 ${_corpus})
+        set_tests_properties(${_t} PROPERTIES LABELS fuzz TIMEOUT 1800)
+    endforeach()
+endif()
+
 # L1a loud sweep: one injection per cap that used to drop/clamp/overrun.
 add_executable(test_bolt_loud_caps test_bolt_loud_caps.cpp)
 target_link_libraries(test_bolt_loud_caps

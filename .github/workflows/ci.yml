@@ -67,3 +67,55 @@ jobs:
       - name: Perf gate (Linux Clang)
         if: matrix.label == 'linux-clang'
         run: python3 ci/perf_check.py --build-dir build/${{ matrix.preset }}
+
+  # G2CHK-1363: bolt::unicode hardening. The unicode-labelled conformance and
+  # fuzz tests under ASan + UBSan (Debug, recover off), then each libFuzzer
+  # target (tests/fuzz/fuzz_unicode_*.cpp) for a bounded 60 s from a fixed seed,
+  # built -O1 without NDEBUG so the kernels' asserts stay on.
+  unicode-hardening:
+    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    name: unicode-asan-ubsan-fuzz
+    env:
+      CC: clang
+      CXX: clang++
+      SAN: -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja
+        uses: seanmiddleditch/gha-setup-ninja@v5
+
+      - name: Install libzstd
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libzstd-dev pkg-config
+
+      - name: Configure (ASan + UBSan)
+        run: >
+          cmake -S . -B build/san -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          -DBOLT_BUILD_TESTS=ON -DBOLT_BUILD_BENCHMARKS=OFF -DBOLT_BUILD_VULKAN=OFF
+          "-DCMAKE_CXX_FLAGS=$SAN" "-DCMAKE_C_FLAGS=$SAN" "-DCMAKE_EXE_LINKER_FLAGS=$SAN"
+
+      - name: Build unicode tests (ASan + UBSan)
+        run: >
+          cmake --build build/san --parallel 4 --target
+          test_bolt_unicode_props test_bolt_unicode_segment test_bolt_unicode_normalize
+          test_bolt_unicode_case test_bolt_unicode_fuzz test_bolt_text_tokenize test_bolt_pystr
+          test_bolt_unicode_duckdb_oracle test_bolt_unicode_cpython_oracle bolt_unicode_header_check
+
+      - name: ctest -L unicode (ASan + UBSan)
+        run: ctest --test-dir build/san -L unicode --output-on-failure --parallel 2 --timeout 1500
+
+      - name: Configure (libFuzzer)
+        run: >
+          cmake -S . -B build/fuzz -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g"
+          -DBOLT_BUILD_TESTS=ON -DBOLT_BUILD_BENCHMARKS=OFF -DBOLT_BUILD_VULKAN=OFF
+          -DBOLT_BUILD_FUZZERS=ON -DBOLT_FUZZ_SECONDS=60
+
+      - name: Build fuzz targets
+        run: >
+          cmake --build build/fuzz --parallel 4 --target
+          fuzz_unicode_segment fuzz_unicode_normalize fuzz_unicode_case fuzz_unicode_tokenize
+
+      - name: Fuzz (60 s per target)
+        run: ctest --test-dir build/fuzz -L fuzz --output-on-failure --parallel 2
