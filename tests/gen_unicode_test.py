@@ -232,6 +232,23 @@ class Parsing(unittest.TestCase):
         with self.assertRaisesRegex(gen.GenError, "X.txt:2: @missing line not applied"):
             f.check_missing_handled()
 
+    def test_nfkc_cf_map_needs_its_missing_line(self):
+        # G2CHK-1393: NFKC_CF is derived, so its @missing line must say <code point> (identity).
+        f = self.ucd_file("00AD ; NFKC_CF;\n0041 ; NFKC_CF; 0061\n")
+        with self.assertRaisesRegex(gen.GenError, "no NFKC_CF @missing line"):
+            gen.Ucd._nfkc_cf_map(None, f)
+        f = self.ucd_file("# @missing: 0000..10FFFF; NFKC_CF; 0020\n00AD ; NFKC_CF;\n")
+        with self.assertRaisesRegex(gen.GenError, "unexpected NFKC_CF @missing"):
+            gen.Ucd._nfkc_cf_map(None, f)
+        f = self.ucd_file("# @missing: 0000..10FFFF; NFKC_CF; <code point>\n0041 ; NFKC_CF; 0061\n"
+                          "0041 ; NFKC_CF; 0062\n")
+        with self.assertRaisesRegex(gen.GenError, "duplicate NFKC_CF entry"):
+            gen.Ucd._nfkc_cf_map(None, f)
+        f = self.ucd_file("# @missing: 0000..10FFFF; NFKC_CF; <code point>\n0041 ; NFKC_CF; 0061\n")
+        with self.assertRaisesRegex(gen.GenError, "NFKC_CF section changed shape"):
+            gen.Ucd._nfkc_cf_map(None, f)
+        f.check_missing_handled()
+
     def test_malformed_missing_fails(self):
         with self.assertRaises(gen.GenError):
             self.ucd_file("# @missing: 0000..10FFFF\n")
@@ -288,10 +305,15 @@ class Caps(unittest.TestCase):
         t.consts = {"kLongestDecompositionCp": 18, "kLongestCaseMappingCp": 3, "kLongestScriptExtensions": 23,
                     "kLongestLeadingNonStarters": 2, "kLongestCaselessStarterCp": 18,
                     "kLongestCaselessNonStarterCp": 2, "kWorstCaseExpansion": 3, "kWorstNfExpansionCanon": 3,
-                    "kWorstNfExpansionCompat": 11}
+                    "kWorstNfExpansionCompat": 11, "kLongestNfkcCfCp": 18, "kLongestNfkcCfLeadingNonStarters": 2,
+                    "kWorstNfkcCfExpansion": 11}
         t._check_caps()
         t.caps = dict(t.caps, kNfDecompCp=17)
         with self.assertRaisesRegex(gen.GenError, "kLongestDecompositionCp = 18 > kNfDecompCp = 17"):
+            t._check_caps()
+        t.caps = gen.read_caps(ROOT / gen.LIMITS_HEADER)
+        t.caps = dict(t.caps, kNfkcCfExpansion=10)
+        with self.assertRaisesRegex(gen.GenError, "kWorstNfkcCfExpansion = 11 > kNfkcCfExpansion = 10"):
             t._check_caps()
 
 

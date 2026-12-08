@@ -18,6 +18,7 @@ inline constexpr uint32_t kNfStreamSafeRun     = 30;    // UAX #15 §13 non-star
 inline constexpr uint32_t kNfReorderCp         = 64;    // canonical-ordering buffer (proof in contract §7)
 inline constexpr uint32_t kNfExpansionCanon    = 3;     // UTF-8 byte expansion NFC/NFD (UAX #15 §9; generator proves)
 inline constexpr uint32_t kNfExpansionCompat   = 11;    // UTF-8 byte expansion NFKC/NFKD (generator proves)
+inline constexpr uint32_t kNfkcCfExpansion     = 11;    // UTF-8 byte expansion of nfkc_casefold before the CGJ allowance (generator proves)
 inline constexpr uint32_t kCaselessSegCp       = 256;   // per-side segment buffer for caseless_equal_nf (§8)
 inline constexpr uint32_t kScriptExtCap        = 32;    // max scripts in one Script_Extensions set
 inline constexpr uint32_t kSegStateBytes       = 64;    // static_assert(sizeof(SegmentState) <= this)
@@ -25,5 +26,7 @@ inline constexpr uint32_t kTokenizeChunkBytes  = 256;   // bytes per segment_fee
 inline constexpr uint32_t kTokenMaxBytesCap    = 1024;  // upper bound on TokenizerOptions::max_token_bytes
 inline constexpr uint32_t kTokenSrcFactor      = 4;     // source prefix examined = factor * max_token_bytes
 inline constexpr uint32_t kTokenStackScratchBytes = 16384; // cursor + scratch budget for stack-only consumers (§10)
+inline constexpr uint32_t kTokenCfUnitBytes    = 64;    // word rule 2: source bytes per NFKC_CF unit before a forced cut (G2CHK-1393)
+inline constexpr uint32_t kTokenCfWindowUnits  = 128;   // word rule 2: NFKC_CF units per tokenizer window (G2CHK-1393)
 
 }  // namespace bolt::unicode
