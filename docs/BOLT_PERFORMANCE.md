@@ -794,6 +794,71 @@ Sources: `benchmarks/bench_1brc.cpp`,
 
 ---
 
+## Unicode (bolt::unicode, G2CHK-1358 / G2CHK-1363)
+
+Single thread, 1 MiB inputs unless noted, Release Clang, Apple M-series.
+Benches: `bench_unicode_{props,segment,normalize,case}`, `bench_text_tokenize`.
+Status, 2026-12-08: the numbers below are **collected from the measurements
+recorded when each kernel landed** (commit named per row) plus the G2CHK-1363
+review run. They are not one fresh, same-host run: the G2CHK-1363 re-run under
+`with-lock bench` is still owed (the host was below the with-lock disk floor
+when this section was written). Several rows were taken on a loaded host;
+read ratios, not absolutes.
+
+### ASCII path against today's ASCII-only kernels
+
+Target (G2CHK-1363): within a few % of the ASCII-only kernel it replaces.
+
+| Kernel | ASCII path | ASCII-only reference | Ratio | Source |
+|---|---|---|---|---|
+| `utf8_valid` (4 MiB printable ASCII) | 33 GB/s | `encx::utf8_valid` 4.1 GB/s | 8x | 4ecb21c (1350) |
+| `nf_normalize` NFC | 38-40 GB/s (review: ~42) | memcpy 63 GB/s | 0.6x memcpy | d78ba7a (1360) |
+| `nf_normalize` NFC, 16 B / 64 B values | 5.54 / 18.6 GB/s | `utf8_is_ascii`+memcpy 6.68 / 20.6 | 0.83x / 0.90x | 8899ee6 (1360) |
+| `to_upper` / `to_lower` / `case_fold` | ~21 GB/s | `utf8_case_map` ~1.8 GB/s | ~12x | 6eeddbe (1361), 1363 review |
+| `to_title` full | 894-973 MB/s | `utf8_initcap` 1112-1126 MB/s | ~0.83x | d99b01a (1361) |
+| `caseless_equal` (D144) | 1270-1366 MB/s | (no ASCII-only equivalent) | - | d99b01a (1361) |
+| `segment_boundaries` grapheme | 0.49 ns/B (~2 GB/s) | - | - | f8b1c7b (1359) |
+| `segment_boundaries` word | 2.15 ns/B (~0.5 GB/s) | - | - | f8b1c7b (1359), 1363 review |
+| `segment_boundaries` sentence | 0.94 ns/B | - | - | f8b1c7b (1359) |
+| `grapheme_count` | 0.28 ns/B | - | - | f8b1c7b (1359) |
+| tokenizer, Bloom ingest (96 B rows) | 494-527 MB/s | `words_add_bytes` 712-737 MB/s | **~0.70x** | 1363 review |
+| tokenizer, 8 B rows | 371-382 MB/s (19 ns/row) | `words_add_bytes` 766-815 MB/s (9 ns/row) | **~0.48x** | 1363 review |
+| `has_word` via tokenizer | 1138-1326 MB/s | `token_match_one` 6056-6194 MB/s | **~0.2x** (different semantics) | 1363 review |
+
+**Target not met** for the word-level kernels: the search tokenizer's ASCII
+path and word break have no whole-run ASCII scan. Tracked as G2CHK-1391; the
+gap is not accepted until the owner says so there. `token_match_one` is ASCII
+case-insensitive only, so it is a ceiling, not a like-for-like baseline
+(contract §10).
+
+### Non-ASCII throughput
+
+| Kernel | Input | Throughput | Reference | Source |
+|---|---|---|---|---|
+| `utf8_valid` | multi-byte mixed | 404 MB/s | `encx::utf8_valid` 535 MB/s | 4ecb21c (1350) |
+| `segment_boundaries` | mixed scripts | 1.7-2.2 ns/B | - | f8b1c7b (1359) |
+| `nf_normalize` NFC | already-NFC non-ASCII (fast-path scan) | 0.56-0.72 GB/s | - | d78ba7a (1360) |
+| `nf_normalize` NFC | Polish, one decomposed char first | 0.70 GB/s | - | 130c22f (1360) |
+| `nf_normalize` | slow path (decompose/reorder/compose) | 95-215 MB/s | - | 130c22f (1360) |
+| `to_upper` full | mixed scripts | 668-688 MB/s | `utf8_case_map` 874-882 MB/s | c8a86f9 (1361) |
+| `to_lower` full | mixed scripts | 476-534 MB/s | `utf8_case_map` 874-882 MB/s | c8a86f9 (1361) |
+| `caseless_equal_nf` D145 / D146 | Polish | 111-114 / 110-111 MB/s | - | d99b01a (1361) |
+| tokenizer, general path | 96 B rows | ~3.8 ns/B | - | contract §10 note (1351) |
+
+On mixed text the full mappings and Final_Sigma context run about 20-45%
+below the DuckDB-derived `utf8_case_map` (c8a86f9). After G2CHK-1362 moved
+`utf8_case_map` itself onto the core, its mixed non-ASCII upper runs about
+10-15% slower than before and ASCII is unchanged at 1.1-1.19 GB/s (8e711ed).
+
+### Sanitizer and fuzz gates
+
+`ctest -L unicode` under ASan + UBSan (Debug, recover off) and 60 s per
+libFuzzer target (`ctest -L fuzz`, `-DBOLT_BUILD_FUZZERS=ON`) run in CI job
+`unicode-hardening`. Results are recorded on G2CHK-1363. MSVC `ctest -L
+unicode` has not been run (no Windows host); the lander must run it.
+
+---
+
 ## Further Reading
 
 - `docs/BOLT_DESIGN.md` — gap analysis vs. Arrow, migration phases

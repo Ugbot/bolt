@@ -7,9 +7,9 @@
 // long ZWJ chains, RI runs, SB8 / WB6 lookahead over many chunks).
 //
 // Deterministic: BOLT_UNICODE_FUZZ_SEED (default 1363) and
-// BOLT_UNICODE_FUZZ_ITERS (0 or unset = the per-test defaults, sized so the
-// whole binary finishes in well under 30 s in a Debug ASan/UBSan build; a
-// number replaces every per-test count). A failure prints the seed, the
+// BOLT_UNICODE_FUZZ_ITERS (0 or unset = the per-test defaults, aimed at about
+// half of a 30 s Debug ASan/UBSan budget: 2x the first cut, which measured
+// ~3.3 s at -O1 ASan; a number replaces every per-test count). A failure prints the seed, the
 // iteration, the knob and the input bytes in hex; rerun with the same seed to
 // replay.
 
@@ -67,26 +67,26 @@ void fuzz(const char* what, uint64_t salt, uint64_t n, uint32_t max_bytes, F che
 }
 
 TEST(UnicodeFuzz, Utf8) {
-    fuzz("utf8", 0x11, iters(20000), 256, [](const std::string& s, uint64_t, Rng*) { return check_utf8(s); });
+    fuzz("utf8", 0x11, iters(40000), 256, [](const std::string& s, uint64_t, Rng*) { return check_utf8(s); });
 }
 
 TEST(UnicodeFuzz, Segment) {
-    fuzz("segment", 0x22, iters(1500), 512,
+    fuzz("segment", 0x22, iters(3000), 512,
          [](const std::string& s, uint64_t k, Rng*) { return check_segment(s, k); });
 }
 
 TEST(UnicodeFuzz, Normalize) {
-    fuzz("normalize", 0x33, iters(1500), 512,
+    fuzz("normalize", 0x33, iters(3000), 512,
          [](const std::string& s, uint64_t k, Rng*) { return check_normalize(s, k); });
 }
 
 TEST(UnicodeFuzz, Case) {
-    fuzz("case", 0x44, iters(1500), 512,
+    fuzz("case", 0x44, iters(3000), 512,
          [](const std::string& s, uint64_t, Rng* r) { return check_case(s, gen_other(r, s)); });
 }
 
 TEST(UnicodeFuzz, Tokenize) {
-    fuzz("tokenize", 0x55, iters(1500), 1024,
+    fuzz("tokenize", 0x55, iters(3000), 1024,
          [](const std::string& s, uint64_t k, Rng*) { return check_tokenize(s, k); });
 }
 
@@ -146,7 +146,7 @@ TEST(UnicodeFuzz, LongInputs) {
 
 // Longer generated inputs: fewer of them, every check.
 TEST(UnicodeFuzz, AllChecksLongGenerated) {
-    fuzz("all", 0x66, iters(40), 8192,
+    fuzz("all", 0x66, iters(80), 8192,
          [](const std::string& s, uint64_t k, Rng* r) { return check_all(s, gen_other(r, s), k); });
 }
 

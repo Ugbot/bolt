@@ -95,12 +95,10 @@ jobs:
           -DBOLT_BUILD_TESTS=ON -DBOLT_BUILD_BENCHMARKS=OFF -DBOLT_BUILD_VULKAN=OFF
           "-DCMAKE_CXX_FLAGS=$SAN" "-DCMAKE_C_FLAGS=$SAN" "-DCMAKE_EXE_LINKER_FLAGS=$SAN"
 
+      # bolt_unicode_tests depends on every target whose test carries the
+      # `unicode` label (tests/CMakeLists.txt), so this list cannot drift.
       - name: Build unicode tests (ASan + UBSan)
-        run: >
-          cmake --build build/san --parallel 4 --target
-          test_bolt_unicode_props test_bolt_unicode_segment test_bolt_unicode_normalize
-          test_bolt_unicode_case test_bolt_unicode_fuzz test_bolt_text_tokenize test_bolt_pystr
-          test_bolt_unicode_duckdb_oracle test_bolt_unicode_cpython_oracle bolt_unicode_header_check
+        run: cmake --build build/san --parallel 4 --target bolt_unicode_tests
 
       - name: ctest -L unicode (ASan + UBSan)
         run: ctest --test-dir build/san -L unicode --output-on-failure --parallel 2 --timeout 1500

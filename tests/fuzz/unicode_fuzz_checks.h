@@ -192,9 +192,14 @@ inline std::string check_one_kind(uc::BreakKind k, const uc::WordTailoring* t, c
     std::vector<uint64_t> want(whole.begin(), whole.begin() + n), got;
     std::vector<std::vector<uint32_t>> parts;
     parts.push_back({});                                    // one chunk
-    if (len <= 4096) {                                      // 1-byte chunks
+    {                                                       // 1-byte chunks (every length, incl. the long inputs)
         std::vector<uint32_t> c;
         for (uint32_t i = 1; i < len; ++i) c.push_back(i);
+        parts.push_back(c);
+    }
+    if (len > uc::kTokenizeChunkBytes) {                    // the tokenizer's own kTokenizeChunkBytes stride
+        std::vector<uint32_t> c;
+        for (uint32_t i = uc::kTokenizeChunkBytes; i < len; i += uc::kTokenizeChunkBytes) c.push_back(i);
         parts.push_back(c);
     }
     if (len <= 48) for (uint32_t i = 0; i <= len; ++i) parts.push_back({i});   // every single split, incl. empty
@@ -404,6 +409,16 @@ inline std::string case_run(const CaseCfg& c, const std::string& s, NfOut* res) 
     return "";
 }
 
+// True when the UAX #15 §13 stream-safe process (counted in NFKD terms, as
+// caseless_equal_nf runs it) inserts no CGJ into s and s holds none itself,
+// i.e. caseless_equal_nf answers exactly D145/D146 for s.
+inline bool ss_clean(const std::string& s) {
+    if (count_cp(s, uc::kCgj) != 0) return false;
+    NfOut r;
+    if (!nf_run(uc::NormForm::kNFKD, s, uc::InvalidUtf8::kReplace, uc::NfOverlong::kReject, &r).empty()) return false;
+    return r.rc >= 0;
+}
+
 inline std::string check_case(const std::string& s, const std::string& other) {
     const bool valid = uc::utf8_valid(s.data(), u32(s));
     const uint32_t units = unit_count(s);
@@ -466,20 +481,38 @@ inline std::string check_case(const std::string& s, const std::string& other) {
             UFZ_REQUIRE(uc::caseless_equal_nf(x.data(), u32(x), x.data(), u32(x), kinds[k]),
                         "caseless_equal_nf kind %d not reflexive", k);
             if (k == 0) UFZ_REQUIRE(e == d, "caseless_equal_nf(kDefault) %d != caseless_equal %d", e, d);
-            if (d && k > 0) UFZ_REQUIRE(e, "D144 match but caseless_equal_nf kind %d says no", k);
+            // No D144 => D145/D146 implication: D145/D146 apply NFD before
+            // folding, so U+0345 (ccc 240) reorders. U+0345 U+0323 ~ U+03B9
+            // U+0323 under D144 but not under D145 (regression in
+            // test_bolt_unicode_case).
+        }
+        // D145 => D146: D146(X) = NFKD(CF(NFKD(D145-inner))) and NFKD(Z) =
+        // NFKD(NFD(Z)), so D146 is a function of D145's value. Only exact when
+        // neither side gets a stream-safe CGJ (the documented §8 deviation).
+        if (ss_clean(x) && ss_clean(y) &&
+            uc::caseless_equal_nf(x.data(), u32(x), y.data(), u32(y), uc::Caseless::kCanonical)) {
+            UFZ_REQUIRE(uc::caseless_equal_nf(x.data(), u32(x), y.data(), u32(y), uc::Caseless::kCompatibility),
+                        "D145 match but D146 says no");
         }
     }
-    // D145/D146 accept canonical / compatibility equivalents when no CGJ is involved
-    // (the documented stream-safe deviation applies only to runs over 30).
-    NfOut nfd, nfkc;
+    // D145 and D146 both start from NFD(X), so they accept every canonical
+    // equivalent: x ~ NFD(x) and x ~ NFC(x) under kCanonical and
+    // kCompatibility. Compatibility equivalents are NOT accepted in general:
+    // D146 starts from NFD, not NFKD, so U+1FBC U+FF9F gives a i U+309A while
+    // its NFKC form gives a U+309A i (regression in test_bolt_unicode_case).
+    // Skipped when a stream-safe CGJ is involved (the documented deviation).
+    NfOut nfd, nfc;
     UFZ_CHAIN(nf_run(uc::NormForm::kNFD, s, uc::InvalidUtf8::kReplace, uc::NfOverlong::kStreamSafe, &nfd));
-    UFZ_CHAIN(nf_run(uc::NormForm::kNFKC, s, uc::InvalidUtf8::kReplace, uc::NfOverlong::kStreamSafe, &nfkc));
-    if (count_cp(s, uc::kCgj) == 0 && count_cp(nfd.out, uc::kCgj) == 0 && count_cp(nfkc.out, uc::kCgj) == 0) {
-        UFZ_REQUIRE(uc::caseless_equal_nf(s.data(), u32(s), nfd.out.data(), u32(nfd.out), uc::Caseless::kCanonical),
-                    "D145: x !~ NFD(x)");
-        UFZ_REQUIRE(
-            uc::caseless_equal_nf(s.data(), u32(s), nfkc.out.data(), u32(nfkc.out), uc::Caseless::kCompatibility),
-            "D146: x !~ NFKC(x)");
+    UFZ_CHAIN(nf_run(uc::NormForm::kNFC, s, uc::InvalidUtf8::kReplace, uc::NfOverlong::kStreamSafe, &nfc));
+    if (ss_clean(s) && ss_clean(nfd.out) && ss_clean(nfc.out)) {
+        const std::string* eqv[2] = {&nfd.out, &nfc.out};
+        for (int q = 0; q < 2; ++q) {
+            const std::string& t = *eqv[q];
+            UFZ_REQUIRE(uc::caseless_equal_nf(s.data(), u32(s), t.data(), u32(t), uc::Caseless::kCanonical),
+                        "D145: x !~ %s(x)", q ? "NFC" : "NFD");
+            UFZ_REQUIRE(uc::caseless_equal_nf(s.data(), u32(s), t.data(), u32(t), uc::Caseless::kCompatibility),
+                        "D146: x !~ %s(x)", q ? "NFC" : "NFD");
+        }
     }
     return "";
 }

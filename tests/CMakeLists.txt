@@ -3102,18 +3102,24 @@ if(BOLT_BUILD_FUZZERS)
     add_library(bolt_unicode_fuzzlib STATIC ${_bolt_fuzz_core_srcs})
     target_link_libraries(bolt_unicode_fuzzlib PUBLIC bolt::core)
     target_include_directories(bolt_unicode_fuzzlib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+    # Same no-exceptions / no-RTTI / warning policy as the shipped bolt_unicode.
+    bolt_apply_hardening(bolt_unicode_fuzzlib)
     target_compile_options(bolt_unicode_fuzzlib PRIVATE -fsanitize=fuzzer-no-link ${_bolt_fuzz_san})
     foreach(_bolt_fz IN ITEMS segment normalize case tokenize)
         set(_t fuzz_unicode_${_bolt_fz})
         add_executable(${_t} fuzz/${_t}.cpp)
         target_link_libraries(${_t} PRIVATE bolt_unicode_fuzzlib)
+        bolt_apply_hardening(${_t})
         target_compile_options(${_t} PRIVATE -fsanitize=fuzzer ${_bolt_fuzz_san})
         target_link_options(${_t} PRIVATE -fsanitize=fuzzer ${_bolt_fuzz_san})
+        # Writable corpus under the build dir (new finds land there), seeded
+        # read-only from the checked-in tests/fuzz/corpus/<target> so CI does
+        # not start cold.
         set(_corpus ${CMAKE_CURRENT_BINARY_DIR}/fuzz_corpus/${_bolt_fz})
         file(MAKE_DIRECTORY ${_corpus})
         add_test(NAME ${_t}
                  COMMAND ${_t} -max_total_time=${BOLT_FUZZ_SECONDS} -seed=1363 -max_len=4096 -timeout=30
-                         -rss_limit_mb=4096 ${_corpus})
+                         -rss_limit_mb=4096 ${_corpus} ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus/${_bolt_fz})
         set_tests_properties(${_t} PROPERTIES LABELS fuzz TIMEOUT 1800)
     endforeach()
 endif()
@@ -3457,3 +3463,19 @@ add_executable(test_bolt_iceberg_statistics test_bolt_iceberg_statistics.cpp)
 target_link_libraries(test_bolt_iceberg_statistics PRIVATE bolt::bolt bolt::lakehouse GTest::gtest GTest::gtest_main)
 bolt_apply_hardening(test_bolt_iceberg_statistics)
 add_test(NAME test_bolt_iceberg_statistics COMMAND test_bolt_iceberg_statistics)
+
+# G2CHK-1363: `cmake --build <dir> --target bolt_unicode_tests` builds every
+# executable a `unicode`-labelled test runs (derived from the labels, so a new
+# unicode test cannot be left out of CI's build step) plus the header check.
+# Keep this at the end of the file so every test is already declared.
+add_custom_target(bolt_unicode_tests)
+add_dependencies(bolt_unicode_tests bolt_unicode_header_check)
+get_property(_bolt_dir_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(_bolt_t IN LISTS _bolt_dir_targets)
+    if(TEST ${_bolt_t})
+        get_test_property(${_bolt_t} LABELS _bolt_t_labels)
+        if(_bolt_t_labels AND "unicode" IN_LIST _bolt_t_labels)
+            add_dependencies(bolt_unicode_tests ${_bolt_t})
+        endif()
+    endif()
+endforeach()

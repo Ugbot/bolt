@@ -22,7 +22,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     const size_t k = size < 8 ? size : 8;
     if (k) std::memcpy(&knob, data, k);
     const std::string s(reinterpret_cast<const char*>(data) + k, size - k);
-    const std::string err = check_utf8(s).empty() ? check_segment(s, knob) : check_utf8(s);
+    std::string err = check_utf8(s);
+    if (err.empty()) err = check_segment(s, knob);
     if (!err.empty()) {
         std::fprintf(stderr, "fuzz_unicode_segment: %s\n", err.c_str());
         std::abort();

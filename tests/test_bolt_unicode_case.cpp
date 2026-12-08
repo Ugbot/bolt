@@ -405,6 +405,9 @@ TEST(UnicodeCase, FinalSigma) {
     EXPECT_EQ(run(lf, "\u02B0Σ"), "\u02B0ς");
     EXPECT_EQ(run(lf, "\u02B0\u0301Σ"), "\u02B0\u0301ς");
     EXPECT_EQ(run(lf, " \u0345Σ\u0345 "), " \u0345σ\u0345 ");
+    // G2CHK-1363 review: CPython's str.lower differs on these (it skips U+0345).
+    EXPECT_EQ(run(lf, "ΑΣ\u0345 "), "ασ\u0345 ");
+    EXPECT_EQ(run(lf, "Α\u0345Σ"), "α\u0345ς");
     EXPECT_EQ(run(lower_f(CaseMapping::kSimple), "ΣΑΣ"), "σασ");   // kSimple: no Final_Sigma
     EXPECT_EQ(run(upper_f(CaseMapping::kFull), "σας"), "ΣΑΣ");
     // Long Case_Ignorable runs on both sides.
@@ -957,6 +960,28 @@ TEST(UnicodeCase, CaselessNfContractExamples) {
     EXPECT_TRUE(ceq_nf("ﬃ", "FFI", D146));
     EXPECT_TRUE(ceq_nf("①", "1", D146));
     EXPECT_FALSE(ceq_nf("①", "1", D145));
+}
+
+// G2CHK-1363 review: D144 does not imply D145, and D146 does not accept every
+// compatibility equivalent (it starts from NFD, not NFKD). The fuzz harness
+// once asserted both; these pin the correct answers.
+TEST(UnicodeCase, CaselessNfNotImpliedByDefault) {
+    const Caseless D144 = Caseless::kDefault, D145 = Caseless::kCanonical, D146 = Caseless::kCompatibility;
+    // U+0345 U+0323 vs its fold U+03B9 U+0323: NFD reorders U+0323 (ccc 220)
+    // before U+0345 (ccc 240), so D145 compares U+0323 U+03B9 with U+03B9 U+0323.
+    EXPECT_TRUE(ceq_nf("\u0345\u0323", "\u03B9\u0323", D144));
+    EXPECT_FALSE(ceq_nf("\u0345\u0323", "\u03B9\u0323", D145));
+    EXPECT_FALSE(ceq_nf("\u0345\u0323", "\u03B9\u0323", D146));
+    EXPECT_TRUE(ceq_nf("\u03B1\u0345\u0301", "\u03B1\u03B9\u0301", D144));
+    EXPECT_FALSE(ceq_nf("\u03B1\u0345\u0301", "\u03B1\u03B9\u0301", D145));
+    EXPECT_FALSE(ceq_nf("\u03B1\u0345\u0301", "\u03B1\u03B9\u0301", D146));
+    // x = U+1FBC U+FF9F, NFKC(x) = U+1FBC U+309A. D146(x) = a i U+309A but
+    // D146(NFKC x) = a U+309A i (U+309A ccc 8 sorts before U+0345 ccc 240).
+    for (const char* x : {"\u1FBC\uFF9F", "\u1FFC\uFF9F"}) {
+        const std::string y = std::string(x).substr(0, 3) + "\u309A";
+        EXPECT_FALSE(ceq_nf(x, y, D146)) << x;
+        EXPECT_FALSE(ceq_nf(x, y, D145)) << x;
+    }
 }
 
 TEST(UnicodeCase, CaselessNfEveryCodePointAgainstReference) {
