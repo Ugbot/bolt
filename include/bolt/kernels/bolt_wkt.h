@@ -3,6 +3,7 @@
 // XY/XYZ/XYM/XYZM, bounded nesting/coordinates/bytes, no heap or exceptions.
 // A null destination measures output. Scratch may be written on failure;
 // *size publishes only on success. WKB validation shares bolt_wkb.h.
+#include "bolt/kernels/bolt_float_parse.h"
 #include "bolt/kernels/bolt_wkb.h"
 #include <bit>
 #include <charconv>

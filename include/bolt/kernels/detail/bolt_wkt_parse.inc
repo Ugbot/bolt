@@ -8,8 +8,8 @@ struct Parse {
         assert(value);assert(in.at<=in.n);
         const auto previous=in.at;in.skip();if(in.at==in.n)return false;
         if(in.bytes[in.at]=='+')++in.at;
-        const auto result=std::from_chars(in.bytes+in.at,in.bytes+in.n,*value,std::chars_format::general);
-        if(result.ec!=std::errc{} || result.ptr==in.bytes+in.at || !std::isfinite(*value))return false;
+        const auto result=float_chars::f64_from_chars(in.bytes+in.at,in.bytes+in.n,value);
+        if(result.status!=float_chars::ParseStatus::ok || result.ptr==in.bytes+in.at || !std::isfinite(*value))return false;
         // A leading '+' cannot be followed by another sign.
         if(previous<in.at && in.bytes[in.at-1u]=='+' && (in.bytes[in.at]=='+' || in.bytes[in.at]=='-'))return false;
         in.at=static_cast<uint32_t>(result.ptr-in.bytes);return count();
