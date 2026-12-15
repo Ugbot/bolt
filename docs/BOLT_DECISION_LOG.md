@@ -263,4 +263,30 @@ false skips in both directions once a second rule exists (`CrossTagPageAdmits`).
 that the page rule keeps every token the query rule makes, and then the probe must also carry the page rule's hashes. Cost: a
 column re-declared to a new rule reads its older files unpruned until compaction rewrites them under the new tag.
 
-**Not done:** the Unicode tag itself (phase 2, after G2CHK-1351).
+**Not done:** the Unicode tag itself (phase 2, after G2CHK-1351). Done below.
+
+### Decision: word-filter tag 2 is word rule 2 (G2CHK-1353, 2026-12-15)
+
+**Problem:** the v1 filter keeps no non-ASCII word ("kradzież" is stored as "kradzie"), so a Polish search can never prune.
+Word rule 2 (`uax29-16.0.0-nfkccf-v2`, G2CHK-1393) is the default search rule for new indexes; its pages need a filter whose
+words are rule 2 tokens.
+
+**Decision:** tag 2 `kBloomWordsUnicodeV2`, name `bloom-words-uax29-nfkccf-v2`, fixed for good. Its words are the tokens of
+`tokenize_next` under exactly `kBloomV2TokenOptions` = {word_rule 2, fold kFull, norm kNone, strip_diacritics 0,
+max_token_bytes 64 = `kBloomWordMaxBytes`} (the only tuple rule 2 accepts at 64): toNFKC_Casefold of the whole value (pinned
+UCD 16.0.0), UAX #29 words under `kSearchWordTailoringV1`, a segment is a token iff it holds L*/Nd/Nl/No/Pc, cut to 64 bytes at
+a code-point boundary (a longer word is a prefix test, a necessary condition as for v1). Each token's bytes go through
+`hash_bytes_wyhash3_v1` unchanged, 0 stored as 1. A query word is answerable iff rule 2 cuts it, alone, into exactly one token
+spanning all its bytes (`query_hash`); otherwise it is not hashed ("foo.bar", "½", a trailing comma), and the storage engine
+refuses it by name. Pinned in `test_bolt_text_bloom` `V2HashGolden` (computed at this commit; seven of its ten row hashes are
+the v1 values pinned from b4fef1e, since rule 2 equals rule 0 lowered on ASCII).
+
+The writer keeps a `TokenCursor` and `kBloomV2Scratch` (778) bytes on the stack per row (static_assert against
+`kTokenStackScratchBytes`); no heap, bounded by `nfkc_casefold_bound(n)` tokens per row.
+
+**Cross-tag rule kept:** v1 and v2 hash identical values for ASCII words, yet they still answer only for themselves: a v1 page's
+non-ASCII text is cut differently (v1 "Straße" -> "stra", "e"), so a v2 "strasse" probe of a v1 page would skip it falsely
+(`V1V2PagesSideBySide`). A column re-declared to v2 reads its v1 files unpruned until compaction rewrites them.
+
+**Not done (other tickets):** callers that cut query words under rule 2 (chukonu lower_mdb_pushdown / marbledb_scan_bapi,
+G2CHK-1352); the cross-surface conformance row for tag 2 (Gestalt2 `selectors_for`, G2CHK-1357 follow-up).
