@@ -264,3 +264,28 @@ that the page rule keeps every token the query rule makes, and then the probe mu
 column re-declared to a new rule reads its older files unpruned until compaction rewrites them under the new tag.
 
 **Not done:** the Unicode tag itself (phase 2, after G2CHK-1351).
+
+### Decision: has_word / has_phrase under a named word rule (G2CHK-1352, 2026-12-15)
+
+**Problem:** `bolt_text_search.h` (G2CHK-1198) defines a word as `[A-Za-z0-9_]` and folds ASCII only, so
+`has_word_ci(text, 'kradzież')` cannot be asked and `has_word_ci(text, 'kradzie')` hits "Kradzież".
+
+**Decision:** `bolt_text_word_search.h` compiles a `WordSearchPattern` under a word rule it records: rule 0
+`ascii-word-v0` is the G2CHK-1198 search unchanged (`token_match_one`), rule 2 `uax29-16.0.0-nfkccf-v2` (the default of
+`bolt_text_tokenize.h`) tokenizes the pattern once and every row it cannot decide on the ASCII path. A match is k consecutive
+row tokens equal to the pattern's k tokens (folded bytes when case-insensitive, the word's own source bytes when
+case-sensitive) whose separators, and the pattern's leading and trailing separators, are the same bytes. On ASCII text
+that is exactly rule 0's answer, so an ASCII pattern on an ASCII row keeps rule 0's SIMD path, and a case-sensitive search
+rejects every row lacking the pattern's bytes with `bytes_find` first (test `AsciiRowsAnswerAsRule0` drives both paths).
+The row matcher is a shift-and over at most `kWordSearchMaxTokens` (128) pattern tokens, cursor and scratch on the stack
+(`kWordSearchStackBytes` within `kTokenStackScratchBytes`). Rule 1 is refused by name: its identity includes an option tuple
+that belongs to an index declaration.
+
+**Alternatives rejected:** comparing the raw row with the folded pattern bytes (not a filter: the row is neither folded nor
+normalised, see the tokenizer header); phrases as token sequences with any separator (changes the G2CHK-1198 answers:
+`has_phrase_ci('IMAGES HM')` must not hit "images/hm"); folding separators too (a separator has no case in ASCII, and
+under NFKC_Casefold it can become a word, e.g. circled letters).
+
+**Cost:** a non-ASCII row is tokenized (~3.8 ns/B on the rule-2 general path against ~0.17 ns/B for `token_match_one`,
+`bench_text_tokenize`). A page filter answers for rule 0 words only today (Bloom tag 1); words of a rule-2 search are not
+handed to it until the Unicode tag exists (G2CHK-1353).

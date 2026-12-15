@@ -169,7 +169,9 @@
 // (max 64: "x"*64 is a token of "x"*65), which token_match_one rejects. Any
 // other row, or any other needle, is tokenized. has_word defines a needle as
 // exactly one token; a needle that tokenizes to 0 or 2+ tokens is the
-// consumer's to define (phrase or AND semantics) in its own ticket. Tests:
+// consumer's to define (phrase or AND semantics) in its own ticket; for
+// has_word / has_phrase that is bolt_text_word_search.h (G2CHK-1352: a phrase
+// is consecutive tokens with byte-equal separators). Tests:
 // SingleNeedlePrefilterExactness. Cost of tokenizing every row
 // (bench_text_tokenize, Release, Apple M-series, 96 B rows; varies with host
 // load): about 0.7-1.1 ns/B on the ASCII path and ~3.8 ns/B on the general

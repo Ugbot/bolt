@@ -50,6 +50,9 @@ inline constexpr std::uint32_t kNumFmtMaxItems = 96;       // format items (digi
 // bolt_text_search.h
 inline constexpr std::uint32_t kRegexLiteralMax = 64;
 inline constexpr std::uint32_t kTokenMaxNeedle = 255;
+// bolt_text_word_search.h (G2CHK-1352)
+inline constexpr std::uint32_t kWordSearchMaxTokens = 128;     // words of one has_word / has_phrase pattern (2 x 64-bit state)
+inline constexpr std::uint32_t kWordSearchMappedBytes = 1024;  // folded bytes of those words, in all
 // bolt_text_spark.h
 inline constexpr std::uint32_t kEditMaxChars = 8192;   // levenshtein: code points of the shorter string
 }  // namespace bolt::kernels::text
