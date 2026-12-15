@@ -26,6 +26,23 @@
 // never prunes: "cannot skip", never a false skip. See "Algorithm tags and
 // dispatch" below for the cross-tag rule and how a tag is added.
 //
+// TAG 2, kBloomWordsUnicodeV2 "bloom-words-uax29-nfkccf-v2" (G2CHK-1353): the
+// words are the tokens of search word rule 2, "uax29-16.0.0-nfkccf-v2"
+// (bolt_text_tokenize.h: toNFKC_Casefold of the value, then UAX #29 words of
+// Unicode 16.0.0 under kSearchWordTailoringV1), under exactly the options
+// kBloomV2TokenOptions: fold kFull, norm kNone, strip_diacritics 0,
+// max_token_bytes kBloomWordMaxBytes (64), the only tuple rule 2 accepts at 64.
+// A token is already folded and cut to at most 64 bytes at a code-point
+// boundary (a longer word is hashed on that prefix: a necessary condition, as
+// for v1); its bytes go through hash_bytes_wyhash3_v1 unchanged (0 stored as
+// 1). A query word is answerable iff rule 2 cuts it, alone, into exactly one
+// token spanning all of its bytes; the probe hashes that token. On all-ASCII
+// input rule 2 equals rule 0 lowered (the tokenizer's ASCII invariant), so a
+// v2 hash of an ASCII word equals its v1 hash; the tags still never answer
+// for each other (a page's non-ASCII text splits differently under them).
+// The writer keeps a TokenCursor and kBloomV2Scratch bytes on the stack (both
+// within kTokenStackScratchBytes, asserted).
+//
 // Nothing allocates: the caller owns the slot array and the block array.
 #pragma once
 
@@ -38,6 +55,7 @@
 #include "bolt/bolt_port.h"
 #include "bolt/bolt_types.h"
 #include "bolt/join/bolt_sbbf.h"
+#include "bolt/kernels/bolt_text_tokenize.h"
 
 namespace bolt {
 namespace kernels {
@@ -174,6 +192,68 @@ struct BloomRuleAsciiV1 {
     }
 };
 
+// ---- Tag 2: word rule 2 tokens (G2CHK-1353) ----------------------------------
+
+// The one option tuple of tag 2 (persisted with the tag: changing any field is a new tag).
+inline constexpr TokenizerOptions kBloomV2TokenOptions = {TokenFold::kFull, TokenNorm::kNone, 0, kBloomWordMaxBytes,
+                                                          kWordRuleVersionV2};
+inline constexpr uint32_t kBloomV2Scratch = static_cast<uint32_t>(token_scratch_bound(kBloomV2TokenOptions));
+static_assert(tokenizer_options_valid(kBloomV2TokenOptions, kBloomV2Scratch), "tag 2 options are valid rule 2 options");
+static_assert(kBloomV2Scratch == kBloomWordMaxBytes + 714u, "tag 2 scratch: a 64-byte token plus one unit's mapping");
+static_assert(sizeof(TokenCursor) + kBloomV2Scratch <= ::bolt::unicode::kTokenStackScratchBytes,
+              "tag 2 keeps its cursor and scratch on the stack");
+
+// Hash of one rule-2 token (already folded, 1..kBloomWordMaxBytes bytes): no further folding.
+BOLT_FORCE_INLINE uint64_t bloom_token_hash(const char* t, uint32_t len) noexcept {
+    assert(t != nullptr && len >= 1u);
+    assert(len <= kBloomWordMaxBytes);
+    const uint64_t h = hash_bytes_wyhash3_v1(t, len);
+    return h == 0u ? 1u : h;
+}
+
+// The v2 rule (kBloomWordsUnicodeV2): word rule 2 tokens at kBloomV2TokenOptions, hashed by bloom_token_hash.
+struct BloomRuleUnicodeV2 {
+    static constexpr uint8_t kTag = 2;                  // kBloomWordsUnicodeV2
+    // Writer: the tokens of bytes[0, n) into the set. False: the set filled.
+    static BOLT_FORCE_INLINE bool add_bytes(const uint8_t* b, uint32_t n, WordSet* s) noexcept {
+        assert(b != nullptr || n == 0u);
+        assert(s != nullptr);
+        TokenCursor c;
+        char buf[kBloomV2Scratch];
+        Token t;
+        token_cursor_init(&c);
+        const char* v = reinterpret_cast<const char*>(b);
+        // bounded: every token holds >= 1 mapped byte, and the mapping of n bytes is at most nfkc_casefold_bound(n)
+        const uint64_t cap = ::bolt::unicode::nfkc_casefold_bound(n) + 1u;
+        for (uint64_t k = 0; k < cap; ++k) {
+            if (tokenize_next(&c, v, n, kBloomV2TokenOptions, &t, buf, kBloomV2Scratch) == 0u) return true;
+            assert(t.len >= 1u && t.len <= kBloomWordMaxBytes);
+            if (!wordset_add(s, bloom_token_hash(buf, t.len))) return false;
+        }
+        assert(false && "rule 2 tokenizer passed its token bound");
+        return false;                                   // release: no filter for the page (admits it)
+    }
+    // Query: the hash of one required word. False unless rule 2 cuts the word, alone, into exactly one token that
+    // spans all of its bytes: anything else ("foo.bar", "x y", "1/2", a leading or trailing separator) is not one
+    // token of any page, and a hash of a part would skip pages that match.
+    static BOLT_FORCE_INLINE bool query_hash(const uint8_t* w, uint32_t len, uint64_t* h) noexcept {
+        assert(h != nullptr);
+        assert(w != nullptr || len == 0u);
+        if (len == 0u) return false;
+        TokenCursor c;
+        char buf[kBloomV2Scratch];
+        Token t;
+        token_cursor_init(&c);
+        const char* v = reinterpret_cast<const char*>(w);
+        if (tokenize_next(&c, v, len, kBloomV2TokenOptions, &t, buf, kBloomV2Scratch) == 0u) return false;
+        if (t.src_begin != 0u || t.src_end != len) return false;
+        const uint64_t hv = bloom_token_hash(buf, t.len);
+        if (tokenize_next(&c, v, len, kBloomV2TokenOptions, &t, buf, kBloomV2Scratch) != 0u) return false;
+        *h = hv;
+        return true;
+    }
+};
+
 // The v1 entry points (G2CHK-1198), unchanged.
 BOLT_FORCE_INLINE bool words_add_views(const StringView* v, const uint8_t* validity, int64_t voff, int64_t n,
                                        const char* overflow, WordSet* s) noexcept {
@@ -208,7 +288,8 @@ BOLT_FORCE_INLINE bool bloom_has_all(const SbbfBlock* blocks, uint32_t num_block
 // or hash is a new tag. Registry (also BOLT_DECISION_LOG.md, G2CHK-1353):
 //   0  kBloomWordAlgoNone   no filter
 //   1  kBloomWordsAsciiV1   fixed for good: the G2CHK-1198 rule above
-// To add one (phase 2: the Unicode word rule on bolt::unicode, G2CHK-1351): a
+//   2  kBloomWordsUnicodeV2 fixed for good: word rule 2 tokens (TAG 2 above)
+// To add one: a
 // rule struct like BloomRuleAsciiV1 (kTag, add_bytes, query_hash), its
 // enumerator below, a case in each switch of this section, and
 // kBloomWordAlgoMax raised. Tags are dense: every tag in 1..kBloomWordAlgoMax
@@ -226,15 +307,19 @@ BOLT_FORCE_INLINE bool bloom_has_all(const SbbfBlock* blocks, uint32_t num_block
 enum BloomWordAlgo : uint8_t {
     kBloomWordAlgoNone = 0,     // no filter
     kBloomWordsAsciiV1 = 1,     // [A-Za-z0-9_] words, ASCII-folded, 64-byte prefix, hash_bytes_wyhash3_v1
+    kBloomWordsUnicodeV2 = 2,   // word rule 2 tokens (NFKC_CF, UAX #29), 64-byte cut, hash_bytes_wyhash3_v1
 };
-inline constexpr uint8_t kBloomWordAlgoMax = kBloomWordsAsciiV1;   // the highest registered tag
+inline constexpr uint8_t kBloomWordAlgoMax = kBloomWordsUnicodeV2;   // the highest registered tag
 static_assert(BloomRuleAsciiV1::kTag == kBloomWordsAsciiV1, "the v1 rule carries tag 1");
+static_assert(BloomRuleUnicodeV2::kTag == kBloomWordsUnicodeV2, "the v2 rule carries tag 2");
 
-inline constexpr char kBloomWordAlgoNameAsciiV1[] = "bloom-words-ascii-v1";   // word rule ascii-word-v0
+inline constexpr char kBloomWordAlgoNameAsciiV1[] = "bloom-words-ascii-v1";            // word rule ascii-word-v0
+inline constexpr char kBloomWordAlgoNameUnicodeV2[] = "bloom-words-uax29-nfkccf-v2";   // word rule uax29-16.0.0-nfkccf-v2
 
 constexpr bool bloom_algo_known(uint8_t tag) noexcept {
     switch (tag) {
     case kBloomWordsAsciiV1: return true;
+    case kBloomWordsUnicodeV2: return true;
     default: return false;
     }
 }
@@ -243,6 +328,7 @@ constexpr bool bloom_algo_known(uint8_t tag) noexcept {
 constexpr const char* bloom_algo_name(uint8_t tag) noexcept {
     switch (tag) {
     case kBloomWordsAsciiV1: return kBloomWordAlgoNameAsciiV1;
+    case kBloomWordsUnicodeV2: return kBloomWordAlgoNameUnicodeV2;
     default: return "?";
     }
 }
@@ -261,6 +347,7 @@ BOLT_FORCE_INLINE bool words_add_views_algo(uint8_t tag, const StringView* v, co
     assert(s != nullptr);
     switch (tag) {
     case kBloomWordsAsciiV1: return words_add_views_r<BloomRuleAsciiV1>(v, validity, voff, n, overflow, s);
+    case kBloomWordsUnicodeV2: return words_add_views_r<BloomRuleUnicodeV2>(v, validity, voff, n, overflow, s);
     default: return false;
     }
 }
@@ -269,6 +356,7 @@ BOLT_FORCE_INLINE bool words_add_offsets_algo(uint8_t tag, const uint8_t* payloa
     assert(s != nullptr);
     switch (tag) {
     case kBloomWordsAsciiV1: return words_add_offsets_r<BloomRuleAsciiV1>(payload, offs, validity, voff, n, s);
+    case kBloomWordsUnicodeV2: return words_add_offsets_r<BloomRuleUnicodeV2>(payload, offs, validity, voff, n, s);
     default: return false;
     }
 }
@@ -285,6 +373,7 @@ BOLT_FORCE_INLINE bool bloom_query_word_hash(uint8_t tag, const uint8_t* w, uint
     assert(w != nullptr || len == 0u);
     switch (tag) {
     case kBloomWordsAsciiV1: return BloomRuleAsciiV1::query_hash(w, len, h);
+    case kBloomWordsUnicodeV2: return BloomRuleUnicodeV2::query_hash(w, len, h);
     default: return false;
     }
 }
@@ -337,6 +426,7 @@ BOLT_FORCE_INLINE bool bloom_probe_add(BloomProbe* p, const uint8_t* w, uint32_t
     assert(w != nullptr || len == 0u);
     switch (p->tag) {
     case kBloomWordsAsciiV1: return bloom_probe_add_r<BloomRuleAsciiV1>(p, w, len);
+    case kBloomWordsUnicodeV2: return bloom_probe_add_r<BloomRuleUnicodeV2>(p, w, len);
     default:
         if (p->n_words >= p->cap) return false;
         ++p->n_words;
