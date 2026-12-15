@@ -7,7 +7,8 @@
 // (rule 2 tokenizes every row it cannot reject), case-sensitive and
 // case-insensitive, word and phrase, with a needle most rows hold and one no
 // row holds (where the case-sensitive prefilter of rule 2 rejects the row
-// without tokenizing it). Rule 0 answers Polish rows with its ASCII-only
+// without tokenizing it), and Polish rows where the phrase occurs ("polish
+// hit": the phrase hit path, separators re-mapped between tokens). Rule 0 answers Polish rows with its ASCII-only
 // semantics (and refuses a non-ASCII word): a cost reference, not the same
 // answers.
 
@@ -97,5 +98,13 @@ int main() {
     fill(kPolish, sizeof(kPolish) / sizeof(kPolish[0]));
     suite("polish", "kradzie\xC5\xBC", "KRADZIE\xC5\xBB", "kradzie\xC5\xBC mienia");
     suite("polish miss", "rozb\xC3\xB3j", "ROZB\xC3\x93J", "rozb\xC3\xB3j z\xC2\xA0" "broni\xC4\x85");
+    // The phrase occurs (as one vocabulary entry, also with an NBSP and in
+    // upper case), so has_phrase times the hit path: tokens compared, the
+    // separator between them re-mapped (gap_eq) and the trailing one checked.
+    static const char* const kPolishHit[] = {"Kto ", "zabiera ", "w ", "celu ", "cudz\xC4\x85" " ", "rzecz ",
+                                             "podlega ", "karze ", "art.\xC2\xA0" "278 ", "kradzie\xC5\xBC mienia ",
+                                             "Kradzie\xC5\xBC\xC2\xA0" "mienia ", "KRADZIE\xC5\xBB MIENIA ", "domu "};
+    fill(kPolishHit, sizeof(kPolishHit) / sizeof(kPolishHit[0]));
+    suite("polish hit", "kradzie\xC5\xBC", "KRADZIE\xC5\xBB", "kradzie\xC5\xBC mienia");
     return 0;
 }

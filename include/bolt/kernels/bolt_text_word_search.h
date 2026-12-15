@@ -21,7 +21,10 @@
 // and default-ignorables vanish" (G2CHK-1393), and the search keeps it for
 // words AND for the text between them: everything is compared in the MAPPED
 // value M = toNFKC_Casefold(text) (as the tokenizer maps it, unit by unit;
-// token_mapped). The pattern is mapped (P) and tokenized once, with
+// token_mapped). M is the concatenation of the units' mappings; it equals
+// whole-value toNFKC_Casefold except after a forced unit cut (a run of
+// non-starters over kTokenCfUnitBytes source bytes, G2CHK-1393), where it can
+// differ (WordSearch.ForcedUnitCutIsUnitByUnit pins one such row). The pattern is mapped (P) and tokenized once, with
 // word_search_options(2) (fold kFull, norm none, max_token_bytes
 // kWordSearchTokenBytes > kTokenMaxNeedle, so no pattern token is ever cut),
 // giving tokens T1..Tk at P[b_j, e_j) and separators g0 = P[0, b_1),
@@ -29,7 +32,10 @@
 // CONSECUTIVE tokens R1..Rk (its own rule-2 tokenization) at M[rb_j, re_j) with
 //   - Rj equal to Tj: the folded token bytes are equal (and the row token was
 //     not truncated); case-sensitive, ALSO the row token's source bytes equal
-//     Tj's source bytes once the code points rule 2 removes
+//     Tj's source bytes (each narrowed to the code points the token's mapped
+//     bytes come from, src_narrow: a separator sharing an NFKC_CF unit with
+//     the token, as the space in " \u1161\u11AB" or before U+0345, is not
+//     part of it) once the code points rule 2 removes
 //     (unicode::nfkc_cf_removes: soft hyphen, ZWSP, ZWJ, variation selectors,
 //     ...) are skipped on both sides. So a case-sensitive match is always a
 //     case-insensitive match, and which side of a space a removed code point
@@ -230,6 +236,68 @@ BOLT_FORCE_INLINE bool src_eq_kept(const char* a, uint32_t na, const char* b, ui
     return false;
 }
 
+// Smallest source offset at or after us whose prefix s[us, i) maps to at
+// least `need` bytes (one unit's code points, mapped from the unit start us;
+// ue when none). need == 0 gives us.
+BOLT_FORCE_INLINE uint32_t unit_cp_reaching(const char* s, uint32_t len, uint32_t us, uint32_t ue, uint64_t need,
+                                            char* unit) noexcept {
+    assert(us < ue && ue <= len && unit != nullptr);
+    if (need == 0) return us;
+    uint32_t i = us;
+    for (uint32_t guard = 0; guard < ue - us && i < ue; ++guard) {   // bounded: >= 1 byte per code point
+        i += uc::utf8_decode(s, len, i).len;
+        if (i > ue) i = ue;
+        if (td::cf_map_unit(s + us, i - us, unit, kWordSearchUnitBytes) >= need) return i;
+    }
+    return ue;
+}
+
+// The code points of a token's source that its mapped bytes come from. The
+// tokenizer gives source ranges at unit granularity: [b, e) runs from the
+// start of the unit holding the token's first mapped byte (mapped at um) to
+// the end of the unit holding its last, so it can take in a separator before
+// the token (" \u1161\u11AB": the space and the medial jamo are one unit) or
+// text after it. Narrowed, [*nb, *ne) starts after the leading code points
+// whose mapping (from the unit start) ends at or before mb, and ends at the
+// first code point whose mapping (from its unit's start) reaches me. Ranges
+// that already start and end on the token are unchanged.
+BOLT_FORCE_INLINE void src_narrow(const char* s, uint32_t len, uint32_t b, uint32_t e, const TokenMapped& m,
+                                  char* unit, uint32_t* nb, uint32_t* ne) noexcept {
+    assert(s != nullptr && b < e && e <= len && m.um <= m.mb && m.mb < m.me && unit != nullptr);
+    *nb = b;
+    *ne = e;
+    // Leading: past each code point of the first unit whose prefix maps to <= mb - um bytes.
+    const uint32_t ue0 = td::cf_unit_end(s, len, b);
+    if (m.mb > m.um) {
+        const uint64_t before = m.mb - m.um;
+        uint32_t i = b;
+        for (uint32_t guard = 0; guard < ue0 - b && i < ue0; ++guard) {   // bounded: >= 1 byte per code point
+            uint32_t nx = i + uc::utf8_decode(s, len, i).len;
+            if (nx > ue0) nx = ue0;
+            if (td::cf_map_unit(s + b, nx - b, unit, kWordSearchUnitBytes) > before) break;
+            *nb = nx;
+            i = nx;
+        }
+    }
+    // Trailing: walk units from (b, um) to the one holding mapped byte me - 1.
+    uint32_t us = b;
+    uint64_t um = m.um;
+    for (uint32_t guard = 0; guard < e - b && us < e; ++guard) {   // bounded: each unit takes >= 1 source byte
+        const uint32_t ue = us == b ? ue0 : td::cf_unit_end(s, len, us);
+        const uint32_t mlen = td::cf_map_unit(s + us, ue - us, unit, kWordSearchUnitBytes);
+        if (um + mlen >= m.me) {
+            if (um + mlen > m.me) *ne = unit_cp_reaching(s, len, us, ue, m.me - um, unit);
+            break;
+        }
+        us = ue;
+        um += mlen;
+    }
+    if (*ne <= *nb) {   // a unit whose prefixes do not map to prefixes of its mapping: keep the whole range
+        *nb = b;
+        *ne = e;
+    }
+}
+
 // Mapped bytes [x, x + n) of s[0..len) equal want[0..n). The walk maps units
 // from (us, um): a unit start and its mapped offset (token_mapped), um <= x.
 // False when the value ends first.
@@ -255,8 +323,8 @@ BOLT_FORCE_INLINE bool mapped_eq(const char* s, uint32_t len, uint32_t us, uint6
 // Records token t of the pattern (mapped at tm). False with *why set when a
 // limit is hit.
 BOLT_FORCE_INLINE bool add_token(WordSearchPattern* out, const Token& t, const TokenMapped& tm, const char* buf,
-                                 WordSearchRefusal* why) noexcept {
-    assert(out != nullptr && buf != nullptr && why != nullptr);
+                                 char* unit, WordSearchRefusal* why) noexcept {
+    assert(out != nullptr && buf != nullptr && unit != nullptr && why != nullptr);
     assert(t.src_begin <= t.src_end && t.src_end <= out->src_len && tm.mb <= tm.me);
     const uint32_t j = out->ntok;
     if (j >= kWordSearchMaxTokens) { *why = WordSearchRefusal::kTooManyTokens; return false; }
@@ -265,8 +333,10 @@ BOLT_FORCE_INLINE bool add_token(WordSearchPattern* out, const Token& t, const T
     assert(tm.me - tm.mb == t.len);
     for (uint32_t i = 0; i < t.len; ++i)
         if (static_cast<uint8_t>(buf[i]) >= 0x80u) out->tok_non_ascii = 1;
-    out->src_b[j] = static_cast<uint16_t>(t.src_begin);
-    out->src_e[j] = static_cast<uint16_t>(t.src_end);
+    uint32_t nb = t.src_begin, ne = t.src_end;
+    src_narrow(out->src, out->src_len, t.src_begin, t.src_end, tm, unit, &nb, &ne);
+    out->src_b[j] = static_cast<uint16_t>(nb);
+    out->src_e[j] = static_cast<uint16_t>(ne);
     out->map_b[j] = static_cast<uint16_t>(tm.mb);
     out->map_e[j] = static_cast<uint16_t>(tm.me);
     out->ntok = j + 1;
@@ -298,13 +368,14 @@ BOLT_FORCE_INLINE bool tokenize_pattern(WordSearchPattern* out, WordSearchRefusa
     TokenCursor c;
     token_cursor_init(&c);
     char buf[kWordSearchScratchBytes];
+    char unit[kWordSearchUnitBytes];
     Token t{};
     // Bounded: a token holds at least one folded byte, and NFKC_CF output is
     // at most nfkc_casefold_bound(src_len) bytes.
     const uint64_t cap = uc::nfkc_casefold_bound(out->src_len) + 1u;
     for (uint64_t guard = 0; guard < cap; ++guard) {
         if (tokenize_next(&c, out->src, out->src_len, o, &t, buf, kWordSearchScratchBytes) == 0) return true;
-        if (!add_token(out, t, token_mapped(&c), buf, why)) return false;
+        if (!add_token(out, t, token_mapped(&c), buf, unit, why)) return false;
         assert(std::memcmp(buf, out->mapped + out->map_b[out->ntok - 1], t.len) == 0);
     }
     assert(false && "word_search: pattern token bound exceeded");
@@ -380,15 +451,24 @@ struct RowTok {
     const char* buf;
 };
 
-// Row token r equals pattern token j.
-BOLT_FORCE_INLINE bool tok_eq(const WordSearchPattern* wp, uint32_t j, const RowTok& r, const char* hay) noexcept {
+// Row token r equals pattern token j. Case-sensitive, the sources compared
+// are both narrowed to the token's own code points (src_narrow; the pattern's
+// at compile time), so a separator that shares a unit with the token does
+// not take part.
+BOLT_FORCE_INLINE bool tok_eq(const WordSearchPattern* wp, uint32_t j, const RowTok& r, const char* hay,
+                              uint32_t hlen, char* unit) noexcept {
     assert(j < wp->ntok);
-    assert(r.t.src_begin <= r.t.src_end);
+    assert(r.t.src_begin <= r.t.src_end && r.t.src_end <= hlen);
     const uint32_t len = static_cast<uint32_t>(wp->map_e[j] - wp->map_b[j]);
     if (r.t.truncated != 0 || r.t.len != len || std::memcmp(r.buf, wp->mapped + wp->map_b[j], len) != 0) return false;
     if (wp->ci) return true;
-    return src_eq_kept(hay + r.t.src_begin, r.t.src_end - r.t.src_begin, wp->src + wp->src_b[j],
-                       static_cast<uint32_t>(wp->src_e[j] - wp->src_b[j]));
+    const char* ps = wp->src + wp->src_b[j];
+    const uint32_t pn = static_cast<uint32_t>(wp->src_e[j] - wp->src_b[j]);
+    if (src_eq_kept(hay + r.t.src_begin, r.t.src_end - r.t.src_begin, ps, pn)) return true;
+    uint32_t nb = r.t.src_begin, ne = r.t.src_end;
+    src_narrow(hay, hlen, r.t.src_begin, r.t.src_end, r.m, unit, &nb, &ne);
+    if (nb == r.t.src_begin && ne == r.t.src_end) return false;
+    return src_eq_kept(hay + nb, ne - nb, ps, pn);
 }
 
 // The mapped row between row tokens a and b is the pattern's separator
@@ -435,7 +515,7 @@ BOLT_FORCE_INLINE void phrase_step(const WordSearchPattern* wp, const uint64_t* 
     nd[1] = 0;
     for (uint32_t j = 0; j < wp->ntok; ++j) {   // bounded: kWordSearchMaxTokens
         if (j > 0 && (prev == nullptr || !bit_get(d, j - 1))) continue;
-        if (!tok_eq(wp, j, r, hay)) continue;
+        if (!tok_eq(wp, j, r, hay, hlen, unit)) continue;
         const bool pre = j == 0 ? (prev != nullptr ? lead_ok(wp, r, prev->t.src_begin, prev->m.um, hay, hlen, unit)
                                                    : lead_ok(wp, r, 0, 0, hay, hlen, unit))
                                 : gap_eq(wp, j, *prev, r, hay, hlen, unit);

@@ -277,7 +277,9 @@ in the MAPPED value (toNFKC_Casefold, as the tokenizer maps it unit by unit; `to
 and the unit to re-map from): a match is k consecutive row tokens whose folded bytes equal the pattern's k tokens, whose
 mapped gaps equal the pattern's mapped separators, with the mapped row before the first ending with the pattern's leading
 separator and after the last starting with its trailing one. Case-sensitive adds one condition per word: the row token's
-source bytes equal the pattern word's once the code points rule 2 removes (`unicode::nfkc_cf_removes`, the
+source bytes equal the pattern word's (both narrowed to the code points the token's mapped bytes come from: the tokenizer's
+source ranges are unit-grained, and a space before U+0345 or a Hangul medial jamo shares the token's unit) once the code
+points rule 2 removes (`unicode::nfkc_cf_removes`, the
 Default_Ignorable set) are skipped on both sides. So rule 2's identity, "compatibility variants match and default-ignorables
 vanish", holds for phrases as for words (NBSP, U+3000 and U+FF0D separate as ' ', ' ' and '-'; Polish legal text puts NBSP
 after one-letter words and in "art. 278", "§ 1"); a case-sensitive answer is always a case-insensitive one; and which unit a
@@ -302,5 +304,15 @@ refusing a pattern whose words share one unit ("½" -> 1, 2: the mapped ranges h
 has_word 0.12 against 0.08 ns/B (the `utf8_is_ascii` scan, then `token_match_one`), has_word_ci 0.24 against 0.21,
 has_phrase_ci 0.34 against 0.30. Polish rows that hold the word: 4.3-7.7 ns/B (tokenized). Polish rows that do not:
 case-sensitive 0.53 ns/B (prefilter), case-insensitive 7.9 ns/B (tokenized): a case-insensitive row prefilter is
-G2CHK-1402. A page filter answers for rule 0 words only today (Bloom tag 1); words of a rule-2 search are not handed to it
-until the Unicode tag exists (G2CHK-1353).
+G2CHK-1402. Polish rows where the phrase occurs ("polish hit", the phrase hit path: separators re-mapped between tokens):
+rule 2 has_phrase 6.5 ns/B, has_phrase_ci 6.3 ns/B (has_word 5.8). The ASCII-row overhead of rule 2 (the separate
+`utf8_is_ascii` pass, has_word 0.114 against 0.073 ns/B on the second run) is tracked on G2CHK-1402 too. A page filter
+answers for rule 0 words only today (Bloom tag 1); words of a rule-2 search are not handed to it until the Unicode tag exists
+(G2CHK-1353).
+
+**M is unit by unit:** the mapped value is the concatenation of the NFKC_CF units' mappings. It equals whole-value
+toNFKC_Casefold except after a forced unit cut (a run of non-starters over `kTokenCfUnitBytes` source bytes, G2CHK-1393),
+where the two can differ; the search follows the units, as the tokenizer and the index do (test `ForcedUnitCutIsUnitByUnit`).
+The differential runs on short rows and on rows of 300+ bytes that cross tokenizer chunks, CF windows and unit cuts
+(`UnicodeDifferentialLongRows`); `CaseSensitiveSelfMatch` checks that a row holding the pattern verbatim between separators
+is always a case-sensitive hit.

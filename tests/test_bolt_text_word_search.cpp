@@ -9,6 +9,7 @@
 #include <cstring>
 #include <gtest/gtest.h>
 #include <random>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -45,12 +46,15 @@ bool phrase_cs(const std::string& w, const std::string& row) { return match(w, r
 
 // ---- reference: the definition in the header, over materialised values -----
 //
-// Independent of the kernel's walks: the mapped value is nfkc_casefold of the
-// whole string, the tokens are the word segments of that mapped value (UAX #29
-// with the search tailoring), and "removed" is decided by mapping each code
-// point alone. Only the tokens' source ranges come from the tokenizer (the
-// case-sensitive check needs them); their mapped ranges and bytes are checked
-// against the independent segmentation.
+// Independent of the kernel's walks: the mapped value M is the concatenation
+// of the NFKC_CF units' mappings (the header's definition; equal to
+// nfkc_casefold of the whole string unless a unit was cut, which
+// map_units_is_whole checks on the short rows), the tokens are the word
+// segments of M (UAX #29 with the search tailoring), and "removed" is decided
+// by mapping each code point alone. Only the tokens' source ranges come from
+// the tokenizer (the case-sensitive check needs them); their mapped ranges and
+// bytes are checked against the independent segmentation, and the source is
+// narrowed to the token's own code points from materialised prefix mappings.
 
 std::string map_all(const std::string& s) {
     std::string out(::bolt::unicode::nfkc_casefold_bound(static_cast<uint32_t>(s.size())) + 1, '\0');
@@ -58,6 +62,20 @@ std::string map_all(const std::string& s) {
                                                      static_cast<uint32_t>(out.size()));
     EXPECT_GE(n, 0);
     out.resize(n < 0 ? 0 : static_cast<size_t>(n));
+    return out;
+}
+
+// M as the header defines it: unit by unit.
+std::string map_units(const std::string& s) {
+    namespace td = tokenize_detail;
+    std::string out;
+    char unit[td::cf_unit_out_bytes()];
+    const uint32_t n = static_cast<uint32_t>(s.size());
+    for (uint32_t us = 0; us < n;) {
+        const uint32_t ue = td::cf_unit_end(s.data(), n, us);
+        out.append(unit, td::cf_map_unit(s.data() + us, ue - us, unit, sizeof(unit)));
+        us = ue;
+    }
     return out;
 }
 
@@ -76,11 +94,33 @@ std::string kept(const std::string& s) {
 }
 
 struct RefTok {
-    uint32_t b, e;
+    uint32_t b, e;     // the token's own code points (narrowed)
     uint64_t mb, me;
     std::string folded;
     bool truncated;
 };
+
+// Code point boundaries of s in [b, e].
+std::vector<uint32_t> cp_bounds(const std::string& s, uint32_t b, uint32_t e) {
+    std::vector<uint32_t> out{b};
+    for (uint32_t i = b; i < e;) {
+        i += ::bolt::unicode::utf8_decode(s.data(), static_cast<uint32_t>(s.size()), i).len;
+        out.push_back(i < e ? i : e);
+    }
+    return out;
+}
+
+// [b, e) narrowed to the code points the mapped bytes [mb, me) come from: b is
+// a unit start mapped at um, so M of s[0, x) for x in [b, e] is
+// M(s[0, b)) + map_units(s[b, x)).
+void ref_narrow(const std::string& s, uint64_t um, RefTok* t) {
+    const std::vector<uint32_t> cps = cp_bounds(s, t->b, t->e);
+    auto mlen = [&](uint32_t x) { return um + map_units(s.substr(t->b, x - t->b)).size(); };
+    uint32_t nb = t->b, ne = t->e;
+    for (uint32_t x : cps) if (x < t->e && mlen(x) <= t->mb) nb = x;
+    for (uint32_t x : cps) if (x > nb && mlen(x) >= t->me) { ne = x; break; }
+    if (ne > nb) { t->b = nb; t->e = ne; }
+}
 
 std::vector<RefTok> ref_tokens(const std::string& s) {
     const TokenizerOptions o = word_search_options(kV2);
@@ -92,10 +132,12 @@ std::vector<RefTok> ref_tokens(const std::string& s) {
     while (tokenize_next(&c, s.data(), static_cast<uint32_t>(s.size()), o, &t, buf.data(),
                          static_cast<uint32_t>(buf.size())) != 0) {
         const TokenMapped m = token_mapped(&c);
+        if (s.size() <= 256) EXPECT_EQ(map_units(s.substr(0, t.src_begin)).size(), m.um) << s;
         out.push_back(RefTok{t.src_begin, t.src_end, m.mb, m.me, std::string(buf.data(), t.len), t.truncated != 0});
+        if (!out.back().truncated) ref_narrow(s, m.um, &out.back());
     }
     // The mapped ranges against an independent segmentation of the mapped value.
-    const std::string mapped = map_all(s);
+    const std::string mapped = map_units(s);
     std::vector<uint32_t> bounds(mapped.size() + 1);
     const uint32_t nb = ::bolt::unicode::segment_boundaries(::bolt::unicode::BreakKind::kWord, &kSearchWordTailoringV1,
                                                             mapped.data(), static_cast<uint32_t>(mapped.size()),
@@ -120,7 +162,7 @@ std::vector<RefTok> ref_tokens(const std::string& s) {
 }
 
 bool ref_match(const std::string& pat, const std::string& row, bool ci) {
-    const std::string P = map_all(pat), M = map_all(row);
+    const std::string P = map_units(pat), M = map_units(row);
     const std::vector<RefTok> pt = ref_tokens(pat), rt = ref_tokens(row);
     if (pt.empty()) return M.find(P) != std::string::npos;
     const std::string lead = P.substr(0, pt.front().mb), trail = P.substr(pt.back().me);
@@ -390,21 +432,25 @@ TEST(WordSearch, AsciiRowsAnswerAsRule0) {
 }
 
 // Random multilingual rows: the kernel against the reference definition.
-TEST(WordSearch, UnicodeDifferential) {
-    const std::vector<std::string> atoms = {
+// Returns {compared, hits}.
+static std::pair<int, int> differential(uint32_t seed, int iterations, size_t max_row_atoms,
+                                 const std::vector<std::string>& extra) {
+    std::vector<std::string> atoms = {
         "a", "b", "A", "x1", "_", " ", " ", ".", "-", "/", "\xC5\xBC", "\xC5\xBB", "\xC3\xB3", "\xC5\x81",   // ż Ż ó Ł
         "\xCC\x81", "\xC2\xAD", "\xE2\x80\x8D", "\xEF\xBD\x81", "\xEF\xAC\x81", "\xC3\x9F", "ss", "\xC4\xB0",  // ́ SHY ZWJ ａ ﬁ ß ss İ
         "\xE6\x9D\xB1", "\xC2\xA0", "\xCF\x83", "\xCE\xA3", "\xF0\x9F\x98\x80", "\xFF",                       // 東 NBSP σ Σ 😀 invalid
-        "\xE2\x80\x8B", "\xE3\x80\x80", "\xEF\xBC\x8D", "\xC2\xBD", "\xE2\x91\xB4", "\xEF\xB8\x8F"};  // ZWSP U+3000 U+FF0D ½ ⑴ VS16
-    std::mt19937 g(20261215);
+        "\xE2\x80\x8B", "\xE3\x80\x80", "\xEF\xBC\x8D", "\xC2\xBD", "\xE2\x91\xB4", "\xEF\xB8\x8F",   // ZWSP U+3000 U+FF0D ½ ⑴ VS16
+        "\xCD\x85", "\xE1\x84\x80", "\xE1\x85\xA1", "\xE1\x86\xAB"};   // U+0345, Hangul L/V/T jamo (not restart points)
+    atoms.insert(atoms.end(), extra.begin(), extra.end());
+    std::mt19937 g(seed);
     auto gen = [&](size_t maxn) {
         std::string s;
         for (size_t n = g() % (maxn + 1), i = 0; i < n; ++i) s += atoms[g() % atoms.size()];
         return s;
     };
     int compared = 0, hits = 0;
-    for (int it = 0; it < 20000; ++it) {
-        const std::string row = gen(16);
+    for (int it = 0; it < iterations; ++it) {
+        const std::string row = gen(max_row_atoms);
         std::string pat = gen(4);
         if (pat.empty()) pat = "a";
         if ((g() & 3u) == 0 && !row.empty()) {   // often take the pattern from the row, so matches occur
@@ -418,17 +464,99 @@ TEST(WordSearch, UnicodeDifferential) {
             if (!c.ok) continue;
             const bool want = ref_match(pat, row, ci != 0);
             const bool got = word_search_one(&c.p, row.data(), static_cast<uint32_t>(row.size()));
-            ASSERT_EQ(got, want) << "ci=" << ci << " phrase=" << phrase << " pattern [" << pat << "] row [" << row << "]";
+            EXPECT_EQ(got, want) << "ci=" << ci << " phrase=" << phrase << " pattern [" << pat << "] row [" << row << "]";
+            if (got != want) return {compared, hits};
             if (ci == 0 && got) {   // case-sensitive is a subset of case-insensitive
                 const Compiled cc = compile(pat, kV2, true, phrase);
-                ASSERT_TRUE(cc.ok && word_search_one(&cc.p, row.data(), static_cast<uint32_t>(row.size()))) << pat;
+                EXPECT_TRUE(cc.ok && word_search_one(&cc.p, row.data(), static_cast<uint32_t>(row.size()))) << pat;
             }
             ++compared;
             hits += got ? 1 : 0;
         }
     }
+    return {compared, hits};
+}
+
+TEST(WordSearch, UnicodeDifferential) {
+    const auto [compared, hits] = differential(20261215, 20000, 16, {});
     EXPECT_GT(compared, 30000);
     EXPECT_GT(hits, 1000);
+}
+
+// Short rows have no forced unit cut, so M unit by unit is whole-value NFKC_CF.
+TEST(WordSearch, MapUnitsIsWholeValueWithoutCuts) {
+    const std::vector<std::string> rows = {"Kradzie\xC5\xBC mienia", "e\xCC\x81\xCC\x81 \xEF\xAC\x81", "x \xE1\x85\xA1\xE1\x86\xAB",
+                                           "a \xCD\x85", "\xE1\x84\x80\xE1\x85\xA1\xE1\x86\xAB"};
+    for (const std::string& r : rows) EXPECT_EQ(map_units(r), map_all(r)) << r;
+}
+
+// Review finding (G2CHK-1352): rows of 300+ bytes cross tokenizer chunks
+// (kTokenizeChunkBytes), CF windows (kTokenCfWindowUnits) and, with the long
+// combining-mark atoms, forced unit cuts (kTokenCfUnitBytes); the token_mapped
+// offsets the separator checks use must hold across all of them.
+TEST(WordSearch, UnicodeDifferentialLongRows) {
+    std::string acutes, iotas;
+    for (int i = 0; i < 20; ++i) acutes += "\xCC\x81";   // 20 x U+0301
+    for (int i = 0; i < 12; ++i) iotas += "\xCD\x85";    // 12 x U+0345
+    const auto [compared, hits] = differential(20261216, 1500, 400, {acutes, iotas, "kradzie\xC5\xBC mienia "});
+    EXPECT_GT(compared, 2000);
+    EXPECT_GT(hits, 200);
+}
+
+// Review finding (G2CHK-1352): M is unit by unit. A run of non-starters over
+// kTokenCfUnitBytes source bytes is cut into units, and the cut can change the
+// mapping against whole-value NFKC_CF; the search follows the units.
+TEST(WordSearch, ForcedUnitCutIsUnitByUnit) {
+    std::string row = "x";
+    for (int i = 0; i < 40; ++i) row += "\xCD\x85\xCC\x81";   // (U+0345 U+0301) x 40: 160 bytes of non-starters
+    row += " \xEF\xAC\x81 ";                                       // then " ﬁ "
+    const std::string units = map_units(row), whole = map_all(row);
+    EXPECT_NE(units, whole) << "the row must exercise a cut that changes the mapping";
+    EXPECT_TRUE(phrase_ci("fi ", row));
+    EXPECT_TRUE(word_ci("fi", row));
+    EXPECT_TRUE(word_cs("\xEF\xAC\x81", row));
+    for (int mode = 0; mode < 4; ++mode) {
+        const bool ci = (mode & 1) != 0, phrase = (mode & 2) != 0;
+        for (const std::string& pat : {std::string("fi"), std::string("\xEF\xAC\x81"), std::string("x")}) {
+            const Compiled c = compile(pat, kV2, ci, phrase);
+            ASSERT_TRUE(c.ok) << pat;
+            EXPECT_EQ(word_search_one(&c.p, row.data(), static_cast<uint32_t>(row.size())), ref_match(pat, row, ci))
+                << pat << " ci=" << ci << " phrase=" << phrase;
+        }
+    }
+}
+
+// Review finding (G2CHK-1352): a row that holds the pattern verbatim between
+// separators is always a case-sensitive hit, also when the pattern starts
+// with a code point that shares an NFKC_CF unit with the separator before it
+// (U+0345, Hangul medial/final jamo).
+TEST(WordSearch, CaseSensitiveSelfMatch) {
+    const std::string jamo_vt = "\xE1\x85\xA1\xE1\x86\xAB";   // U+1161 U+11AB
+    EXPECT_TRUE(word_cs(jamo_vt, jamo_vt));
+    EXPECT_TRUE(word_cs(jamo_vt, "x " + jamo_vt));
+    EXPECT_TRUE(word_ci(jamo_vt, "x " + jamo_vt));
+    EXPECT_TRUE(phrase_cs(jamo_vt, "x " + jamo_vt + " y"));
+    EXPECT_TRUE(word_cs("\xCD\x85", "a \xCD\x85"));
+    EXPECT_TRUE(phrase_cs("\xCD\x85", "a \xCD\x85"));
+    EXPECT_TRUE(phrase_cs("x \xCD\x85", "q x \xCD\x85 q"));
+    EXPECT_FALSE(word_cs("\xCE\xB9", "a \xCD\x85"));   // ι is not the source spelling, case-sensitive
+    EXPECT_TRUE(word_ci("\xCE\xB9", "a \xCD\x85"));
+    // Property: has_phrase(x) hits "q " + x + " q" whenever x compiles to a
+    // pattern that starts and ends on a word.
+    const std::vector<std::string> atoms = {"a", "B", "\xC5\xBC", "\xC5\xBB", "\xCD\x85", "\xE1\x84\x80", "\xE1\x85\xA1",
+                                            "\xE1\x86\xAB", "\xEF\xAC\x81", "\xC2\xAD", "\xCE\xA3", "\xE6\x9D\xB1", " ", "-"};
+    std::mt19937 g(1352);
+    int tried = 0;
+    for (int it = 0; it < 20000; ++it) {
+        std::string x;
+        for (size_t n = 1 + g() % 5, i = 0; i < n; ++i) x += atoms[g() % atoms.size()];
+        const Compiled c = compile(x, kV2, false, true);
+        if (!c.ok || c.p.ntok == 0 || c.p.map_b[0] != 0 || c.p.map_e[c.p.ntok - 1] != c.p.map_len) continue;
+        const std::string row = "q " + x + " q";
+        ++tried;
+        ASSERT_TRUE(word_search_one(&c.p, row.data(), static_cast<uint32_t>(row.size()))) << "[" << x << "]";
+    }
+    EXPECT_GT(tried, 5000);
 }
 
 TEST(WordSearch, ColumnFilter) {
