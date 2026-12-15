@@ -1639,6 +1639,20 @@ inline void BoltColumn::compute_stats_numeric() noexcept {
             detail::stats_scan_typed<int64_t>(
                 static_cast<const int64_t*>(data), v, length, &stats);
             break;
+        // G2CHK-1407: temporal columns are integers in their own unit (days,
+        // ms, us). Without these cases their stats kept make_default()'s
+        // zeros, which callers certified as min = max = 0, null_count = 0.
+        case BoltType::Date32:
+            detail::stats_scan_typed<int32_t>(
+                static_cast<const int32_t*>(data), v, length, &stats);
+            break;
+        case BoltType::Date64:
+        case BoltType::Timestamp:
+        case BoltType::TimestampNtz:
+        case BoltType::Duration:
+            detail::stats_scan_typed<int64_t>(
+                static_cast<const int64_t*>(data), v, length, &stats);
+            break;
         default:
             // Non-numeric type: leave stats untouched.
             break;
