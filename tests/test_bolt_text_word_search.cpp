@@ -43,10 +43,41 @@ bool word_cs(const std::string& w, const std::string& row) { return match(w, row
 bool phrase_ci(const std::string& w, const std::string& row) { return match(w, row, true, true); }
 bool phrase_cs(const std::string& w, const std::string& row) { return match(w, row, false, true); }
 
-// ---- reference: the definition in the header, over materialised tokens -----
+// ---- reference: the definition in the header, over materialised values -----
+//
+// Independent of the kernel's walks: the mapped value is nfkc_casefold of the
+// whole string, the tokens are the word segments of that mapped value (UAX #29
+// with the search tailoring), and "removed" is decided by mapping each code
+// point alone. Only the tokens' source ranges come from the tokenizer (the
+// case-sensitive check needs them); their mapped ranges and bytes are checked
+// against the independent segmentation.
+
+std::string map_all(const std::string& s) {
+    std::string out(::bolt::unicode::nfkc_casefold_bound(static_cast<uint32_t>(s.size())) + 1, '\0');
+    const int64_t n = ::bolt::unicode::nfkc_casefold(s.data(), static_cast<uint32_t>(s.size()), out.data(),
+                                                     static_cast<uint32_t>(out.size()));
+    EXPECT_GE(n, 0);
+    out.resize(n < 0 ? 0 : static_cast<size_t>(n));
+    return out;
+}
+
+bool removed_alone(const std::string& cp) { return map_all(cp).empty(); }
+
+// s with every code point rule 2 removes taken out (invalid bytes kept).
+std::string kept(const std::string& s) {
+    std::string out;
+    for (uint32_t i = 0; i < s.size();) {
+        const auto d = ::bolt::unicode::utf8_decode(s.data(), static_cast<uint32_t>(s.size()), i);
+        const std::string cp = s.substr(i, d.len);
+        if (!d.ok || !removed_alone(cp)) out += cp;
+        i += d.len;
+    }
+    return out;
+}
 
 struct RefTok {
     uint32_t b, e;
+    uint64_t mb, me;
     std::string folded;
     bool truncated;
 };
@@ -59,33 +90,57 @@ std::vector<RefTok> ref_tokens(const std::string& s) {
     token_cursor_init(&c);
     Token t{};
     while (tokenize_next(&c, s.data(), static_cast<uint32_t>(s.size()), o, &t, buf.data(),
-                         static_cast<uint32_t>(buf.size())) != 0)
-        out.push_back(RefTok{t.src_begin, t.src_end, std::string(buf.data(), t.len), t.truncated != 0});
+                         static_cast<uint32_t>(buf.size())) != 0) {
+        const TokenMapped m = token_mapped(&c);
+        out.push_back(RefTok{t.src_begin, t.src_end, m.mb, m.me, std::string(buf.data(), t.len), t.truncated != 0});
+    }
+    // The mapped ranges against an independent segmentation of the mapped value.
+    const std::string mapped = map_all(s);
+    std::vector<uint32_t> bounds(mapped.size() + 1);
+    const uint32_t nb = ::bolt::unicode::segment_boundaries(::bolt::unicode::BreakKind::kWord, &kSearchWordTailoringV1,
+                                                            mapped.data(), static_cast<uint32_t>(mapped.size()),
+                                                            bounds.data(), static_cast<uint32_t>(bounds.size()));
+    size_t k = 0;
+    uint32_t prev = 0;
+    for (uint32_t i = 0; i < nb; ++i) {
+        const uint32_t e = bounds[i];
+        if (token_segment_is_word(mapped.data() + prev, e - prev)) {
+            EXPECT_LT(k, out.size()) << "segment [" << mapped.substr(prev, e - prev) << "] of [" << s << "]";
+            if (k < out.size()) {
+                EXPECT_EQ(out[k].mb, prev) << s;
+                EXPECT_EQ(out[k].me, e) << s;
+                if (!out[k].truncated) EXPECT_EQ(out[k].folded, mapped.substr(prev, e - prev)) << s;
+            }
+            ++k;
+        }
+        prev = e;
+    }
+    EXPECT_EQ(k, out.size()) << s;
     return out;
 }
 
 bool ref_match(const std::string& pat, const std::string& row, bool ci) {
+    const std::string P = map_all(pat), M = map_all(row);
     const std::vector<RefTok> pt = ref_tokens(pat), rt = ref_tokens(row);
-    if (pt.empty()) return row.find(pat) != std::string::npos;
-    const std::string lead = pat.substr(0, pt.front().b), trail = pat.substr(pt.back().e);
+    if (pt.empty()) return M.find(P) != std::string::npos;
+    const std::string lead = P.substr(0, pt.front().mb), trail = P.substr(pt.back().me);
     for (size_t i = 0; i + pt.size() <= rt.size(); ++i) {
         bool ok = true;
         for (size_t j = 0; j < pt.size() && ok; ++j) {
             const RefTok& r = rt[i + j];
             const RefTok& p = pt[j];
-            ok = ci ? (!r.truncated && r.folded == p.folded)
-                    : row.compare(r.b, r.e - r.b, pat, p.b, p.e - p.b) == 0 && r.e - r.b == p.e - p.b;
+            ok = !r.truncated && r.folded == p.folded &&
+                 (ci || kept(row.substr(r.b, r.e - r.b)) == kept(pat.substr(p.b, p.e - p.b)));
             if (ok && j > 0) {
                 const RefTok& rp = rt[i + j - 1];
-                const std::string g = pat.substr(pt[j - 1].e, p.b - pt[j - 1].e);
-                ok = r.b >= rp.e && row.substr(rp.e, r.b - rp.e) == g;
+                ok = M.substr(rp.me, r.mb - rp.me) == P.substr(pt[j - 1].me, p.mb - pt[j - 1].me);
             }
         }
         if (!ok) continue;
         const RefTok& first = rt[i];
         const RefTok& last = rt[i + pt.size() - 1];
-        if (first.b < lead.size() || row.compare(first.b - lead.size(), lead.size(), lead) != 0) continue;
-        if (row.size() - last.e < trail.size() || row.compare(last.e, trail.size(), trail) != 0) continue;
+        if (first.mb < lead.size() || M.compare(first.mb - lead.size(), lead.size(), lead) != 0) continue;
+        if (M.size() - last.me < trail.size() || M.compare(last.me, trail.size(), trail) != 0) continue;
         return true;
     }
     return false;
@@ -153,6 +208,98 @@ TEST(WordSearch, PhraseSemantics) {
     EXPECT_FALSE(phrase_ci("a a b", "\xC3\xA9 a a a c"));
 }
 
+// Review finding (G2CHK-1352): a code point rule 2 removes, next to a word,
+// never changes a case-sensitive answer, on either side of a space; the
+// case-sensitive answer is a subset of the case-insensitive one.
+TEST(WordSearch, RemovedCodePointsCaseSensitive) {
+    const char* trailing[] = {"\xE2\x80\x8B", "\xC2\xAD", "\xE2\x80\x8D", "\xEF\xB8\x8F", "\xE2\x81\xA0", "\xEF\xBB\xBF"};
+    for (const char* ig : trailing) {
+        const std::string row = std::string("gif") + ig + " x";
+        EXPECT_TRUE(word_cs("gif", row)) << row;
+        EXPECT_TRUE(word_ci("gif", row)) << row;
+        EXPECT_TRUE(word_cs("x", std::string("gif ") + ig + "x")) << row;   // leading, before the next word
+    }
+    EXPECT_TRUE(word_cs("foo", "foo\xC2\xAD bar"));
+    EXPECT_TRUE(word_cs("bar", "foo \xC2\xAD" "bar"));
+    EXPECT_TRUE(word_cs("ok", "ok\xEF\xB8\x8F"));
+    EXPECT_TRUE(word_cs("Kradzie\xC5\xBC", "kk Kra\xC2\xAD" "dzie\xC5\xBC"));   // inside the word too
+    EXPECT_FALSE(word_cs("Kradzie\xC5\xBC", "kk kra\xC2\xAD" "dzie\xC5\xBC"));  // but case still counts
+    EXPECT_TRUE(word_cs("gif", "\xC5\xBC gif"));                               // prefilter hit
+    EXPECT_FALSE(word_cs("gif", "\xC5\xBC gaf"));                              // prefilter miss, nothing removed
+    EXPECT_TRUE(phrase_cs("gif x", "\xC5\xBC gif\xE2\x80\x8B x"));
+}
+
+// Review finding (G2CHK-1352): separators compare after rule 2's mapping.
+TEST(WordSearch, MappedSeparators) {
+    const std::string kwd = "kradzie\xC5\xBC w domu";                          // kradzież w domu
+    EXPECT_TRUE(phrase_ci(kwd, "Kradzie\xC5\xBC w\xC2\xA0" "domu"));           // NBSP after a one-letter word
+    EXPECT_TRUE(phrase_cs(kwd, "x kradzie\xC5\xBC\xC2\xA0w\xC2\xA0" "domu."));
+    EXPECT_TRUE(phrase_ci("art. 278", "Art.\xC2\xA0" "278 \xC2\xA7\xC2\xA0" "1"));
+    EXPECT_TRUE(phrase_ci("\xC2\xA7 1", "Art.\xC2\xA0" "278 \xC2\xA7\xC2\xA0" "1"));
+    EXPECT_TRUE(phrase_ci("\xEF\xBC\xA6\xEF\xBC\xAF\xEF\xBC\xAF\xE3\x80\x80\xEF\xBC\xA2\xEF\xBC\xA1\xEF\xBC\xB2",
+                          "foo bar"));                                          // ＦＯＯ　ＢＡＲ
+    EXPECT_TRUE(phrase_ci("\xC5\x82\xC3\xB3" "d\xC5\xBA\xEF\xBC\x8D" "ba\xC5\x82uty",
+                          "\xC5\x81\xC3\xB3" "d\xC5\xBA-Ba\xC5\x82uty"));        // łódź－bałuty vs Łódź-Bałuty
+    EXPECT_TRUE(phrase_ci("\xC2\xAD" "foo", "x foo \xC5\xBC"));                 // the pattern maps to "foo"
+    EXPECT_TRUE(phrase_ci("foo bar", "foo \xC2\xAD" "bar"));                    // SHY on either side of the space
+    EXPECT_TRUE(phrase_ci("foo bar", "foo\xC2\xAD bar"));
+    EXPECT_TRUE(phrase_cs("foo bar", "foo \xC2\xAD" "bar"));
+    EXPECT_TRUE(phrase_cs("foo bar", "foo\xC2\xAD bar"));
+    // Separators are still separators: '/' is not ' ', two spaces are not one.
+    EXPECT_FALSE(phrase_ci("IMAGES HM", "\xC2\xA0images/hm"));
+    EXPECT_FALSE(phrase_ci("foo bar", "foo\xC2\xA0\xC2\xA0" "bar"));
+    // One unit, two words: "½" is "1⁄2" mapped.
+    EXPECT_TRUE(phrase_ci("1\xE2\x81\x84" "2", "\xC2\xBD"));
+    EXPECT_TRUE(phrase_ci("\xC2\xBD", "1\xE2\x81\x84" "2"));
+    EXPECT_TRUE(phrase_cs("\xC2\xBD", "x \xC2\xBD"));
+    EXPECT_FALSE(phrase_cs("\xC2\xBD", "1\xE2\x81\x84" "2"));                   // case-sensitive: another spelling
+    EXPECT_TRUE(phrase_ci("(1)", "\xE2\x91\xB4 x"));                            // ⑴ maps to "(1)"
+    // A phrase with no word is a substring of the mapped row.
+    EXPECT_TRUE(phrase_cs("--", "\xC5\xBC \xEF\xBC\x8D\xEF\xBC\x8D x"));        // －－
+    EXPECT_FALSE(phrase_cs("--", "\xC5\xBC \xEF\xBC\x8D x"));
+}
+
+// The no-word phrase window: a match across every window boundary position.
+TEST(WordSearch, NoWordPhraseWindows) {
+    const std::string pat = "-\xEF\xBC\x8D-";   // maps to "---"
+    const Compiled c = compile(pat, kV2, false, true);
+    ASSERT_TRUE(c.ok);
+    ASSERT_EQ(c.p.ntok, 0u);
+    for (uint32_t pad = kWordSearchWindowBytes - 8; pad < kWordSearchWindowBytes + 8; ++pad) {
+        for (int hit = 0; hit < 2; ++hit) {
+            std::string row(pad - 1, '.');
+            row.insert(0, "\xC5\xBC");   // non-ASCII: the window path
+            row += hit ? "---" : "-.-";
+            row += std::string(3000, ':');
+            EXPECT_EQ(word_search_one(&c.p, row.data(), static_cast<uint32_t>(row.size())), hit != 0) << pad;
+        }
+    }
+}
+
+TEST(WordSearch, RemovesIsNfkcCfToNothing) {
+    int removed = 0;
+    for (uint32_t cp = 0; cp <= 0x10FFFF; ++cp) {
+        if (cp >= 0xD800 && cp <= 0xDFFF) continue;
+        char b[4];
+        uint32_t n;
+        if (cp < 0x80) { b[0] = static_cast<char>(cp); n = 1; }
+        else if (cp < 0x800) { b[0] = static_cast<char>(0xC0 | (cp >> 6)); b[1] = static_cast<char>(0x80 | (cp & 63)); n = 2; }
+        else if (cp < 0x10000) {
+            b[0] = static_cast<char>(0xE0 | (cp >> 12)); b[1] = static_cast<char>(0x80 | ((cp >> 6) & 63));
+            b[2] = static_cast<char>(0x80 | (cp & 63)); n = 3;
+        } else {
+            b[0] = static_cast<char>(0xF0 | (cp >> 18)); b[1] = static_cast<char>(0x80 | ((cp >> 12) & 63));
+            b[2] = static_cast<char>(0x80 | ((cp >> 6) & 63)); b[3] = static_cast<char>(0x80 | (cp & 63)); n = 4;
+        }
+        char out[64];
+        const int64_t m = ::bolt::unicode::nfkc_casefold(b, n, out, sizeof(out));
+        ASSERT_GE(m, 0) << cp;
+        ASSERT_EQ(::bolt::unicode::nfkc_cf_removes(cp), m == 0) << std::hex << cp;
+        removed += m == 0 ? 1 : 0;
+    }
+    EXPECT_GT(removed, 4000);   // Default_Ignorable_Code_Point: ~4174 in 16.0.0
+}
+
 TEST(WordSearch, Refusals) {
     auto why = [](const std::string& p, uint32_t rule, bool phrase) {
         const Compiled c = compile(p, rule, true, phrase);
@@ -168,7 +315,9 @@ TEST(WordSearch, Refusals) {
     EXPECT_EQ(why("--", kV2, false), WordSearchRefusal::kNotOneWord);
     EXPECT_EQ(why("a b", kV0, false), WordSearchRefusal::kNotOneWord);
     EXPECT_EQ(why("kradzie\xC5\xBC", kV0, false), WordSearchRefusal::kNotOneWord);   // rule 0 keeps its refusal
-    EXPECT_EQ(why("\xC2\xBD", kV2, true), WordSearchRefusal::kOverlap);              // ½ -> 1, 2 from one unit
+    EXPECT_EQ(why("\xC2\xAD", kV2, true), WordSearchRefusal::kEmpty);                // maps to nothing
+    EXPECT_EQ(why("\xC2\xADgif", kV0, false), WordSearchRefusal::kNotOneWord);     // rule 0: a byte rule
+    EXPECT_TRUE(compile("\xC2\xADgif\xE2\x80\x8B", kV2, false, false).ok);         // rule 2: one word "gif"
     std::string many;
     for (int i = 0; i < 129; ++i) many += "a ";
     // 128 tokens fit; the 255-byte pattern "a a … a" has exactly 128. Han
@@ -177,8 +326,8 @@ TEST(WordSearch, Refusals) {
     std::string han;
     for (int i = 0; i < 85; ++i) han += "\xE6\x9D\xB1";
     EXPECT_TRUE(compile(han, kV2, true, true).ok);
-    // Folded bytes over kWordSearchMappedBytes: U+3315 (3 bytes) maps to
-    // キログラム (15 bytes); "㌕㌕ " x 36 = 252 source bytes, 36 words of 30.
+    // Mapped bytes over kWordSearchMappedBytes: U+3315 (3 bytes) maps to
+    // キログラム (15 bytes); "㌕㌕ " x 36 = 252 source bytes, 1116 mapped.
     std::string wide;
     for (int i = 0; i < 36; ++i) wide += "\xE3\x8C\x95\xE3\x8C\x95 ";
     EXPECT_EQ(why(wide, kV2, true), WordSearchRefusal::kMappedTooLong);
@@ -245,7 +394,8 @@ TEST(WordSearch, UnicodeDifferential) {
     const std::vector<std::string> atoms = {
         "a", "b", "A", "x1", "_", " ", " ", ".", "-", "/", "\xC5\xBC", "\xC5\xBB", "\xC3\xB3", "\xC5\x81",   // ż Ż ó Ł
         "\xCC\x81", "\xC2\xAD", "\xE2\x80\x8D", "\xEF\xBD\x81", "\xEF\xAC\x81", "\xC3\x9F", "ss", "\xC4\xB0",  // ́ SHY ZWJ ａ ﬁ ß ss İ
-        "\xE6\x9D\xB1", "\xC2\xA0", "\xCF\x83", "\xCE\xA3", "\xF0\x9F\x98\x80", "\xFF"};                      // 東 NBSP σ Σ 😀 invalid
+        "\xE6\x9D\xB1", "\xC2\xA0", "\xCF\x83", "\xCE\xA3", "\xF0\x9F\x98\x80", "\xFF",                       // 東 NBSP σ Σ 😀 invalid
+        "\xE2\x80\x8B", "\xE3\x80\x80", "\xEF\xBC\x8D", "\xC2\xBD", "\xE2\x91\xB4", "\xEF\xB8\x8F"};  // ZWSP U+3000 U+FF0D ½ ⑴ VS16
     std::mt19937 g(20261215);
     auto gen = [&](size_t maxn) {
         std::string s;
@@ -261,12 +411,18 @@ TEST(WordSearch, UnicodeDifferential) {
             const size_t at = g() % row.size();
             pat = row.substr(at, 1 + g() % 8);
         }
-        for (int ci = 0; ci < 2; ++ci) {
-            const Compiled c = compile(pat, kV2, ci != 0, true);
+        for (int mode = 0; mode < 4; ++mode) {
+            const int ci = mode & 1;
+            const bool phrase = (mode & 2) == 0;
+            const Compiled c = compile(pat, kV2, ci != 0, phrase);
             if (!c.ok) continue;
             const bool want = ref_match(pat, row, ci != 0);
             const bool got = word_search_one(&c.p, row.data(), static_cast<uint32_t>(row.size()));
-            ASSERT_EQ(got, want) << "ci=" << ci << " pattern [" << pat << "] row [" << row << "]";
+            ASSERT_EQ(got, want) << "ci=" << ci << " phrase=" << phrase << " pattern [" << pat << "] row [" << row << "]";
+            if (ci == 0 && got) {   // case-sensitive is a subset of case-insensitive
+                const Compiled cc = compile(pat, kV2, true, phrase);
+                ASSERT_TRUE(cc.ok && word_search_one(&cc.p, row.data(), static_cast<uint32_t>(row.size()))) << pat;
+            }
             ++compared;
             hits += got ? 1 : 0;
         }

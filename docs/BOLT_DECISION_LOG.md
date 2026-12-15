@@ -272,20 +272,35 @@ column re-declared to a new rule reads its older files unpruned until compaction
 
 **Decision:** `bolt_text_word_search.h` compiles a `WordSearchPattern` under a word rule it records: rule 0
 `ascii-word-v0` is the G2CHK-1198 search unchanged (`token_match_one`), rule 2 `uax29-16.0.0-nfkccf-v2` (the default of
-`bolt_text_tokenize.h`) tokenizes the pattern once and every row it cannot decide on the ASCII path. A match is k consecutive
-row tokens equal to the pattern's k tokens (folded bytes when case-insensitive, the word's own source bytes when
-case-sensitive) whose separators, and the pattern's leading and trailing separators, are the same bytes. On ASCII text
-that is exactly rule 0's answer, so an ASCII pattern on an ASCII row keeps rule 0's SIMD path, and a case-sensitive search
-rejects every row lacking the pattern's bytes with `bytes_find` first (test `AsciiRowsAnswerAsRule0` drives both paths).
-The row matcher is a shift-and over at most `kWordSearchMaxTokens` (128) pattern tokens, cursor and scratch on the stack
-(`kWordSearchStackBytes` within `kTokenStackScratchBytes`). Rule 1 is refused by name: its identity includes an option tuple
-that belongs to an index declaration.
+`bolt_text_tokenize.h`) tokenizes the pattern once and every row it cannot decide on the ASCII path. Everything is compared
+in the MAPPED value (toNFKC_Casefold, as the tokenizer maps it unit by unit; `token_mapped` gives each token's mapped range
+and the unit to re-map from): a match is k consecutive row tokens whose folded bytes equal the pattern's k tokens, whose
+mapped gaps equal the pattern's mapped separators, with the mapped row before the first ending with the pattern's leading
+separator and after the last starting with its trailing one. Case-sensitive adds one condition per word: the row token's
+source bytes equal the pattern word's once the code points rule 2 removes (`unicode::nfkc_cf_removes`, the
+Default_Ignorable set) are skipped on both sides. So rule 2's identity, "compatibility variants match and default-ignorables
+vanish", holds for phrases as for words (NBSP, U+3000 and U+FF0D separate as ' ', ' ' and '-'; Polish legal text puts NBSP
+after one-letter words and in "art. 278", "§ 1"); a case-sensitive answer is always a case-insensitive one; and which unit a
+removed code point is attributed to (before or after a space) never shows in an answer. A phrase with no word is a substring
+search of the mapped pattern in the mapped row; a pattern that maps to nothing is refused (kEmpty). On ASCII text this is
+exactly rule 0's answer, so an ASCII pattern on an ASCII row keeps rule 0's SIMD path (test `AsciiRowsAnswerAsRule0` drives
+both paths); a case-sensitive search rejects a non-ASCII row that lacks its longest word's source bytes and holds no removed
+code point without tokenizing it. The row matcher is a shift-and over at most `kWordSearchMaxTokens` (128) pattern tokens,
+cursor and scratch on the stack (`kWordSearchStackBytes` within `kTokenStackScratchBytes`). Rule 1 is refused by name: its
+identity includes an option tuple that belongs to an index declaration.
 
 **Alternatives rejected:** comparing the raw row with the folded pattern bytes (not a filter: the row is neither folded nor
 normalised, see the tokenizer header); phrases as token sequences with any separator (changes the G2CHK-1198 answers:
-`has_phrase_ci('IMAGES HM')` must not hit "images/hm"); folding separators too (a separator has no case in ASCII, and
-under NFKC_Casefold it can become a word, e.g. circled letters).
+`has_phrase_ci('IMAGES HM')` must not hit "images/hm"); separators as raw source bytes (the first version of this branch,
+rejected in review: `has_phrase_ci('kradzież w domu')` missed "Kradzież w<NBSP>domu", and "foo<SHY> bar" / "foo <SHY>bar"
+answered differently because the soft hyphen is attributed to the unit before it; the worry that a mapped separator could
+become a word cannot happen, since a gap is by construction a non-token stretch of the mapped text); case-sensitive as the
+row token's raw source range (same attribution leak: "gif<ZWSP> x" lost `has_word(s,'gif')` while `has_word_ci` kept it);
+refusing a pattern whose words share one unit ("½" -> 1, 2: the mapped ranges handle it).
 
-**Cost:** a non-ASCII row is tokenized (~3.8 ns/B on the rule-2 general path against ~0.17 ns/B for `token_match_one`,
-`bench_text_tokenize`). A page filter answers for rule 0 words only today (Bloom tag 1); words of a rule-2 search are not
-handed to it until the Unicode tag exists (G2CHK-1353).
+**Cost (`bench_text_word_search`, Release, Apple M, 96 B rows, 2026-12-15):** ASCII rows, rule 2 against rule 0:
+has_word 0.12 against 0.08 ns/B (the `utf8_is_ascii` scan, then `token_match_one`), has_word_ci 0.24 against 0.21,
+has_phrase_ci 0.34 against 0.30. Polish rows that hold the word: 4.3-7.7 ns/B (tokenized). Polish rows that do not:
+case-sensitive 0.53 ns/B (prefilter), case-insensitive 7.9 ns/B (tokenized): a case-insensitive row prefilter is
+G2CHK-1402. A page filter answers for rule 0 words only today (Bloom tag 1); words of a rule-2 search are not handed to it
+until the Unicode tag exists (G2CHK-1353).
