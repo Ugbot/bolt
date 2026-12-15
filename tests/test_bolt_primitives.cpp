@@ -617,6 +617,32 @@ TEST(BoltColumnStats, ComputeStatsFloat64) {
     EXPECT_EQ(col.stats.distinct_count, 4u);
 }
 
+// G2CHK-1407: temporal columns were skipped, leaving min = max = 0 and
+// null_count = 0 that callers certified.
+TEST(BoltColumnStats, ComputeStatsTemporal) {
+    Arena arena;
+    auto day = BoltColumn::make_flat_alloc(4, BoltType::Date32, &arena);
+    auto* dd = day.typed_mutable<int32_t>();
+    dd[0] = 9374; dd[1] = 8036; dd[2] = 10561; dd[3] = 9000;
+    day.compute_stats_numeric();
+    EXPECT_EQ(day.stats.min_value, 8036);
+    EXPECT_EQ(day.stats.max_value, 10561);
+    EXPECT_EQ(day.stats.null_count, 0u);
+    for (const BoltType t : {BoltType::Date64, BoltType::Timestamp, BoltType::TimestampNtz,
+                             BoltType::Duration}) {
+        auto c = BoltColumn::make_flat_alloc(3, t, &arena);
+        auto* d = c.typed_mutable<int64_t>();
+        d[0] = 1700000000000000; d[1] = -5; d[2] = 42;
+        auto* v = static_cast<uint8_t*>(arena.allocate(8));
+        v[0] = 0b101;   // row 1 is null
+        c.validity = v;
+        c.compute_stats_numeric();
+        EXPECT_EQ(c.stats.min_value, 42) << static_cast<int>(t);
+        EXPECT_EQ(c.stats.max_value, 1700000000000000) << static_cast<int>(t);
+        EXPECT_EQ(c.stats.null_count, 1u) << static_cast<int>(t);
+    }
+}
+
 TEST(BoltColumnStats, SketchOverflow) {
     Arena arena;
     auto col = BoltColumn::make_flat_alloc(100, BoltType::Int64, &arena);
