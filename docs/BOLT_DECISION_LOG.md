@@ -286,7 +286,15 @@ The writer keeps a `TokenCursor` and `kBloomV2Scratch` (778) bytes on the stack 
 
 **Cross-tag rule kept:** v1 and v2 hash identical values for ASCII words, yet they still answer only for themselves: a v1 page's
 non-ASCII text is cut differently (v1 "Straße" -> "stra", "e"), so a v2 "strasse" probe of a v1 page would skip it falsely
-(`V1V2PagesSideBySide`). A column re-declared to v2 reads its v1 files unpruned until compaction rewrites them.
+(`V1V2PagesSideBySide`). A column re-declared to v2 (marbledb `alter_table_columns` allows the text_index move, test
+`V1ColumnRedeclaredToV2`) reads its v1 files unpruned until compaction rewrites them.
+
+**Cost (review measurement, Release -O2 -DNDEBUG, a 4,096-row page through `words_add_offsets_algo`, best of 20):** ASCII log
+rows tag 1 371.7 ns/row, tag 2 391.9 ns/row (+5%, the tokenizer's ASCII fast path); Polish rows tag 1 331.8 ns/row
+(0.51 GB/s), tag 2 1,854 ns/row (0.09 GB/s), 5.6x. Query word hash: tag 1 4-11 ns; tag 2 13-17 ns for an ASCII word,
+70-74 ns for kradzież / KRADZIEŻ. Writers run on flush / compaction workers, not an ACK path; the cost is word rule 2's
+NFKC_Casefold (mixed text 70-83 MB/s in the rule 2 bench), the architecture's price rather than a defect. The logsboard
+has_word before/after timing (G2CHK-1353 acceptance) waits on chukonu sending rule 2 terms (G2CHK-1352).
 
 **Not done (other tickets):** callers that cut query words under rule 2 (chukonu lower_mdb_pushdown / marbledb_scan_bapi,
 G2CHK-1352); the cross-surface conformance row for tag 2 (Gestalt2 `selectors_for`, G2CHK-1357 follow-up).
