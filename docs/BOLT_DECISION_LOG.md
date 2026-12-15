@@ -295,6 +295,9 @@ rows tag 1 371.7 ns/row, tag 2 391.9 ns/row (+5%, the tokenizer's ASCII fast pat
 70-74 ns for kradzież / KRADZIEŻ. Writers run on flush / compaction workers, not an ACK path; the cost is word rule 2's
 NFKC_Casefold (mixed text 70-83 MB/s in the rule 2 bench), the architecture's price rather than a defect. The logsboard
 has_word before/after timing (G2CHK-1353 acceptance) waits on chukonu sending rule 2 terms (G2CHK-1352).
+Reproduce with `benchmarks/bench_text_bloom` (review: writer per tag on ASCII log and Polish rows over 4,096-row pages,
+query hash per tag and word; best of 20). An independent -O3 review run gave the same shape: ASCII tag 1 447 MB/s vs tag 2
+402 MB/s (-10%), Polish tag 1 443 MB/s vs tag 2 86 MB/s (5.1x).
 
 **Not done (other tickets):** callers that cut query words under rule 2 (chukonu lower_mdb_pushdown / marbledb_scan_bapi,
 G2CHK-1352); the cross-surface conformance row for tag 2 (Gestalt2 `selectors_for`, G2CHK-1357 follow-up).
