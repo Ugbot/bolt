@@ -2,7 +2,7 @@
 //
 //   bolt_numeric.h — col-literal arithmetic (add_lit / sub_lit / lit_sub /
 //     mul_lit), f64 mixed-compare filter (f64_filter_cmp_col[_selected]),
-//     widen_i64_to_f64 / widen_i32_to_f64.
+//     widen_i64_to_f64 / widen_i32_to_f64 / widen_u8_to_i64.
 //   bolt_decimal.h — Decimal128 col-literal arithmetic (d128_add_lit /
 //     d128_sub_lit / d128_lit_sub_col / d128_mul_lit), scale-aware col-col
 //     compare-filter (d128_filter_cmp_col[_selected]), d128_to_f64 /
@@ -441,6 +441,15 @@ TEST(Coerce, WidenI64AndI32) {
     widen_i32_to_f64(a32, 5, out);
     for (int i = 0; i < 5; ++i) EXPECT_EQ(out[i], static_cast<double>(a32[i]));
     widen_i64_to_f64(nullptr, 0, nullptr);  // empty no-op
+}
+
+TEST(BoltNumericWiden, U8ToI64IsZeroOrOne) {
+    const uint8_t a[6] = {0, 1, 0, 2, 255, 1};
+    int64_t out[6] = {9, 9, 9, 9, 9, 9};
+    widen_u8_to_i64(a, 6, out);
+    const int64_t want[6] = {0, 1, 0, 1, 1, 1};
+    for (int i = 0; i < 6; ++i) EXPECT_EQ(out[i], want[i]);
+    widen_u8_to_i64(nullptr, 0, nullptr);
 }
 
 // Sign-magnitude oracle: negate by 0 - x with borrow, convert, reapply sign.
