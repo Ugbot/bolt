@@ -720,6 +720,15 @@ inline void widen_i32_to_f64(const int32_t* BOLT_RESTRICT a, int64_t n,
     for (int64_t i = 0; i < n; ++i) out[i] = static_cast<double>(a[i]);
 }
 
+// A byte-packed Bool column (0/1 per row) onto the engine's Int64 boolean lane.
+inline void widen_u8_to_i64(const uint8_t* BOLT_RESTRICT a, int64_t n,
+                            int64_t* BOLT_RESTRICT out) noexcept {
+    assert(a != nullptr || n == 0);
+    assert(out != nullptr || n == 0);
+    assert(n >= 0);
+    for (int64_t i = 0; i < n; ++i) out[i] = a[i] != 0 ? 1 : 0;
+}
+
 // ============================================================================
 // Elementwise comparison kernels — column op column → int64 {0,1} column.
 // Used by the column-at-a-time expression evaluator (a hash-join/agg input
