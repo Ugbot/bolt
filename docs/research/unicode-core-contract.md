@@ -907,7 +907,8 @@ tokenizer, NFKC_Casefold and word-rule versions returned this contract and the B
   counts in E terms and a removed code point leaves the count as it is (removing U+00AD between two
   30-mark runs would otherwise overrun the reorder buffer). Bound:
   `nfkc_casefold_bound(len) = len * kNfkcCfExpansion + 2 * (len / 16 + 1)`. `nfkc_cf_restart(cp)`
-  marks where input may be cut. U+0345 is why stage A must reorder before mapping:
+  marks where input may be cut; `nfkc_cf_removes(cp)` is true iff NFKC_CF maps cp to nothing (the
+  Default_Ignorable_Code_Point set; G2CHK-1352 compares source text with them skipped). U+0345 is why stage A must reorder before mapping:
   "a" U+0345 U+0301 is "á" + "ι", not "a" + "ί".
 - Tokenizer: the value is mapped unit by unit (a unit runs from one restart point to the next and
   is force-cut after `kTokenCfUnitBytes` = 64 source bytes), into a window of at most

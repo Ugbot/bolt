@@ -3,7 +3,11 @@
 //
 // WORD RULE (one tokenizer, documented): a word byte is [A-Za-z0-9_]. Every
 // other byte, including every byte >= 0x80, separates words. This is the
-// VictoriaLogs word rule restricted to ASCII.
+// VictoriaLogs word rule restricted to ASCII: word rule 0, "ascii-word-v0"
+// (bolt_text_tokenize.h). It stays as is, a persisted identity. has_word /
+// has_phrase under the Unicode word rule, and the choice between the rules,
+// live in bolt_text_word_search.h (G2CHK-1352), which uses token_match_one
+// below as its ASCII path.
 //
 // token_compile(pattern): `pattern` is matched as an EXACT byte string whose
 // ends sit on word boundaries: where the pattern's first (last) byte is a word

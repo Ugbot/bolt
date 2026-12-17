@@ -361,4 +361,14 @@ BOLT_FORCE_INLINE bool nfkc_cf_restart(uint32_t cp) noexcept {
     return (detail::nfkc_cf_rec(cp).flags & detail::kNfkcCfRestart) != 0;
 }
 
+// True iff toNFKC_Casefold maps cp to nothing: the Default_Ignorable_Code_Point
+// characters (U+00AD soft hyphen, U+200B..U+200F, U+2060.., U+FE00..U+FE0F,
+// U+FEFF, ...). Word rule 2 drops them before segmentation, so a consumer that
+// compares source text "as rule 2 sees it" skips them (bolt_text_word_search.h).
+BOLT_FORCE_INLINE bool nfkc_cf_removes(uint32_t cp) noexcept {
+    assert(cp <= kLastCodePoint);
+    const NfkcCfRec& r = detail::nfkc_cf_rec(cp);
+    return (r.flags & detail::kNfkcCfMapped) != 0 && r.len == 0;
+}
+
 }  // namespace bolt::unicode

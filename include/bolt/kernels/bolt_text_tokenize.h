@@ -169,7 +169,9 @@
 // (max 64: "x"*64 is a token of "x"*65), which token_match_one rejects. Any
 // other row, or any other needle, is tokenized. has_word defines a needle as
 // exactly one token; a needle that tokenizes to 0 or 2+ tokens is the
-// consumer's to define (phrase or AND semantics) in its own ticket. Tests:
+// consumer's to define (phrase or AND semantics) in its own ticket; for
+// has_word / has_phrase that is bolt_text_word_search.h (G2CHK-1352: a phrase
+// is consecutive tokens with separators equal after rule 2's mapping). Tests:
 // SingleNeedlePrefilterExactness. Cost of tokenizing every row
 // (bench_text_tokenize, Release, Apple M-series, 96 B rows; varies with host
 // load): about 0.7-1.1 ns/B on the ASCII path and ~3.8 ns/B on the general
@@ -269,6 +271,9 @@ struct TokenCursor {
     uint16_t umap[::bolt::unicode::kTokenCfWindowUnits + 1];
     char     win[::bolt::unicode::kTokenizeChunkBytes - 1u +
                  ::bolt::unicode::nfkc_casefold_bound(::bolt::unicode::kTokenCfUnitBytes)];
+    // ---- word rule 2: where the last token sits in the MAPPED value (token_mapped) ----
+    uint64_t tok_mb, tok_me;     // mapped offsets [tok_mb, tok_me) of the last token's segment
+    uint64_t tok_um;             // mapped offset of the unit at the token's src_begin
 };
 static_assert(sizeof(TokenCursor::win) <= 0xFFFFu, "umap[] offsets fit uint16_t");
 
@@ -567,6 +572,9 @@ BOLT_FORCE_INLINE uint32_t next_ascii(TokenCursor* BOLT_RESTRICT c, const Tokeni
     out->src_end = i;
     out->len = k;
     out->truncated = k < n ? 1 : 0;
+    c->tok_mb = beg;   // ASCII: a unit is one byte and maps to one byte
+    c->tok_me = i;
+    c->tok_um = beg;
     return 1;
 }
 
@@ -780,6 +788,7 @@ BOLT_FORCE_INLINE bool cf_close(TokenCursor* BOLT_RESTRICT c, uint64_t e, const 
         src_end = cf_rewalk(c, e, o.max_token_bytes, buf, buf + o.max_token_bytes, &t, &next);
     }
     const uint32_t src_begin = c->seg_us;
+    const uint64_t mb = c->seg_m, um = c->seg_um;
     c->seg_m = e;
     c->seg_us = next.us;
     c->seg_um = next.um;
@@ -789,6 +798,9 @@ BOLT_FORCE_INLINE bool cf_close(TokenCursor* BOLT_RESTRICT c, uint64_t e, const 
     out->src_end = src_end;
     out->len = t.len;
     out->truncated = t.cut;
+    c->tok_mb = mb;
+    c->tok_me = e;
+    c->tok_um = um;
     return true;
 }
 
@@ -865,6 +877,24 @@ BOLT_FORCE_INLINE void bind(TokenCursor* c, const char* s, uint32_t len, const T
 }
 
 }  // namespace tokenize_detail
+
+// Word rule 2: where the token tokenize_next last returned sits in the mapped
+// value (toNFKC_Casefold of s, as the concatenated outputs of its NFKC_CF
+// units, tokenize_detail::cf_unit_end / cf_map_unit, walked from source 0).
+// Its segment is mapped[mb, me) (the token bytes when not truncated); um is the
+// mapped offset of the unit that starts at the token's src_begin, so mapping
+// units from (src_begin, um) reproduces the mapped value from there on. On the
+// ASCII path these are source offsets (each byte is a unit of one byte).
+// Consumers that compare text between tokens in the mapped domain use it
+// (bolt_text_word_search.h, G2CHK-1352). Valid only after a call that
+// returned 1 under rule 2.
+struct TokenMapped {
+    uint64_t mb, me, um;
+};
+BOLT_FORCE_INLINE TokenMapped token_mapped(const TokenCursor* c) noexcept {
+    assert(c != nullptr && c->bound && c->o.word_rule == kWordRuleVersionV2);
+    return TokenMapped{c->tok_mb, c->tok_me, c->tok_um};
+}
 
 // The next token of s[0..len): 1 = token in buf[0..out->len), 0 = end
 // (idempotent). tokenizer_options_valid(o, buf_cap) is asserted and checked
