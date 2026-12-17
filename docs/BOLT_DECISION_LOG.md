@@ -354,3 +354,24 @@ where the two can differ; the search follows the units, as the tokenizer and the
 The differential runs on short rows and on rows of 300+ bytes that cross tokenizer chunks, CF windows and unit cuts
 (`UnicodeDifferentialLongRows`); `CaseSensitiveSelfMatch` checks that a row holding the pattern verbatim between separators
 is always a case-sensitive hit.
+
+### Decision: realtime threads and audio workgroups live in bolt::thread (MM-4, 2026-12-17)
+
+**Problem:** `ThreadQos::Latency` is macOS USER_INTERACTIVE QoS (or Windows HIGHEST priority), not a realtime policy.
+music-maxxing's audio thread needs a guaranteed computation slice every buffer period, and its parallel DSP workers
+must be scheduled with the CoreAudio IO thread (audio workgroups). Its research (music-maxxing
+`docs/research/2026-12-17-bolt-for-audio.md` §1.3, `2026-12-17-chukonu-audit.md` §4.3/§7C) put this in Bolt so every
+consumer gets it.
+
+**Decision:** a separate header `bolt/thread/bolt_thread_realtime.h` beside `bolt_thread_qos.h`, not a third
+`ThreadQos` enum value: realtime needs parameters (period, computation, constraint), a leave call and a token, which
+the enum-only `thread_qos_apply_current` cannot carry. macOS uses THREAD_TIME_CONSTRAINT_POLICY with exact readback;
+Linux SCHED_FIFO (SCHED_DEADLINE maps the parameters better but needs a raw syscall and is refused in most
+containers); Windows MMCSS "Pro Audio" via the system `avrt` library (no external dependency, Decision-7 holds).
+Workgroups take an opaque `void*` so the public header carries no SDK types. The Scheduler gets generic cold
+`on_worker_start` / `on_worker_stop` hooks rather than a dependency from the header-only core on `bolt::thread`.
+Arena prefault/lock is a free function over new read-only `Arena::block_base/block_size` accessors; it does not
+change allocation behaviour.
+
+**Not done:** a wake-up jitter bench (MM-4 optional); `WorkerThreadPool` (api/core) has no worker hooks yet.
+Contract: [THREAD_REALTIME.md](THREAD_REALTIME.md).

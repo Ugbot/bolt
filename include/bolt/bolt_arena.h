@@ -323,6 +323,16 @@ public:
     size_t peak_usage()      const noexcept { return peak_usage_; }
     size_t default_alignment() const noexcept { return config_.alignment; }
     uint32_t num_blocks()    const noexcept { return num_blocks_; }
+    /// Base and size of retained block i (i < num_blocks()). Read-only views
+    /// for page prefault/lock (bolt/thread/bolt_thread_realtime.h).
+    void* block_base(uint32_t i) const noexcept {
+        assert(i < num_blocks_);
+        return i < num_blocks_ ? blocks_[i] : nullptr;
+    }
+    size_t block_size(uint32_t i) const noexcept {
+        assert(i < num_blocks_);
+        return i < num_blocks_ ? block_sizes_[i] : 0;
+    }
 
     size_t total_reserved() const noexcept {
         size_t t = 0;

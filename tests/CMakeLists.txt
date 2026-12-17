@@ -3332,6 +3332,12 @@ target_link_libraries(test_bolt_thread_qos PRIVATE bolt::thread GTest::gtest_mai
 bolt_apply_hardening(test_bolt_thread_qos)
 add_test(NAME test_bolt_thread_qos COMMAND test_bolt_thread_qos)
 
+# MM-4: realtime thread policy, audio workgroup join, worker hooks, prefault.
+add_executable(test_bolt_thread_realtime test_bolt_thread_realtime.cpp)
+target_link_libraries(test_bolt_thread_realtime PRIVATE bolt::bolt GTest::gtest_main)
+bolt_apply_hardening(test_bolt_thread_realtime)
+add_test(NAME test_bolt_thread_realtime COMMAND test_bolt_thread_realtime)
+
 # G2ICE-279 — a commit to a pyiceberg-made table keeps its refs, sort orders, properties and statistics; a v1 table
 # is refused. The C++ half skips unless the oracle script drives it.
 add_executable(test_bolt_iceberg_foreign_commit test_bolt_iceberg_foreign_commit.cpp)

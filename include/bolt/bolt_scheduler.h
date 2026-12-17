@@ -108,6 +108,15 @@ struct SchedulerConfig {
     uint32_t    grain_bytes    = 256u * 1024u;   // morsel = 256 KB of column payload
     uint32_t    dispatch_batch = 1;              // reserved for coalesced submit (Wave G)
 
+    // Optional cold per-worker hooks, run ON the worker thread: start after
+    // pinning and before the first task, stop after the final drain. Used to
+    // join an audio workgroup or enter realtime scheduling per worker
+    // (bolt/thread/bolt_thread_realtime.h: realtime_pool_on_worker_start/stop).
+    // nullptr = none. worker_hook_ctx must outlive shutdown().
+    void (*on_worker_start)(void* ctx, uint32_t worker_id) noexcept = nullptr;
+    void (*on_worker_stop)(void* ctx, uint32_t worker_id) noexcept = nullptr;
+    void*       worker_hook_ctx = nullptr;
+
     // Factory: return a config populated from a TuneProfile preset.
     static SchedulerConfig with_profile(TuneProfile p) noexcept;
 };
@@ -870,6 +879,9 @@ inline void scheduler_worker_loop(Scheduler* sched, uint32_t worker_id) noexcept
         }
     }
 
+    if (sched->cfg.on_worker_start != nullptr) {
+        sched->cfg.on_worker_start(sched->cfg.worker_hook_ctx, worker_id);
+    }
     tl_arena = sched->worker_arenas[worker_id];
     tl_worker_index = worker_id;   // per-worker task thread_id (see trampolines)
     const SpinPolicy policy = sched->worker_configs[worker_id].spin_policy;
@@ -925,6 +937,9 @@ inline void scheduler_worker_loop(Scheduler* sched, uint32_t worker_id) noexcept
     // shutdown_flag observe because callers must quiesce before shutdown().
     while (sched->ring.try_claim_and_execute()) { /* drain */ }
 
+    if (sched->cfg.on_worker_stop != nullptr) {
+        sched->cfg.on_worker_stop(sched->cfg.worker_hook_ctx, worker_id);
+    }
     tl_arena = nullptr;
     tl_worker_index = UINT32_MAX;
 }
