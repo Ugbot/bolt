@@ -349,9 +349,11 @@ if(BOLT_WITH_ZSTD AND TARGET bolt::ingest)
 endif()
 
 # bolt::unicode (G2CHK-1358): property lookups (1350), segmentation (1359),
-# normalisation (1360), case (1361) and the search tokenizer (1351).
+# normalisation (1360), case (1361), the search tokenizer (1351), the word-filter
+# writer / query hash per Bloom tag (1353) and has_word / has_phrase per word rule (1352).
 foreach(_bolt_ub IN ITEMS bench_unicode_props bench_unicode_segment bench_unicode_normalize
-                          bench_unicode_case bench_text_tokenize bench_text_word_search)
+                          bench_unicode_case bench_text_tokenize bench_text_bloom
+                          bench_text_word_search)
     add_executable(${_bolt_ub} ${_bolt_ub}.cpp)
     target_link_libraries(${_bolt_ub} PRIVATE bolt::kernels bolt::unicode)
     bolt_apply_hardening(${_bolt_ub})

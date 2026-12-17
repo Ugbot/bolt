@@ -533,7 +533,7 @@ token_scratch_bound(o) = 2 * H                                // buf_cap >= this
 
 **ASCII invariant.** For ASCII-only input, the tokens are exactly the legacy `[A-Za-z0-9_]` runs, ASCII-lowered when fold ≠ kNone. This holds because the only ASCII classes left joining are ALetter, Numeric and ExtendNumLet ('_'), and every other ASCII class is either not a token or now Other. Note that `"` (Double_Quote) only joins inside Hebrew_Letter sequences (WB7b/7c), which never occur in ASCII.
 
-**Persistence.** Consumers persist `kWordRuleVersion` (or name) **plus** the option tuple (fold, norm, strip_diacritics, max_token_bytes), and refuse a mismatch by name. Bloom algorithm tags are a separate number space: the Unicode rule can be Bloom tag 2 while it is word rule 1, and the legacy `kBloomWordsAsciiV1 = 1` corresponds to word rule 0 (`ascii-word-v0`).
+**Persistence.** Consumers persist `kWordRuleVersion` (or name) **plus** the option tuple (fold, norm, strip_diacritics, max_token_bytes), and refuse a mismatch by name. Bloom algorithm tags are a separate number space: the Unicode rule can be Bloom tag 2 while it is word rule 1, and the legacy `kBloomWordsAsciiV1 = 1` corresponds to word rule 0 (`ascii-word-v0`). As built (G2CHK-1353, 2026-12-15): Bloom tag 2 `kBloomWordsUnicodeV2` (`bloom-words-uax29-nfkccf-v2`) is word rule **2** at `kBloomV2TokenOptions` (fold kFull, norm kNone, strip 0, `max_token_bytes = kBloomWordMaxBytes` = 64); see `bolt_text_bloom.h` and BOLT_DECISION_LOG.
 
 **Known effects of v1:**
 - "can't" and "can’t" both split into two tokens.
@@ -748,7 +748,7 @@ No issue was rejected.
 
 1. ~~Should the CPython-derived pycase tables move onto the core?~~ Resolved 2026-12-07 (owner): pycase is removed and Python str.lower/upper/isspace/strip run on the core (G2CHK-1370, §9).
 2. Should a Windows run be mandatory before landing even when no Windows host is free? This contract says yes: the lander waits.
-3. `TokenizerOptions` defaults (`kFull` fold, no norm, `max_token_bytes` 255): should the Bloom consumer (1353) fix `max_token_bytes = kBloomWordMaxBytes` = 64 as part of its tag-2 definition?
+3. `TokenizerOptions` defaults (`kFull` fold, no norm, `max_token_bytes` 255): should the Bloom consumer (1353) fix `max_token_bytes = kBloomWordMaxBytes` = 64 as part of its tag-2 definition? Answered (G2CHK-1353): yes, tag 2 fixes 64.
 
 ---
 

@@ -263,7 +263,44 @@ false skips in both directions once a second rule exists (`CrossTagPageAdmits`).
 that the page rule keeps every token the query rule makes, and then the probe must also carry the page rule's hashes. Cost: a
 column re-declared to a new rule reads its older files unpruned until compaction rewrites them under the new tag.
 
-**Not done:** the Unicode tag itself (phase 2, after G2CHK-1351).
+**Not done:** the Unicode tag itself (phase 2, after G2CHK-1351). Done below.
+
+### Decision: word-filter tag 2 is word rule 2 (G2CHK-1353, 2026-12-15)
+
+**Problem:** the v1 filter keeps no non-ASCII word ("kradzież" is stored as "kradzie"), so a Polish search can never prune.
+Word rule 2 (`uax29-16.0.0-nfkccf-v2`, G2CHK-1393) is the default search rule for new indexes; its pages need a filter whose
+words are rule 2 tokens.
+
+**Decision:** tag 2 `kBloomWordsUnicodeV2`, name `bloom-words-uax29-nfkccf-v2`, fixed for good. Its words are the tokens of
+`tokenize_next` under exactly `kBloomV2TokenOptions` = {word_rule 2, fold kFull, norm kNone, strip_diacritics 0,
+max_token_bytes 64 = `kBloomWordMaxBytes`} (the only tuple rule 2 accepts at 64): toNFKC_Casefold of the whole value (pinned
+UCD 16.0.0), UAX #29 words under `kSearchWordTailoringV1`, a segment is a token iff it holds L*/Nd/Nl/No/Pc, cut to 64 bytes at
+a code-point boundary (a longer word is a prefix test, a necessary condition as for v1). Each token's bytes go through
+`hash_bytes_wyhash3_v1` unchanged, 0 stored as 1. A query word is answerable iff rule 2 cuts it, alone, into exactly one token
+spanning all its bytes (`query_hash`); otherwise it is not hashed ("foo.bar", "½", a trailing comma), and the storage engine
+refuses it by name. Pinned in `test_bolt_text_bloom` `V2HashGolden` (computed at this commit; seven of its ten row hashes are
+the v1 values pinned from b4fef1e, since rule 2 equals rule 0 lowered on ASCII).
+
+The writer keeps a `TokenCursor` and `kBloomV2Scratch` (778) bytes on the stack per row (static_assert against
+`kTokenStackScratchBytes`); no heap, bounded by `nfkc_casefold_bound(n)` tokens per row.
+
+**Cross-tag rule kept:** v1 and v2 hash identical values for ASCII words, yet they still answer only for themselves: a v1 page's
+non-ASCII text is cut differently (v1 "Straße" -> "stra", "e"), so a v2 "strasse" probe of a v1 page would skip it falsely
+(`V1V2PagesSideBySide`). A column re-declared to v2 (marbledb `alter_table_columns` allows the text_index move, test
+`V1ColumnRedeclaredToV2`) reads its v1 files unpruned until compaction rewrites them.
+
+**Cost (review measurement, Release -O2 -DNDEBUG, a 4,096-row page through `words_add_offsets_algo`, best of 20):** ASCII log
+rows tag 1 371.7 ns/row, tag 2 391.9 ns/row (+5%, the tokenizer's ASCII fast path); Polish rows tag 1 331.8 ns/row
+(0.51 GB/s), tag 2 1,854 ns/row (0.09 GB/s), 5.6x. Query word hash: tag 1 4-11 ns; tag 2 13-17 ns for an ASCII word,
+70-74 ns for kradzież / KRADZIEŻ. Writers run on flush / compaction workers, not an ACK path; the cost is word rule 2's
+NFKC_Casefold (mixed text 70-83 MB/s in the rule 2 bench), the architecture's price rather than a defect. The logsboard
+has_word before/after timing (G2CHK-1353 acceptance) waits on chukonu sending rule 2 terms (G2CHK-1352).
+Reproduce with `benchmarks/bench_text_bloom` (review: writer per tag on ASCII log and Polish rows over 4,096-row pages,
+query hash per tag and word; best of 20). An independent -O3 review run gave the same shape: ASCII tag 1 447 MB/s vs tag 2
+402 MB/s (-10%), Polish tag 1 443 MB/s vs tag 2 86 MB/s (5.1x).
+
+**Not done (other tickets):** callers that cut query words under rule 2 (chukonu lower_mdb_pushdown / marbledb_scan_bapi,
+G2CHK-1352); the cross-surface conformance row for tag 2 (Gestalt2 `selectors_for`, G2CHK-1357 follow-up).
 
 ### Decision: has_word / has_phrase under a named word rule (G2CHK-1352, 2026-12-15)
 
@@ -306,9 +343,10 @@ has_phrase_ci 0.34 against 0.30. Polish rows that hold the word: 4.3-7.7 ns/B (t
 case-sensitive 0.53 ns/B (prefilter), case-insensitive 7.9 ns/B (tokenized): a case-insensitive row prefilter is
 G2CHK-1402. Polish rows where the phrase occurs ("polish hit", the phrase hit path: separators re-mapped between tokens):
 rule 2 has_phrase 6.5 ns/B, has_phrase_ci 6.3 ns/B (has_word 5.8). The ASCII-row overhead of rule 2 (the separate
-`utf8_is_ascii` pass, has_word 0.114 against 0.073 ns/B on the second run) is tracked on G2CHK-1402 too. A page filter
-answers for rule 0 words only today (Bloom tag 1); words of a rule-2 search are not handed to it until the Unicode tag exists
-(G2CHK-1353).
+`utf8_is_ascii` pass, has_word 0.114 against 0.073 ns/B on the second run) is tracked on G2CHK-1402 too. Page filters:
+tag 2 (word rule 2, decision above) exists since G2CHK-1353, but its callers do not yet hand it the words of a rule-2 search
+(chukonu G2CHK-1353 #5402); a rule-2 search over a tag-1 column is answered unpruned (owner ruling 2026-12-17, G2CHK-1356
+#5404), and a rule-0 word is never probed against a tag-2 page (`bloom_tag_answers`).
 
 **M is unit by unit:** the mapped value is the concatenation of the NFKC_CF units' mappings. It equals whole-value
 toNFKC_Casefold except after a forced unit cut (a run of non-starters over `kTokenCfUnitBytes` source bytes, G2CHK-1393),

@@ -2,7 +2,10 @@
 // algorithm-tag dispatch (G2CHK-1353), its persisted hash pinned to literal
 // values from origin/main (b4fef1e), the "cannot skip" property of a v1 page
 // probed with a word v1 cannot answer for (non-ASCII bytes), and the cross-tag
-// rule: a page stored under another rule than the query's admits.
+// rule: a page stored under another rule than the query's admits. Tag 2
+// (kBloomWordsUnicodeV2, word rule 2 tokens): query-word acceptance, the ASCII
+// identity with v1 hashes, pinned v2 hashes, a never-false-skip model over
+// Unicode text, and v1/v2 pages side by side.
 
 #include "bolt/kernels/bolt_text_bloom.h"
 
@@ -70,6 +73,13 @@ TEST(TextBloom, TagRegistry) {
     static_assert(bloom_algo_known(kBloomWordsAsciiV1) && bloom_tag_answers(kBloomWordsAsciiV1, kBloomWordsAsciiV1));
     for (uint32_t t = 1; t <= kBloomWordAlgoMax; ++t) EXPECT_TRUE(bloom_algo_known(static_cast<uint8_t>(t)));   // dense
     EXPECT_STREQ(bloom_algo_name(kBloomWordsAsciiV1), "bloom-words-ascii-v1");
+    EXPECT_STREQ(bloom_algo_name(kBloomWordsUnicodeV2), "bloom-words-uax29-nfkccf-v2");
+    EXPECT_EQ(unsigned{kBloomWordsUnicodeV2}, 2u);
+    EXPECT_EQ(unsigned{kBloomWordAlgoMax}, 2u);
+    EXPECT_TRUE(bloom_algo_known(kBloomWordsUnicodeV2));
+    EXPECT_TRUE(bloom_tag_answers(kBloomWordsUnicodeV2, kBloomWordsUnicodeV2));
+    EXPECT_FALSE(bloom_tag_answers(kBloomWordsUnicodeV2, kBloomWordsAsciiV1));
+    EXPECT_FALSE(bloom_tag_answers(kBloomWordsAsciiV1, kBloomWordsUnicodeV2));
     EXPECT_STREQ(bloom_algo_name(200), "?");
     EXPECT_FALSE(bloom_algo_known(kBloomWordAlgoNone));
     EXPECT_TRUE(bloom_algo_known(kBloomWordsAsciiV1));
@@ -346,4 +356,237 @@ TEST(TextBloom, CrossTagPageAdmits) {
     // Same tag still prunes: a v1 query "gamma" against the v1 page.
     Probe miss({"gamma"});
     EXPECT_FALSE(may_have(v1_page, kBloomWordsAsciiV1, miss.p));
+}
+
+// ---- Tag 2 (G2CHK-1353): word rule 2 tokens -----------------------------------------------------------------
+
+namespace {
+
+const std::string kZolw = "\xc5\xbc\xc3\xb3\xc5\x82w";          // żółw
+const std::string kZolwUp = "\xc5\xbb\xc3\x93\xc5\x81W";        // ŻÓŁW
+const std::string kKradziez = "kradzie\xc5\xbc";                // kradzież
+const std::string kKradziezUp = "KRADZIE\xc5\xbb";              // KRADZIEŻ
+const std::string kStrasse = "Stra\xc3\x9f" "e";                // Straße
+
+uint64_t v2h(const std::string& w) {
+    uint64_t h = 0;
+    EXPECT_TRUE(bloom_query_word_hash(kBloomWordsUnicodeV2, u8(w), static_cast<uint32_t>(w.size()), &h)) << w;
+    return h;
+}
+bool v2ok(const std::string& w) {
+    uint64_t h = 0;
+    return bloom_query_word_hash(kBloomWordsUnicodeV2, u8(w), static_cast<uint32_t>(w.size()), &h);
+}
+
+// The reference word test, independent of the filter: the rule 2 tokens of a text (at max 255, has_word's cap).
+std::vector<std::string> rule2_tokens(const std::string& s) {
+    TokenizerOptions o;
+    o.max_token_bytes = 255;
+    std::vector<char> buf(static_cast<size_t>(token_scratch_bound(o)));
+    std::vector<std::string> out;
+    TokenCursor c;
+    token_cursor_init(&c);
+    Token t;
+    while (tokenize_next(&c, s.data(), static_cast<uint32_t>(s.size()), o, &t, buf.data(),
+                         static_cast<uint32_t>(buf.size())) != 0u)
+        out.emplace_back(buf.data(), t.len);
+    return out;
+}
+
+}  // namespace
+
+TEST(TextBloom, V2QueryWordAcceptance) {
+    uint64_t h = 0;
+    EXPECT_FALSE(bloom_query_word_hash(kBloomWordsUnicodeV2, u8("abc"), 0, &h));
+    EXPECT_EQ(v2h(kZolw), v2h(kZolwUp));                       // case folded
+    EXPECT_EQ(v2h(kKradziez), v2h(kKradziezUp));
+    EXPECT_EQ(v2h(kStrasse), v2h("strasse"));                  // full case folding: ß -> ss
+    EXPECT_EQ(v2h("\xef\xac\x81le"), v2h("file"));             // NFKC: U+FB01 ligature fi
+    EXPECT_EQ(v2h("\xef\xbc\xa6\xef\xbd\x8f\xef\xbd\x8f"), v2h("foo"));   // full-width Ｆｏｏ
+    EXPECT_EQ(v2h("x\xc2\xb2x"), v2h("x2x"));                  // x²x is one token under rule 2
+    EXPECT_EQ(v2h("kra\xc2\xad" "dzie\xc5\xbc"), v2h(kKradziez));   // soft hyphen dropped
+    EXPECT_NE(v2h(kKradziez), v2h("kradziez"));                // no diacritic folding in rule 2
+    EXPECT_FALSE(v2ok("foo.bar"));                             // two tokens under the search tailoring
+    EXPECT_FALSE(v2ok("has space"));
+    EXPECT_FALSE(v2ok(kZolw + ","));                           // a separator is not part of the token
+    EXPECT_FALSE(v2ok(" " + kZolw));
+    EXPECT_FALSE(v2ok("\xc2\xbd"));                            // ½ maps to "1⁄2": two tokens
+    EXPECT_FALSE(v2ok("?!"));                                  // no token
+    EXPECT_TRUE(v2ok("\xe4\xb8\xad"));                         // one Han code point is one token
+    EXPECT_FALSE(v2ok("\xe4\xb8\xad\xe6\x96\x87"));            // two Han code points are two tokens
+    // A word past 64 bytes is hashed on its 64-byte token (a prefix test, as for v1).
+    const std::string long_a = std::string(80, 'L') + "a", long_b = std::string(80, 'L') + "b";
+    EXPECT_EQ(v2h(long_a), v2h(long_b));
+    EXPECT_EQ(v2h(long_a), v2h(std::string(64, 'l')));
+}
+
+// The tokenizer's ASCII invariant carries over: an ASCII word hashes the same under v1 and v2 (both the query hash
+// and the page's word set). The tags still never answer for each other.
+TEST(TextBloom, V2AsciiHashesEqualV1) {
+    std::mt19937_64 r(23);
+    const char* alpha = "abcXYZ_0189";
+    for (int it = 0; it < 300; ++it) {
+        std::string w;
+        const int n = 1 + static_cast<int>(r() % 90);
+        for (int i = 0; i < n; ++i) w += alpha[r() % std::strlen(alpha)];
+        uint64_t a = 0, b = 0;
+        ASSERT_TRUE(bloom_query_word_hash(kBloomWordsAsciiV1, u8(w), static_cast<uint32_t>(w.size()), &a));
+        ASSERT_TRUE(bloom_query_word_hash(kBloomWordsUnicodeV2, u8(w), static_cast<uint32_t>(w.size()), &b)) << w;
+        ASSERT_EQ(a, b) << w;
+    }
+    const char* row_alpha = "abcXYZ_09 ./-,:'\"";
+    for (int it = 0; it < 200; ++it) {
+        std::string row;
+        const int n = static_cast<int>(r() % 160);
+        for (int i = 0; i < n; ++i) row += row_alpha[r() % std::strlen(row_alpha)];
+        uint64_t a_slots[256], b_slots[256];
+        WordSet a, b;
+        wordset_init(&a, a_slots, 256, 200);
+        wordset_init(&b, b_slots, 256, 200);
+        const int32_t offs[2] = {0, static_cast<int32_t>(row.size())};
+        ASSERT_TRUE(words_add_offsets_algo(kBloomWordsAsciiV1, u8(row), offs, nullptr, 0, 1, &a));
+        ASSERT_TRUE(words_add_offsets_algo(kBloomWordsUnicodeV2, u8(row), offs, nullptr, 0, 1, &b));
+        ASSERT_EQ(a.count, b.count) << row;
+        ASSERT_EQ(0, std::memcmp(a_slots, b_slots, sizeof(a_slots))) << row;
+    }
+}
+
+// The persisted v2 hash, pinned to literal values (computed at this commit): a change to word rule 2, its options,
+// the 64-byte cut or the hash fails here. The v1 pins (V1HashGoldenFromMain) are unchanged by tag 2.
+TEST(TextBloom, V2HashGolden) {
+    EXPECT_EQ(v2h(kZolw), 0x3c735c6fc8feb146ULL);
+    EXPECT_EQ(v2h(kStrasse), 0x4aa92ece836050e7ULL);
+    EXPECT_EQ(v2h(kStrasse), bloom_word_hash(u8("strasse"), 7));   // ASCII token: the v1 value
+    EXPECT_EQ(v2h(kKradziezUp), 0xa690eca584513cf3ULL);
+    const std::string row = "Kot i " + kZolw + ", KOT/Pies-rower " + kStrasse + " w_2 9x \xef\xac\x81le " + kKradziezUp;
+    // kot i żółw pies rower strasse w_2 9x file kradzież: seven are the v1 values of V1HashGoldenFromMain.
+    const uint64_t want[] = {0x3c735c6fc8feb146ULL, 0x4aa92ece836050e7ULL, 0x4b821aedbee29a5eULL, 0x730900bf94591209ULL,
+                             0x913c42bd83335d5bULL, 0xa690eca584513cf3ULL, 0xc71a28ee77c711c5ULL, 0xcf041dfdb22ea493ULL,
+                             0xf76650492ec49479ULL, 0xf997b7665fe310dcULL};
+    for (int layout = 0; layout < 2; ++layout) {               // VarBinary and StringView rows
+        uint64_t slots[64];
+        WordSet s;
+        wordset_init(&s, slots, 64, 48);
+        if (layout == 0) {
+            const int32_t offs[2] = {0, static_cast<int32_t>(row.size())};
+            ASSERT_TRUE(words_add_offsets_algo(kBloomWordsUnicodeV2, u8(row), offs, nullptr, 0, 1, &s));
+        } else {
+            StringView sv{};
+            sv.length = static_cast<uint32_t>(row.size());
+            std::memcpy(sv.prefix, row.data(), 4);
+            sv.ref.offset = 0;
+            ASSERT_TRUE(words_add_views_algo(kBloomWordsUnicodeV2, &sv, nullptr, 0, 1, row.data(), &s));
+        }
+        std::vector<uint64_t> got;
+        for (uint64_t x : slots) if (x != 0u) got.push_back(x);
+        std::sort(got.begin(), got.end());
+        ASSERT_EQ(got, std::vector<uint64_t>(std::begin(want), std::end(want)));
+        SbbfBlock b[2] = {};
+        wordset_fill_bloom(s, b, 2);
+        uint64_t f = 1469598103934665603ULL;
+        const auto* p = reinterpret_cast<const uint8_t*>(b);
+        for (size_t i = 0; i < sizeof(b); ++i) { f ^= p[i]; f *= 1099511628211ULL; }
+        EXPECT_EQ(f, 0x2a5cf57647ba4eb0ULL);
+    }
+}
+
+// Ticket acceptance: a v2 page skips correctly for "żółw" (admitted where a row holds it in any case, skipped
+// where none does, up to the filter's false-positive rate).
+TEST(TextBloom, V2PageSkipsForZolw) {
+    uint32_t skipped = 0;
+    for (int i = 0; i < 64; ++i) {
+        const std::string n = std::to_string(i);
+        const Page with = build(kBloomWordsUnicodeV2, {"kot" + n + " " + kZolwUp + " rower", "pies" + n});
+        const Page without = build(kBloomWordsUnicodeV2, {"kot" + n + " " + kZolw + "ie rower", "\xc5\xbc\xc3\xb3\xc5\x82 pies" + n});
+        ASSERT_FALSE(with.full);
+        Probe q({kZolw}, kBloomWordsUnicodeV2);
+        ASSERT_EQ(q.p.n, 1u);
+        EXPECT_TRUE(may_have(with, kBloomWordsUnicodeV2, q.p)) << i;
+        skipped += may_have(without, kBloomWordsUnicodeV2, q.p) ? 0u : 1u;
+    }
+    EXPECT_GE(skipped, 60u);                                  // ~1 % false positives at 10 bits/word
+    // A page with no rule 2 token at all skips every answerable word; a word v2 cannot answer never prunes.
+    const Page empty = build(kBloomWordsUnicodeV2, {" ,.? ", "\xe2\x80\x94"});
+    EXPECT_EQ(empty.words, 0u);
+    Probe q({kZolw}, kBloomWordsUnicodeV2);
+    EXPECT_FALSE(may_have(empty, kBloomWordsUnicodeV2, q.p));
+    Probe two({"foo.bar"}, kBloomWordsUnicodeV2);
+    EXPECT_EQ(two.p.n, 0u);
+    EXPECT_TRUE(may_have(empty, kBloomWordsUnicodeV2, two.p));
+}
+
+// Model: rows over Polish, German, ligature, full-width, Han and long words joined by ASCII and Unicode
+// separators; a page holding a row whose rule 2 tokens include every query token is never skipped.
+TEST(TextBloom, V2NeverFalseSkipModel) {
+    const std::vector<std::string> vocab = {
+        kZolw, kZolwUp, kKradziez, kKradziezUp, kStrasse, "STRASSE", "M\xc3\xbcller", "\xc5\x81\xc3\xb3\xc5\xba",
+        "\xef\xac\x81le", "FILE", "\xef\xbc\xa6\xef\xbd\x8f\xef\xbd\x8f", "foo", "x\xc2\xb2x", "\xe4\xb8\xad",
+        "caf\xc3\xa9", "cafe\xcc\x81", "w_2", "kot", std::string(70, 'z') + "\xc4\x85", std::string(70, 'z') + "b",
+        "\xd0\x9c\xd0\xbe\xd1\x81\xd0\xba\xd0\xb2\xd0\xb0", "\xce\xb1\xce\xb2\xce\xb3"};
+    const char* seps[] = {" ", ", ", "/", "-", ".", "\xe2\x80\x94", "\xc2\xa0", "\xe3\x80\x81"};
+    std::mt19937_64 r(29);
+    uint64_t skipped = 0, held = 0;
+    for (int page = 0; page < 200; ++page) {
+        std::vector<std::string> rows;
+        std::vector<std::vector<std::string>> row_tokens;
+        const int nrows = 1 + static_cast<int>(r() % 4);
+        for (int i = 0; i < nrows; ++i) {
+            std::string row;
+            const int nw = 1 + static_cast<int>(r() % 4);
+            for (int k = 0; k < nw; ++k) {
+                if (k) row += seps[r() % (sizeof(seps) / sizeof(seps[0]))];
+                row += vocab[r() % vocab.size()];
+            }
+            rows.push_back(row);
+            row_tokens.push_back(rule2_tokens(row));
+        }
+        const Page pg = build(kBloomWordsUnicodeV2, rows);
+        ASSERT_FALSE(pg.full);
+        for (int q = 0; q < 25; ++q) {
+            std::vector<std::string> words;
+            const int nq = 1 + static_cast<int>(r() % 2);
+            for (int k = 0; k < nq; ++k) words.push_back(vocab[r() % vocab.size()]);
+            bool holds = false;
+            for (const auto& toks : row_tokens) {
+                bool all = true;
+                for (const auto& w : words) {
+                    const auto wt = rule2_tokens(w);
+                    ASSERT_EQ(wt.size(), 1u) << w;            // every vocabulary word is one token
+                    all = all && std::find(toks.begin(), toks.end(), wt[0]) != toks.end();
+                }
+                holds = holds || all;
+            }
+            Probe pr(words, kBloomWordsUnicodeV2);
+            ASSERT_EQ(pr.p.n, static_cast<uint32_t>(words.size()));
+            const bool adm = may_have(pg, kBloomWordsUnicodeV2, pr.p);
+            if (holds) { ++held; ASSERT_TRUE(adm) << "page " << page << " query " << words[0]; }
+            if (!adm) ++skipped;
+        }
+    }
+    EXPECT_GT(held, 0u);
+    EXPECT_GT(skipped, 0u);
+}
+
+// Mixed tags: v1 and v2 pages side by side. A query under the column's tag tests only pages of that tag; the other
+// tag's pages are admitted (read unpruned until compaction rewrites them), never wrongly skipped.
+TEST(TextBloom, V1V2PagesSideBySide) {
+    const Page v1_page = build(kBloomWordsAsciiV1, {kStrasse + " " + kZolw});
+    const Page v2_page = build(kBloomWordsUnicodeV2, {kStrasse + " " + kZolw});
+    const Page v2_other = build(kBloomWordsUnicodeV2, {"kot pies"});
+    Probe v2q({"STRASSE"}, kBloomWordsUnicodeV2);
+    ASSERT_EQ(v2q.p.n, 1u);
+    // Under v1 rules "strasse" is not in the v1 page (it holds "stra", "e"): testing it would be a false skip.
+    EXPECT_FALSE(bloom_has_all(v1_page.blocks.data(), static_cast<uint32_t>(v1_page.blocks.size()), v2q.p.hashes, 1u));
+    EXPECT_TRUE(may_have(v1_page, kBloomWordsAsciiV1, v2q.p));
+    EXPECT_TRUE(may_have(v2_page, kBloomWordsUnicodeV2, v2q.p));
+    EXPECT_FALSE(may_have(v2_other, kBloomWordsUnicodeV2, v2q.p));
+    Probe v2z({kZolwUp}, kBloomWordsUnicodeV2);
+    EXPECT_TRUE(may_have(v1_page, kBloomWordsAsciiV1, v2z.p));
+    EXPECT_TRUE(may_have(v2_page, kBloomWordsUnicodeV2, v2z.p));
+    // A v1 query against a v2 page admits it, the empty case included.
+    Probe v1q({"gamma"});
+    EXPECT_TRUE(may_have(v2_other, kBloomWordsUnicodeV2, v1q.p));
+    EXPECT_FALSE(may_have(v1_page, kBloomWordsAsciiV1, v1q.p));
+    const Page v2_empty = build(kBloomWordsUnicodeV2, {" - "});
+    EXPECT_TRUE(may_have(v2_empty, kBloomWordsUnicodeV2, v1q.p));
 }
