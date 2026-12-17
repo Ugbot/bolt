@@ -454,6 +454,22 @@ bolt_apply_hardening(test_bolt_fintech_phase4a)
 
 add_test(NAME test_bolt_fintech_phase4a COMMAND test_bolt_fintech_phase4a)
 
+# MAXX-5: DSP kernels (FFT, windows, biquad, SVF). Links the optional vDSP
+# backend target when BOLT_DSP_WITH_VDSP=ON (Apple), which enables the
+# vDSP-vs-own tests; otherwise they are compiled out.
+add_executable(test_bolt_dsp test_bolt_dsp.cpp)
+target_link_libraries(test_bolt_dsp
+    PRIVATE
+        bolt::kernels
+        GTest::gtest
+        GTest::gtest_main
+)
+if(TARGET bolt::dsp_vdsp)
+    target_link_libraries(test_bolt_dsp PRIVATE bolt::dsp_vdsp)
+endif()
+bolt_apply_hardening(test_bolt_dsp)
+add_test(NAME test_bolt_dsp COMMAND test_bolt_dsp)
+
 add_executable(test_bolt_fintech_phase4b test_bolt_fintech_phase4b.cpp)
 
 target_link_libraries(test_bolt_fintech_phase4b

@@ -10,6 +10,7 @@ or plan prose. New topic → new file + add an entry below.
 
 ## Index
 
+- [2026-12-17-dsp-kernels-fft.md](2026-12-17-dsp-kernels-fft.md) — MAXX-5: `kernels/dsp/` v0 (own Stockham FFT scalar + NEON, optional vDSP backend, DSP windows, RBJ biquad, TPT SVF); API, scaling convention, accuracy and M5 Max benchmarks vs vDSP.
 - [unicode-core-contract.md](unicode-core-contract.md) — bolt::unicode contract rev 2 (G2CHK-1358/1351): pinned UCD 16.0.0, generator, limits, UTF-8, UAX #29 segmentation, UAX #15 normalisation, case, DuckDB profile, word tokenizer.
 - [accept-retirement.md](accept-retirement.md) — checked listener retirement, original/cancel completion ownership and shared dispatcher lifetime; implementation qualification pending.
 

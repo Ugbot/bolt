@@ -2605,3 +2605,18 @@ Drills on a full gestaltd (g2 362717018): 22/22 sections in one run, 21/22 in an
 failure, stale_primary's "the deposed node deleted nothing", was also seen on a binary with the old pool
 (gate-par-measure e2e-3-20261123-142431): same failure on both pools, 1 of 7 runs each at different loads,
 relative rate unknown. Forcing the suspected order on the old pool did not reproduce it in 3 runs (G2ICE-502).
+
+## 2026-12-17 / DSP FFT: own Stockham radix-4 is the default, vDSP is opt-in (MAXX-5)
+
+`include/bolt/kernels/dsp/` (music-maxxing D3/D4). Default: Bolt's own FFT, Stockham autosort, radix-4
+passes plus one radix-2 pass for odd log2(N), split complex, twiddles from fdlibm in double rounded to
+float (bit-identical tables on every platform). ISA chosen at compile time: `IsaNeon` on AArch64,
+`IsaScalar` elsewhere; `IsaAvx2` is a reserved tag with no kernels yet. Alternative: Apple vDSP behind
+`-DBOLT_DSP_WITH_VDSP=ON` (target `bolt::dsp_vdsp`, links Accelerate), same API by overload.
+
+Why own is the default: Decision-7 (zero external deps), it runs on every Bolt platform (MSVC, x86,
+Linux), and its output is deterministic per ISA for the bit-identical offline/live render rule. Why vDSP
+stays available: on the M5 Max it is 1.3-3.2x faster on complex transforms of 256-8192 points
+(`docs/research/2026-12-17-dsp-kernels-fft.md`). What would flip it: a build that only ships on Apple
+and needs the extra ~1-3 us per 4096-point transform. Not tried yet: radix-8 / split-radix passes,
+fusing the last two passes, an AVX2 stage set; each is a `FftStageOps<Isa>` change, not an API change.
