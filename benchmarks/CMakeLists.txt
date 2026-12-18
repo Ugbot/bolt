@@ -56,6 +56,18 @@ endif()
 bolt_apply_hardening(bench_dsp)
 bolt_apply_bench_tuning(bench_dsp)
 
+# MAXX-39: time-stretch / pitch-shift quality table and throughput, plus the
+# listening-test renderer (WAV in, WAV out at several ratios).
+add_executable(bench_dsp_stretch bench_dsp_stretch.cpp)
+target_link_libraries(bench_dsp_stretch PRIVATE bolt::kernels)
+bolt_apply_hardening(bench_dsp_stretch)
+bolt_apply_bench_tuning(bench_dsp_stretch)
+
+add_executable(stretch_render stretch_render.cpp)
+target_link_libraries(stretch_render PRIVATE bolt::kernels)
+bolt_apply_hardening(stretch_render)
+bolt_apply_bench_tuning(stretch_render)
+
 # -----------------------------------------------------------------------
 # 1BRC-shape benchmark — per-station min/max/sum over 100M rows
 # -----------------------------------------------------------------------
