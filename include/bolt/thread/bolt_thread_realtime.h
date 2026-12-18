@@ -27,18 +27,15 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "bolt/thread/bolt_thread_realtime_limits.h"
+
 namespace bolt {
 class Arena;
 
 enum class RealtimeStatus : std::uint32_t { Configured, Unsupported, Failed, InvalidInput };
 enum class RealtimePlatform : std::uint32_t { None, MacTimeConstraint, LinuxFifo, WindowsMmcss };
 
-/// Kernel bounds on a macOS time-constraint computation quantum (xnu
-/// min_rt_quantum / max_rt_quantum). Derivation clamps into this range.
-inline constexpr std::uint64_t kRealtimeMinComputationNs = 50'000;
-inline constexpr std::uint64_t kRealtimeMaxComputationNs = 50'000'000;
-/// Upper bound on a period: one second. Longer is not an audio buffer.
-inline constexpr std::uint64_t kRealtimeMaxPeriodNs = 1'000'000'000;
+// kRealtimeMin/MaxComputationNs, kRealtimeMaxPeriodNs: bolt_thread_realtime_limits.h.
 inline constexpr std::uint32_t kRealtimeDefaultFifoPriority = 70;
 
 /// Realtime request in nanoseconds. Valid when
@@ -138,8 +135,7 @@ WorkgroupResult workgroup_leave_current(WorkgroupJoinToken* token) noexcept;
 // slot; the counters are the only shared state.
 // ---------------------------------------------------------------------------
 
-inline constexpr std::uint32_t kRealtimePoolMaxWorkers = 256;
-
+// kRealtimePoolMaxWorkers: bolt_thread_realtime_limits.h.
 struct RealtimePool {
     void* workgroup = nullptr;            // nullptr: do not join
     std::uint32_t enter_realtime = 0;     // 1: enter `params` on each worker
