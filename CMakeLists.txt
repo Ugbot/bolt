@@ -137,6 +137,21 @@ foreach(mod IN ITEMS kernels join wire arrow)
     target_link_libraries(bolt_${mod} INTERFACE bolt::core)
 endforeach()
 
+# DSP kernels (include/bolt/kernels/dsp/, MAXX-5) are header-only and need
+# nothing beyond bolt::core. The optional Apple vDSP FFT backend
+# (kernels/dsp/fft_vdsp.h) links the Accelerate system framework, so it is
+# OFF by default and lives in its own target: the default build stays
+# dependency-free (Decision-7) and Bolt's own FFT stays the default.
+option(BOLT_DSP_WITH_VDSP "Build bolt::dsp_vdsp, the optional Apple vDSP FFT backend" OFF)
+if(BOLT_DSP_WITH_VDSP AND APPLE)
+    add_library(bolt_dsp_vdsp INTERFACE)
+    add_library(bolt::dsp_vdsp ALIAS bolt_dsp_vdsp)
+    target_link_libraries(bolt_dsp_vdsp INTERFACE bolt::core "-framework Accelerate")
+    target_compile_definitions(bolt_dsp_vdsp INTERFACE BOLT_DSP_HAS_VDSP=1)
+elseif(BOLT_DSP_WITH_VDSP)
+    message(WARNING "BOLT_DSP_WITH_VDSP needs Apple Accelerate; ignored on this platform")
+endif()
+
 # Owned Arrow C Data snapshots and bounded copy ingress. This target has no
 # dependency on libarrow, Python or the IPC/file readers.
 add_library(bolt_interop STATIC

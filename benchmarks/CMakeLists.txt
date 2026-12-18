@@ -46,6 +46,16 @@ endif()
 bolt_apply_hardening(bench_kernels)
 bolt_apply_bench_tuning(bench_kernels)
 
+# MAXX-5: DSP kernels — own FFT (scalar, NEON) vs vDSP (when bolt::dsp_vdsp
+# exists), biquad / SVF samples per second.
+add_executable(bench_dsp bench_dsp.cpp)
+target_link_libraries(bench_dsp PRIVATE bolt::kernels)
+if(TARGET bolt::dsp_vdsp)
+    target_link_libraries(bench_dsp PRIVATE bolt::dsp_vdsp)
+endif()
+bolt_apply_hardening(bench_dsp)
+bolt_apply_bench_tuning(bench_dsp)
+
 # -----------------------------------------------------------------------
 # 1BRC-shape benchmark — per-station min/max/sum over 100M rows
 # -----------------------------------------------------------------------
