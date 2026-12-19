@@ -23,12 +23,16 @@
 //     that contain an onset run at local ratio 1 with the phase rotation
 //     reset to 0, so the onset is copied, not smeared. The lock's offset is
 //     chosen so the onset lands exactly where the ideal time map puts it;
-//     the time spent at ratio 1 is repaid in the following frames.
+//     the time spent at ratio 1 is repaid in the following frames. Onsets
+//     closer together than that repayment allows play through the plain
+//     vocoder: no frame runs more than max_ahead() ahead of the time map.
 //
 // Time map: output sample n holds input time n / time_ratio (at constant
 // ratios since the last reset). There is no output offset; the cost is input
 // lookahead (stretch_latency()). Ratio changes apply from the next frame
 // (time) and the next output sample (pitch); the map stays continuous.
+// Ratios set before the first frame after a reset (in either order) define
+// the map from input 0.
 //
 // Realtime: make_stretch_state() allocates everything from an Arena;
 // stretch_process() never allocates, locks, logs or makes a syscall. Results
@@ -107,6 +111,7 @@ struct StretchState {
     int64_t onsets[kStretchMaxOnsets];
     double P;        // ideal analysis position of the last frame (or the first one)
     int64_t p_prev;  // actual analysis position of the last frame
+    int64_t in_keep; // oldest input frame kept in the ring (never moves back)
     int64_t q;       // next synthesis position; PV output < q is final
     int64_t t_last;  // last onset covered by a lock
     uint32_t have_prev, locked, lock_frames, reserved;
@@ -217,6 +222,21 @@ inline bool alloc_buffers(::bolt::Arena* a, StretchState* st) noexcept {
            st->sr && st->frame && st->peaks && st->peak_rot && st->rs_table;
 }
 
+// First frame sits at q0 = -(N - Hs) so output 0 already has full overlap;
+// its ideal analysis position maps frame centres: q + N/2 = s (P + N/2).
+// Depends on the ratios, so it is redone whenever they change before the
+// first frame runs (reset-then-set and set-then-reset give the same map).
+inline void place_first_frame(StretchState* st) noexcept {
+    assert(st->have_prev == 0u);
+    const double s = pv_ratio(st);
+    const double half = static_cast<double>(st->n) * 0.5;
+    st->q = -static_cast<int64_t>(st->n - st->hs);
+    st->P = (static_cast<double>(st->q) + half) / s - half;
+    st->p_prev = static_cast<int64_t>(std::floor(st->P + 0.5));
+    st->in_keep = st->p_prev - 2 * static_cast<int64_t>(st->n);  // p_prev - history()
+    assert(st->in_keep >= -static_cast<int64_t>(4u * st->n));
+}
+
 }  // namespace stretch_detail
 
 // Reset the stream (seek). Keeps the ratios; the next input frame is input
@@ -239,15 +259,9 @@ inline void stretch_reset(StretchState* st) noexcept {
     st->last_onset = INT64_MIN / 2;
     st->ehist_pos = 0u;
     st->on_head = st->on_count = 0u;
-    // First frame sits at q0 = -(N - Hs) so output 0 already has full overlap;
-    // its ideal analysis position maps frame centres: q + N/2 = s (P + N/2).
-    const double s = pv_ratio(st);
-    const double half = static_cast<double>(st->n) * 0.5;
-    st->q = -static_cast<int64_t>(st->n - st->hs);
-    st->P = (static_cast<double>(st->q) + half) / s - half;
-    st->p_prev = static_cast<int64_t>(std::floor(st->P + 0.5));
     st->t_last = INT64_MIN / 2;
     st->have_prev = st->locked = st->lock_frames = 0u;
+    place_first_frame(st);
     st->u_int = 0;
     st->u_frac = 0.0;
     st->frames_run = st->locks_run = 0u;
@@ -255,8 +269,11 @@ inline void stretch_reset(StretchState* st) noexcept {
 }
 
 // Set both ratios (clamped to the limits). Returns false if either was out
-// of range. Safe on the audio thread between process() calls.
+// of range. Safe on the audio thread between process() calls, before or
+// after stretch_reset(): until the first frame runs the ratios also place
+// the stream's start on the time map.
 inline bool stretch_set_ratios(StretchState* st, float time_ratio, float pitch_ratio) noexcept {
+    using namespace stretch_detail;
     assert(st != nullptr);
     const bool ok = time_ratio >= kStretchMinTimeRatio && time_ratio <= kStretchMaxTimeRatio &&
                     pitch_ratio >= kStretchMinPitchRatio && pitch_ratio <= kStretchMaxPitchRatio;
@@ -269,6 +286,19 @@ inline bool stretch_set_ratios(StretchState* st, float time_ratio, float pitch_r
     st->time_ratio = t;
     st->pitch_ratio = p;
     assert(st->time_ratio > 0.0f && st->pitch_ratio > 0.0f);
+    if (st->have_prev == 0u && st->n != 0u) {
+        // Re-place the first frame unless input already buffered would then
+        // fall outside the ring (only a deck that pre-fills almost the whole
+        // ring before asking for any output); that start keeps its old map.
+        const int64_t old_p = st->p_prev, old_keep = st->in_keep;
+        const double old_P = st->P;
+        place_first_frame(st);
+        if (st->in_end - st->in_keep > static_cast<int64_t>(st->in_cap)) {
+            st->p_prev = old_p;
+            st->in_keep = old_keep;
+            st->P = old_P;
+        }
+    }
     return ok;
 }
 
@@ -308,14 +338,37 @@ inline StretchState* make_stretch_state(::bolt::Arena* arena, const StretchConfi
     return st;
 }
 
+namespace stretch_detail {
+
+// Half-width (PV samples) of the pitch resampler's kernel at the current
+// pitch ratio; 0 on the straight-copy path (pitch_ratio == 1).
+inline uint32_t resample_half_width(const StretchState* st) noexcept {
+    const float fc = st->pitch_ratio > 1.0f ? kResampleCut / st->pitch_ratio : kResampleCut;
+    const uint32_t w = static_cast<uint32_t>(std::ceil(kStretchResampleZeros / fc));
+    assert(2u * w <= kStretchMaxTaps);
+    return w;
+}
+
+}  // namespace stretch_detail
+
 // Input frames the engine needs beyond the input time that maps to the next
 // output sample (n / time_ratio): the deck must have read this far ahead.
 // The output itself has no offset (see the time map above).
+//
+// Output n reads PV sample u = n * pitch_ratio (+ the resampler's half-width
+// w), which is final once the frame at synthesis position q = u + w has run
+// (worst alignment of the Hs grid). That frame's ideal analysis position is
+// P = (q + N/2) / s - N/2 and it waits for input up to P + lookahead; every
+// frame, lock frames included, reads inside that (plan_frame keeps
+// p + N <= P + lookahead). So the lookahead past n / time_ratio is
+// lookahead - N/2 + (N/2 + w) / s, plus one for rounding.
 inline uint32_t stretch_latency(const StretchState* st) noexcept {
+    using namespace stretch_detail;
     assert(st != nullptr && st->n != 0u);
-    const double s = stretch_detail::pv_ratio(st);
-    const double w = st->pitch_ratio == 1.0f ? 0.0 : kStretchMaxTaps / 2.0;
-    const double la = static_cast<double>(st->lookahead) - st->n * 0.5 + (st->hs + w) / s;
+    const double s = pv_ratio(st);
+    const double half = static_cast<double>(st->n) * 0.5;
+    const double w = st->pitch_ratio == 1.0f ? 0.0 : static_cast<double>(resample_half_width(st));
+    const double la = static_cast<double>(st->lookahead) - half + (half + w) / s + 1.0;
     assert(la > 0.0);
     return static_cast<uint32_t>(std::ceil(la));
 }
@@ -326,9 +379,12 @@ namespace stretch_detail {
 // this far back (stretching at PV ratios > 1.5 re-reads input before an onset).
 inline int64_t history(const StretchState* st) noexcept { return 2 * static_cast<int64_t>(st->n); }
 
-// Input frames still free in the ring (the oldest frame kept is p_prev - history).
+// Input frames still free in the ring. The oldest frame kept, in_keep, is
+// the furthest back any frame has had history: p - history() of the most
+// advanced frame so far. It never moves back, so a lock that jumps back
+// (p_prev drops) never reads input that a full ring has overwritten.
 inline uint32_t input_free(const StretchState* st) noexcept {
-    const int64_t used = st->in_end - (st->p_prev - history(st));
+    const int64_t used = st->in_end - st->in_keep;
     assert(used >= 0 && used <= static_cast<int64_t>(st->in_cap));
     return static_cast<uint32_t>(static_cast<int64_t>(st->in_cap) - used);
 }
@@ -392,6 +448,25 @@ inline void scan_onsets(StretchState* st) noexcept {
     }
 }
 
+// How far a frame may sit ahead of its ideal position P. A lock frame runs
+// at local ratio 1, so at PV ratios > 1 each one moves the analysis ahead of
+// P by Hs (1 - 1/s), repaid by the slower normal hops after it. With onsets
+// closer than a lock's length, locks would chain and never repay: the stream
+// would drift off the time map without bound and need input past what
+// stretch_input_needed() asks for (a stall). So a lock that would put a
+// frame more than this far ahead is cut (or not started); its onsets play
+// through the plain vocoder instead. N/2 never cuts the lock of an isolated
+// onset (it ends at most (N/2)(1 - 1/s) ahead); at s < 1 a lock's first
+// frame is placed ahead on purpose, by less than (N/2)(1/s - 1), so that is
+// allowed too. The cap keeps p + N <= P + lookahead, the input every
+// decision already waits for.
+inline double max_ahead(const StretchState* st, double s) noexcept {
+    const double half = static_cast<double>(st->n) * 0.5;
+    const double want = half + (s < 1.0 ? half * (1.0 / s - 1.0) : 0.0);
+    const double cap = static_cast<double>(st->lookahead) - static_cast<double>(st->n);
+    return want < cap ? want : cap;
+}
+
 // Analysis hop when no lock is active: track the ideal position P, catching
 // up by at most +-50% of the nominal hop per frame.
 inline int64_t normal_hop(const StretchState* st, double P, double hs_a) noexcept {
@@ -414,13 +489,15 @@ inline uint32_t absorb(const StretchState* st, FramePlan* fp, uint32_t i, int64_
     return i;
 }
 
-inline void plan_locked(const StretchState* st, FramePlan* fp, int64_t p_n) noexcept {
+inline void plan_locked(const StretchState* st, FramePlan* fp, double s, int64_t p_n) noexcept {
     assert(st->locked != 0u);
     const int64_t p_l = st->p_prev + st->hs;
     fp->lock_frames = st->lock_frames + 1u;
     const uint32_t i = absorb(st, fp, 0u, p_l);
-    // Unlock once a normal frame no longer contains a locked onset.
-    if (p_n > fp->t_last || fp->lock_frames > kStretchMaxLockFrames) {
+    // Unlock once a normal frame no longer contains a locked onset, or the
+    // lock has run too far ahead of the time map.
+    const bool too_far = static_cast<double>(p_l) - fp->P > max_ahead(st, s);
+    if (p_n > fp->t_last || fp->lock_frames > kStretchMaxLockFrames || too_far) {
         fp->t_last = st->t_last;
         fp->lock_frames = 0u;
         return;
@@ -447,12 +524,18 @@ inline void plan_unlocked(const StretchState* st, FramePlan* fp, double s, int64
     const double pl_d = static_cast<double>(tc) - half -
                         (static_cast<double>(tc) - fp->P - half) * s;
     int64_t pl = static_cast<int64_t>(std::floor(pl_d + 0.5));
-    pl = max64(pl, max64(st->p_prev - history(st) + 1, st->t_last + 1));
+    pl = max64(pl, max64(st->in_keep + 1, st->t_last + 1));
     if (pl > tc) {  // cannot place this onset any more: let it pass
         fp->pops = i + 1u;
         return;
     }
     if (pl + n <= tc && p_n + n <= tc) return;  // no frame reaches it yet
+    if (static_cast<double>(pl) - fp->P > max_ahead(st, s)) {
+        // Still repaying an earlier lock (dense onsets): this onset cannot be
+        // locked without drifting off the map, so it plays through unlocked.
+        fp->pops = i + 1u;
+        return;
+    }
     fp->locked = 1u;
     fp->p = pl;
     fp->lock_frames = 1u;
@@ -476,11 +559,17 @@ inline bool plan_frame(const StretchState* st, FramePlan* fp) noexcept {
         fp->p = static_cast<int64_t>(std::floor(P + 0.5));
     } else {
         const int64_t p_n = st->p_prev + normal_hop(st, P, hs_a);
-        if (st->locked != 0u) plan_locked(st, fp, p_n);
+        if (st->locked != 0u) plan_locked(st, fp, s, p_n);
         if (fp->locked == 0u) plan_unlocked(st, fp, s, p_n);
     }
     fp->ha = fp->p - st->p_prev;
     assert(!st->have_prev || fp->locked != 0u || fp->ha >= 1);
+    // No frame reads past the input this decision waited for (max_ahead), so
+    // stretch_input_needed() and stretch_latency() cover every frame. A
+    // ratio change can leave the previous frame further ahead than the new
+    // cap; normal hops only shrink that, and it stays under lookahead - N.
+    assert(fp->p + static_cast<int64_t>(st->n) <=
+           static_cast<int64_t>(std::ceil(P)) + static_cast<int64_t>(st->lookahead) + 1);
     return fp->p + static_cast<int64_t>(st->n) <= st->in_end;
 }
 
@@ -488,6 +577,7 @@ inline void commit_plan(StretchState* st, const FramePlan& fp) noexcept {
     assert(fp.pops <= st->on_count);
     st->P = fp.P;
     st->p_prev = fp.p;
+    st->in_keep = max64(st->in_keep, fp.p - history(st));
     st->have_prev = 1u;
     st->locks_run += (fp.locked != 0u && st->locked == 0u) ? 1u : 0u;
     st->locked = fp.locked;
@@ -503,7 +593,7 @@ template <class Isa>
 inline void analyze(StretchState* st, int64_t p) noexcept {
     assert(p + static_cast<int64_t>(st->n) <= st->in_end);
     assert(st->in_end - p <= static_cast<int64_t>(st->in_cap));
-    assert(p >= st->p_prev - history(st));
+    assert(p >= st->in_keep);
     const uint32_t n = st->n;
     const uint32_t start = static_cast<uint32_t>(static_cast<uint64_t>(p) & st->in_mask);
     const uint32_t first = n < st->in_cap - start ? n : st->in_cap - start;
@@ -739,8 +829,7 @@ inline uint32_t resample_out(StretchState* st, float* const* out, uint32_t at,
                              uint32_t want) noexcept {
     const double step = static_cast<double>(st->pitch_ratio);
     const float fc = st->pitch_ratio > 1.0f ? kResampleCut / st->pitch_ratio : kResampleCut;
-    const uint32_t w = static_cast<uint32_t>(std::ceil(kStretchResampleZeros / fc));
-    assert(2u * w <= kStretchMaxTaps);
+    const uint32_t w = resample_half_width(st);
     uint32_t done = 0u;
     while (done < want && st->u_int + static_cast<int64_t>(w) < st->q) {
         const uint32_t nt = make_taps(st, w, fc);

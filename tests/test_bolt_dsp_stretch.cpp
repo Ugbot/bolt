@@ -515,4 +515,134 @@ TEST(DspStretch, LatencyAndStall) {
     EXPECT_EQ(io.out_written, 512u);
 }
 
+// ---- review regressions (MAXX-39 fix) --------------------------------------
+
+// Mono pulse train: a 0.3 sine bed plus a 40-sample 0.8 pulse every `period`.
+float pulse_sample(uint64_t t, uint32_t period) {
+    const float bed = 0.3f * static_cast<float>(std::sin(2.0 * kPi * 220.0 * static_cast<double>(t) / kFs));
+    return bed + (t % period < 40u ? 0.8f : 0.0f);
+}
+
+struct DenseRun {
+    uint32_t stalled_blocks;
+    double max_ahead;  // max over blocks of p_prev - P (frames ahead of the map)
+};
+
+// 512-frame blocks; each block feeds stretch_input_needed() + `extra` input.
+DenseRun run_dense(uint32_t frame_log2, uint32_t period, float t, float p, uint32_t blocks,
+                   uint32_t extra) {
+    bolt::Arena arena;
+    StretchState* st = make_stretch_state(&arena, StretchConfig{1u, 48000u, frame_log2, 0u});
+    EXPECT_NE(st, nullptr);
+    stretch_set_ratios(st, t, p);
+    stretch_reset(st);
+    std::vector<float> in(kStretchMaxBlock * 8), out(512);
+    const float* ip[1] = {in.data()};
+    float* op[1] = {out.data()};
+    uint64_t fed = 0;
+    DenseRun r{0u, -1e30};
+    for (uint32_t b = 0; b < blocks; ++b) {
+        uint32_t need = stretch_input_needed(st, 512) + extra;
+        need = need < in.size() ? need : static_cast<uint32_t>(in.size());
+        for (uint32_t i = 0; i < need; ++i) in[i] = pulse_sample(fed + i, period);
+        const StretchIo io = stretch_process(st, ip, need, op, 512);
+        fed += io.in_used;
+        r.stalled_blocks += io.out_written == 512u ? 0u : 1u;
+        r.max_ahead = std::fmax(r.max_ahead, static_cast<double>(st->p_prev) - st->P);
+    }
+    return r;
+}
+
+// Onsets closer than a lock can repay (every 1100..2500 samples at N = 2048,
+// every 7919 at N = 8192) at PV ratios >= 1. Locks used to chain, each at
+// ratio 1, so the analysis ran ahead of the time map without bound: a deck
+// feeding stretch_input_needed() stalled for good, and one feeding more lost
+// the slow-down. Now every block is filled and no frame runs more than N/2
+// ahead of the map (plus a hop of slack).
+TEST(DspStretch, DenseOnsetsNeverStallOrDrift) {
+    struct Case {
+        uint32_t log2, period;
+        float t, p;
+    };
+    std::vector<Case> cases;
+    for (uint32_t period : {1100u, 2000u, 2500u, 3000u}) {
+        for (float t : {1.0f, 1.1f, 1.25f, 1.5f, 2.0f}) {
+            for (float p : {1.0f, 1.26f, 0.8f}) cases.push_back({11u, period, t, p});
+        }
+    }
+    for (float t : {1.5f, 2.0f}) cases.push_back({13u, 7919u, t, 1.0f});
+    for (const Case& c : cases) {
+        const double n = static_cast<double>(1u << c.log2);
+        for (uint32_t extra : {0u, 2048u}) {
+            const DenseRun r = run_dense(c.log2, c.period, c.t, c.p, c.log2 == 13u ? 500u : 300u, extra);
+            EXPECT_EQ(r.stalled_blocks, 0u) << "N " << n << " period " << c.period << " t " << c.t
+                                            << " p " << c.p << " extra " << extra;
+            EXPECT_LE(r.max_ahead, 0.5 * n + 0.25 * n) << "N " << n << " period " << c.period << " t " << c.t
+                                                       << " p " << c.p << " extra " << extra;
+        }
+    }
+}
+
+// stretch_latency() is enough: feeding one input frame at a time, every
+// output frame n appears once at most stretch_latency() input frames past
+// n / time_ratio, and the figure is not padded by more than a few frames.
+TEST(DspStretch, LatencyCoversEveryOutputFrame) {
+    const std::pair<float, float> pairs[] = {{1.0f, 1.0f}, {0.5f, 1.0f},  {0.5f, 0.5f}, {1.0f, 0.5f},
+                                             {2.0f, 1.0f}, {1.25f, 1.5f}, {2.0f, 2.0f}, {0.8f, 1.26f}};
+    for (const auto& [t, p] : pairs) {
+        bolt::Arena arena;
+        StretchState* st = make_stretch_state(&arena, StretchConfig{1u, 48000u, 0u, 0u});
+        ASSERT_NE(st, nullptr);
+        stretch_set_ratios(st, t, p);
+        stretch_reset(st);
+        const uint32_t reported = stretch_latency(st);
+        std::vector<float> out(kStretchMaxBlock);
+        float* op[1] = {out.data()};
+        const uint32_t want = 20000u;
+        uint32_t got = 0;
+        double worst = -1e30;
+        for (uint64_t fed = 0; got < want && fed < 200000u; ++fed) {
+            const float x = pulse_sample(fed, 5000u);
+            const float* ip[1] = {&x};
+            const uint32_t ask = want - got < kStretchMaxBlock ? want - got : kStretchMaxBlock;
+            const StretchIo io = stretch_process(st, ip, 1u, op, ask);
+            ASSERT_EQ(io.in_used, 1u);
+            const double in_end = static_cast<double>(fed + 1u);
+            for (uint32_t k = got; k < got + io.out_written; ++k) {
+                worst = std::fmax(worst, in_end - static_cast<double>(k) / t);
+            }
+            got += io.out_written;
+        }
+        ASSERT_EQ(got, want) << "t " << t << " p " << p;
+        EXPECT_LE(worst, static_cast<double>(reported)) << "t " << t << " p " << p;
+        printf("DBGLAT t %g p %g reported %u worst %g\n", t, p, reported, worst);
+        EXPECT_GE(worst, static_cast<double>(reported) - 8.0 / (t * p) - 2.0) << "t " << t << " p " << p;
+    }
+}
+
+// The time map does not depend on whether the ratios are set before or after
+// the reset, or set on a fresh state without one: all three are bit-identical
+// and every click lands on r * t.
+TEST(DspStretch, RatioOrderDoesNotMoveTimeMap) {
+    const Stereo in = make_clicks(240000, 6000, 12000);
+    for (float r : {0.5f, 0.8f, 1.25f, 2.0f}) {
+        const uint32_t out_len = static_cast<uint32_t>(std::lround(240000 * r));
+        const Stereo base = render(in, r, 1.0f, out_len);
+        bolt::Arena a1, a2;
+        StretchState* reset_then_set = make_stretch_state(&a1, StretchConfig{2u, 48000u, 0u, 0u});
+        stretch_reset(reset_then_set);
+        stretch_set_ratios(reset_then_set, r, 1.0f);
+        StretchState* fresh_then_set = make_stretch_state(&a2, StretchConfig{2u, 48000u, 0u, 0u});
+        stretch_set_ratios(fresh_then_set, r, 1.0f);
+        for (StretchState* st : {reset_then_set, fresh_then_set}) {
+            const Stereo y = render_with(st, in, out_len, {512});
+            for (uint32_t t = 18000; t + 12000 < 240000; t += 12000) {
+                const double expect = t * static_cast<double>(r);
+                EXPECT_LE(std::fabs(find_click(y.l, in.l, expect).at - expect), 1.0) << "r " << r << " t " << t;
+            }
+            EXPECT_EQ(0, std::memcmp(base.l.data(), y.l.data(), out_len * sizeof(float))) << "r " << r;
+        }
+    }
+}
+
 }  // namespace
