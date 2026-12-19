@@ -470,6 +470,17 @@ endif()
 bolt_apply_hardening(test_bolt_dsp)
 add_test(NAME test_bolt_dsp COMMAND test_bolt_dsp)
 
+# MAXX-39: time-stretch / key-lock / pitch-shift (kernels/dsp/stretch.h).
+add_executable(test_bolt_dsp_stretch test_bolt_dsp_stretch.cpp)
+target_link_libraries(test_bolt_dsp_stretch
+    PRIVATE
+        bolt::kernels
+        GTest::gtest
+        GTest::gtest_main
+)
+bolt_apply_hardening(test_bolt_dsp_stretch)
+add_test(NAME test_bolt_dsp_stretch COMMAND test_bolt_dsp_stretch)
+
 add_executable(test_bolt_fintech_phase4b test_bolt_fintech_phase4b.cpp)
 
 target_link_libraries(test_bolt_fintech_phase4b

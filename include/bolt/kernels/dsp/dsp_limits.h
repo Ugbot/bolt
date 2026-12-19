@@ -38,5 +38,45 @@ inline constexpr uint32_t kMaxWindowLength = 1u << 20;
 // inaudible and far above FLT_MIN (1.2e-38).
 inline constexpr float kDenormalFlushThreshold = 1e-30f;
 
+// ---- time-stretch / pitch-shift (stretch.h, MAXX-39) -----------------------
+
+// Channels per stretcher. Stereo shares one phase rotation per bin, so the
+// inter-channel phase of the input is kept exactly.
+inline constexpr uint32_t kStretchMaxChannels = 2u;
+
+// STFT frame sizes: 2^9 .. 2^13 (512 .. 8192). Auto picks ~43 ms (2048 at
+// 44.1/48 kHz, 4096 at 88.2/96 kHz). Synthesis hop is always frame / 4.
+inline constexpr uint32_t kStretchMinFrameLog2 = 9u;
+inline constexpr uint32_t kStretchMaxFrameLog2 = 13u;
+
+// Output frames per stretch_input_needed() request (a process() call may ask
+// for more output; it is produced incrementally, the input ring is sized for
+// this block at the lowest time ratio).
+inline constexpr uint32_t kStretchMaxBlock = 4096u;
+
+// time ratio = output duration / input duration (1.25 = 25% slower).
+inline constexpr float kStretchMinTimeRatio = 0.5f;
+inline constexpr float kStretchMaxTimeRatio = 2.0f;
+// pitch ratio = output frequency / input frequency (+-12 semitones).
+inline constexpr float kStretchMinPitchRatio = 0.5f;
+inline constexpr float kStretchMaxPitchRatio = 2.0f;
+
+// Transient detector: high-frequency energy in fixed 64-sample blocks,
+// absolute-position aligned (so detection never depends on call sizes).
+inline constexpr uint32_t kStretchOnsetBlock = 64u;
+inline constexpr uint32_t kStretchOnsetHistory = 8u;
+// Pending onsets. With a refractory gap of frame/4 this covers the whole
+// input ring (asserted at make time), so the queue never drops an onset.
+inline constexpr uint32_t kStretchMaxOnsets = 256u;
+// A transient lock (local ratio 1, phase reset) spans at most this many
+// synthesis hops.
+inline constexpr uint32_t kStretchMaxLockFrames = 16u;
+
+// Pitch resampler: windowed sinc, +-12 zero crossings, table of 512 steps per
+// crossing. Tap count per output sample <= kStretchMaxTaps.
+inline constexpr uint32_t kStretchResampleZeros = 12u;
+inline constexpr uint32_t kStretchResampleRes = 512u;
+inline constexpr uint32_t kStretchMaxTaps = 64u;
+
 }  // namespace dsp
 }  // namespace bolt

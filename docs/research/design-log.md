@@ -2620,3 +2620,21 @@ stays available: on the M5 Max it is 1.3-3.2x faster on complex transforms of 25
 (`docs/research/2026-12-17-dsp-kernels-fft.md`). What would flip it: a build that only ships on Apple
 and needs the extra ~1-3 us per 4096-point transform. Not tried yet: radix-8 / split-radix passes,
 fusing the last two passes, an AVX2 stage set; each is a `FftStageOps<Isa>` change, not an API change.
+
+## 2026-12-18 / Time-stretch: own phase vocoder with lock frames, no output delay (MAXX-39)
+
+`include/bolt/kernels/dsp/stretch.h` (music-maxxing D1/D3). Chosen: STFT phase vocoder at a fixed
+synthesis hop N/4, integer analysis hops tracking an ideal fractional position, identity phase locking,
+one phase rotation per bin shared by both channels, a time-domain onset detector on absolute 64-sample
+blocks that switches to ratio-1 "lock" frames placed so the hit lands on the ideal time map, and a
+windowed-sinc resampler for pitch. Output n is input n / time_ratio with no output delay; the cost is
+~2.25 N of input lookahead. Alternatives: time-domain WSOLA (SoundTouch style; cheaper, grainier on
+dense music, no independent pitch without a resampler anyway); taking Signalsmith Stretch (MIT) or
+Bungee (MPL-2.0) as code (D1 says own first; both read as reference only); Rubber Band (GPL, excluded).
+
+Why: deterministic per binary and independent of call sizes (offline == live, music-maxxing D6), stereo
+image kept exactly, clicks within a sample of the time map, ~780x realtime stereo key-lock on an M5 Max
+core. Worse: pre-echo reaches -24 dB at strong PV compression (time * pitch ~0.4, e.g. -12 st with a
+speed-up); formants move with pitch shifts. What would flip it: a listening test where dense mixes at
+DJ ratios sound phasey next to a reference engine; next steps then are adaptive frame size and a
+per-bin transient/tonal split. Numbers in `docs/research/2026-12-18-time-stretch.md`.
