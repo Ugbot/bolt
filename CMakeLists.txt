@@ -178,13 +178,17 @@ bolt_apply_hardening(bolt_entropy)
 target_link_libraries(bolt INTERFACE bolt::entropy)
 
 # Cold per-thread policy configuration; public headers carry no platform SDKs.
-add_library(bolt_thread STATIC src/thread/bolt_thread_qos.cpp)
+add_library(bolt_thread STATIC src/thread/bolt_thread_qos.cpp src/thread/bolt_thread_realtime.cpp)
 add_library(bolt::thread ALIAS bolt_thread)
 set_target_properties(bolt_thread PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(bolt_thread PUBLIC bolt::core)
 target_include_directories(bolt_thread PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
+if(WIN32)
+    # MMCSS (AvSetMmThreadCharacteristicsW) for realtime threads: a system library.
+    target_link_libraries(bolt_thread PRIVATE avrt)
+endif()
 bolt_apply_hardening(bolt_thread)
 target_link_libraries(bolt INTERFACE bolt::thread)
 

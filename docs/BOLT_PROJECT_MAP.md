@@ -54,6 +54,11 @@ configuration with explicit native readback. Inherit makes no OS request;
 unsupported/failure is explicit. Configuration is not effective scheduling or
 latency proof. [Contract](THREAD_QOS.md).
 
+`thread/bolt_thread_realtime.h` (also `bolt::thread`) is the realtime tier:
+time-constraint scheduling (macOS), SCHED_FIFO (Linux), MMCSS Pro Audio
+(Windows), macOS audio workgroup join/leave, Scheduler worker hooks that join a
+workgroup, and arena page prefault/lock. [Contract](THREAD_REALTIME.md).
+
 `io/bolt_mapped_ring.h` adds a fixed, physically preallocated page-aware event
 ring in `bolt::io_file`: whole-event publication, explicit reader leases,
 lossless backpressure, optional gap-reporting overwrite, live logical caps and
