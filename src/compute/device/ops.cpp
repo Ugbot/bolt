@@ -40,6 +40,17 @@ DevStatus check_arg(DeviceCtx* ctx, const OpRecord* op, uint32_t index) noexcept
         return device_fail(ctx, DevStatus::InvalidArg, "op %u: buffer %u range is out of bounds",
                            static_cast<unsigned>(op->kind), index);
     }
+    // The device binds this range; refuse it when the binding would pass the
+    // device's limit rather than let the GPU read short (device.h, "Binding
+    // limits"). n <= 2^31 and esize <= 4, so the product cannot overflow.
+    const uint64_t limit = ctx->caps.max_binding_bytes;
+    if (limit != 0 && op->n * esize > limit) {
+        return device_fail(ctx, DevStatus::Unsupported,
+                           "op %u: buffer %u range of %llu bytes is over this device's binding limit (%llu)",
+                           static_cast<unsigned>(op->kind), index,
+                           static_cast<unsigned long long>(op->n * esize),
+                           static_cast<unsigned long long>(limit));
+    }
     return DevStatus::Ok;
 }
 
@@ -55,10 +66,30 @@ bool overlaps(const BufArg& a, const BufArg& b, uint64_t n) noexcept {
     return a.offset < b.offset + n && b.offset < a.offset + n;
 }
 
+// A recorder's own refusal: writes ctx->error under the busy flag.
+DevStatus refuse(Stream* s, const char* why) noexcept {
+    if (s == nullptr || s->ctx == nullptr) return DevStatus::InvalidArg;
+    if (!device_enter(s->ctx)) return DevStatus::BadState;
+    const DevStatus st = device_fail(s->ctx, DevStatus::InvalidArg, "%s", why);
+    device_leave(s->ctx);
+    return st;
+}
+
+DevStatus record_held(Stream* stream, const OpRecord* op) noexcept;
+
 }  // namespace
 
 DevStatus stream_record(Stream* stream, const OpRecord* op) noexcept {
     if (stream == nullptr || op == nullptr || stream->ctx == nullptr) return DevStatus::InvalidArg;
+    if (!device_enter(stream->ctx)) return DevStatus::BadState;
+    const DevStatus st = record_held(stream, op);
+    device_leave(stream->ctx);
+    return st;
+}
+
+namespace {
+
+DevStatus record_held(Stream* stream, const OpRecord* op) noexcept {
     DeviceCtx* ctx = stream->ctx;
     assert(ctx->open);
     if (stream->state != StreamState::Recording) {
@@ -89,6 +120,8 @@ DevStatus stream_record(Stream* stream, const OpRecord* op) noexcept {
     return DevStatus::Ok;
 }
 
+}  // namespace
+
 DevStatus op_fill_f32(Stream* s, const Buf* y, uint64_t y_off, uint64_t n, float value) noexcept {
     OpRecord op;
     op.kind = OpKind::Fill;
@@ -109,8 +142,7 @@ DevStatus op_axpy_f32(Stream* s, float a, const Buf* x, uint64_t x_off, const Bu
     op.bufs[1] = BufArg{y, y_off};
     op.f[0] = a;
     if (x != nullptr && y != nullptr && x->handle != nullptr && overlaps(op.bufs[0], op.bufs[1], n)) {
-        if (s == nullptr) return DevStatus::InvalidArg;
-        return device_fail(s->ctx, DevStatus::InvalidArg, "op_axpy_f32: x and y overlap");
+        return refuse(s, "op_axpy_f32: x and y overlap");
     }
     return stream_record(s, &op);
 }
@@ -129,8 +161,7 @@ DevStatus record_binary(Stream* s, OpKind kind, const Buf* a, uint64_t a_off, co
     const bool bufs_ok = a != nullptr && b != nullptr && out != nullptr && out->handle != nullptr;
     if (bufs_ok && (overlaps_partially(op.bufs[2], op.bufs[0], n) ||
                     overlaps_partially(op.bufs[2], op.bufs[1], n))) {
-        if (s == nullptr) return DevStatus::InvalidArg;
-        return device_fail(s->ctx, DevStatus::InvalidArg, "binary op: out partially overlaps an input");
+        return refuse(s, "binary op: out partially overlaps an input");
     }
     return stream_record(s, &op);
 }

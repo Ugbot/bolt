@@ -52,8 +52,13 @@ validates and copies a record. `stream_submit` hands the list to the backend in 
   visible), per op a descriptor set from the stream's pool, push constants, a dispatch and a compute->compute
   barrier, then a barrier to host reads; one fence per submit.
 
-Buffers are bound whole on both GPUs, and element offsets travel in push constants / `setBytes`, so neither
-Metal's offset alignment nor Vulkan's `minStorageBufferOffsetAlignment` applies to any op.
+Metal binds buffers whole and passes element offsets in `setBytes`. Vulkan (MAXX-112) binds each argument as
+the sub-range the op touches, its start aligned down to `minStorageBufferOffsetAlignment`, and passes element
+offsets from that start: binding whole with `VK_WHOLE_SIZE` is invalid once a buffer passes
+`maxStorageBufferRange` (spec minimum 128 MiB, 4 GiB on MoltenVK), and the stems plan keeps all weights in one
+blob. `caps.max_binding_bytes` (that limit less the alignment slack; 0 on CPU and Metal) caps the bytes one op
+addresses in one buffer, and the recorder refuses a larger range with `Unsupported`.
+`DeviceOpenOptions::max_binding_bytes` lowers the cap to stand in for a stricter driver.
 
 `BufMode::Shared` is host-visible and read in place by the device (Metal `StorageModeShared`; Vulkan
 `HOST_VISIBLE|HOST_COHERENT`, persistently mapped). `BufMode::DeviceLocal` may be GPU-only (Metal
@@ -63,7 +68,18 @@ CPU and on Metal (`newBufferWithBytesNoCopy`; pointer page-aligned, page-rounded
 mmap'd `.boltw` file is). Vulkan returns `Unsupported`: zero-copy import needs
 `VK_EXT_external_memory_host`, which MoltenVK and many drivers lack.
 
-A `DeviceCtx` and its streams are used from one thread at a time.
+A `DeviceCtx` and its streams are used from one thread at a time (device.h, "Threads"). Threads may take turns,
+but calls must not overlap: the backends share one queue, one staging buffer and `ctx->error`. Every call that
+touches the context takes an atomic busy flag; an overlapping call returns `BadState` and does nothing
+(MAXX-112). A caller that shares a device across threads (the stems worker beside anything else) serialises
+around it or opens a context per thread.
+
+Timeouts (MAXX-112): `stream_wait` waits at most `ctx->wait_timeout_ns` (`DeviceOpenOptions::wait_timeout_ns`,
+`device_set_wait_timeout`, default 120 s). A wait that times out leaves the stream `Submitted`, since the
+device still owns its command buffer, descriptor pool and fence: it cannot be recorded into or resubmitted,
+and `stream_reset` waits again and returns `Timeout` rather than handing back a busy stream. `stream_destroy`
+waits once more and leaks the device objects if the device still has them. Vulkan staging copies follow the
+same rule: a timed-out copy is waited out before the staging buffer or its command buffer is touched.
 
 ## Determinism
 
@@ -76,8 +92,15 @@ A `DeviceCtx` and its streams are used from one thread at a time.
 - Across devices only a tolerance is promised, op by op. For the four ops here: fill, add and mul are exactly
   rounded on every backend (Vulkan spec: `OpFAdd`/`OpFMul` correctly rounded; MSL safe math: correctly
   rounded) and are tested bit-equal to the CPU. axpy is `fma(a, x, y)`: one rounding on the CPU (`std::fma`)
-  and on Metal (`fma`, correctly rounded), tested bit-equal; Vulkan's precision table lets `fma` round twice,
-  so it is tested to 1 ulp (MoltenVK gives the fused result in practice).
+  and on Metal (`fma`, correctly rounded), tested bit-equal. Vulkan's precision table lets GLSL `fma` round
+  twice (an `OpFMul` then an `OpFAdd`), which is thousands of ulp off where `a*x` nearly cancels `y` (14043
+  ulp on the original test data). So the Vulkan kernel does not call `fma`: it computes the correctly rounded
+  result from adds and multiplies (Dekker two-product, Knuth two-sum, rounding to odd; Boldo and Melquiond,
+  "Emulation of FMA and correctly rounded sums: proved algorithms using rounding to odd", IEEE TC 2008), valid
+  while the low half of `a*x` is a normal float (`|a*x| >= 2^-102`). It is tested bit-equal on every backend,
+  including on cancelling data, and the host mirror of the algorithm is checked against `std::fma` on 2.2
+  million cases (MAXX-112; an earlier 200 million case scratch run found no difference). MoltenVK maps GLSL
+  `fma` to Metal's fused `fma`, so tests there could never have caught the double rounding.
 - GPUs may flush denormals; the tests use normal-range data, and the contract says so.
 
 ## Vulkan on macOS, and G2CHK-1309
@@ -86,8 +109,12 @@ The Homebrew Vulkan loader (1.4.357 here) enumerates MoltenVK only when the inst
 `VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR`. Before this change `bolt::vulkan::available()` was false on
 every Mac and all 24 `test_bolt_vulkan` cases skipped. `create_instance` now enables
 `VK_KHR_portability_enumeration` when the loader lists it, and device creation enables
-`VK_KHR_portability_subset` when the device lists it (the spec requires that). Nothing changes on drivers
-that do not offer them. With that, `test_bolt_vulkan` runs and passes 24/24 on the M5 Max through MoltenVK.
+`VK_KHR_portability_subset` when the device lists it (the spec requires that). On a Vulkan 1.0 instance that
+extension needs the instance extension `VK_KHR_get_physical_device_properties2`, which the instance now enables
+when offered (MAXX-112; a portability device without it is refused). Nothing changes on drivers that do not
+offer them. `bolt::vulkan::set_validation(true)` turns on `VK_LAYER_KHRONOS_validation` with an error counter
+when installed; `test_compute_device` runs every Vulkan case under it and fails on any error, since MoltenVK
+tolerates invalid usage that other drivers do not. With that, `test_bolt_vulkan` runs and passes 24/24 on the M5 Max through MoltenVK.
 
 The shader build had a hard dependency on `glslc`; Homebrew and most distros ship `glslangValidator` alone.
 `CompileShaderToHeader.cmake` now uses `glslangValidator -V -x` when `glslc` is absent and wraps the words in

@@ -3,13 +3,25 @@
 // for Vulkan (MAXX-106): fill, axpy, add, mul, picked by push constant
 // `op` (one pipeline, one descriptor layout).
 //
-// Buffers are bound whole; element offsets come in push constants, so
-// minStorageBufferOffsetAlignment never applies. Each invocation walks the
+// Each buffer is bound as the sub-range one op touches (its start aligned
+// down to minStorageBufferOffsetAlignment, so no binding passes
+// maxStorageBufferRange); the push-constant offsets are elements from the
+// start of that binding. Each invocation walks the
 // range grid-stride (stride = workgroups * workgroup width), so the result never
 // depends on the group count. No subgroup operations: nothing depends on
 // the driver's subgroup size. `precise` keeps the compiler from
-// re-associating or splitting the arithmetic; add and mul are correctly
-// rounded in Vulkan, fma may round once or twice (the spec allows both).
+// re-associating, contracting or splitting the arithmetic; add and mul are
+// correctly rounded in Vulkan (OpFAdd / OpFMul).
+//
+// axpy does not use the GLSL fma(): the Vulkan precision rules let fma
+// round twice (a rounded multiply, then a rounded add), which is thousands
+// of ulp off wherever a*x nearly cancels y. Instead it computes the
+// correctly rounded fma from adds and multiplies only (exact_fma below:
+// Dekker's two-product, Knuth's two-sum and rounding to odd, Boldo and
+// Melquiond 2008), so Vulkan axpy is bit-equal to std::fma and Metal's fma.
+// It is exact while the low half of a*x stays a normal float (|a*x| >=
+// 2^-102, the normal-range data the device layer compares) and 4097*a,
+// a*x and the sums stay finite.
 //
 // Compiled for vulkan1.0 (SPIR-V 1.0) by CompileShaderToHeader.cmake.
 
@@ -30,6 +42,53 @@ layout(push_constant) uniform Params {
     float a;
 } p;
 
+// a = hi + lo exactly, each half with at most 12 significant bits.
+void split(float a, out float hi, out float lo) {
+    precise float c = 4097.0 * a;
+    precise float big = c - a;
+    precise float h = c - big;
+    precise float l = a - h;
+    hi = h;
+    lo = l;
+}
+
+// p + e == a * b exactly.
+void two_prod(float a, float b, out float p, out float e) {
+    float ah, al, bh, bl;
+    split(a, ah, al);
+    split(b, bh, bl);
+    precise float pp = a * b;
+    precise float ee = ((ah * bh - pp) + ah * bl + al * bh) + al * bl;
+    p = pp;
+    e = ee;
+}
+
+// s + e == a + b exactly.
+void two_sum(float a, float b, out float s, out float e) {
+    precise float ss = a + b;
+    precise float bb = ss - a;
+    precise float ee = (a - (ss - bb)) + (b - bb);
+    s = ss;
+    e = ee;
+}
+
+// fma(a, x, y) rounded once, to nearest even.
+float exact_fma(float a, float x, float y) {
+    float uh, ul, th, tl, v, ve;
+    two_prod(a, x, uh, ul);
+    two_sum(y, uh, th, tl);
+    two_sum(tl, ul, v, ve);
+    // v = (tl + ul) rounded to odd: when inexact and v's last bit is even,
+    // step one float towards the exact sum.
+    uint vb = floatBitsToUint(v);
+    if (ve != 0.0 && (vb & 1u) == 0u) {
+        vb = ((v > 0.0) == (ve > 0.0)) ? vb + 1u : vb - 1u;
+        v = uintBitsToFloat(vb);
+    }
+    precise float r = th + v;
+    return r;
+}
+
 void main() {
     const uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
     for (uint i = gl_GlobalInvocationID.x; i < p.n; i += stride) {
@@ -37,7 +96,7 @@ void main() {
             b0[p.off0 + i] = p.a;
         } else if (p.op == 2u) {
             const uint yi = p.off1 + i;
-            precise float r = fma(p.a, b0[p.off0 + i], b1[yi]);
+            const float r = exact_fma(p.a, b0[p.off0 + i], b1[yi]);
             b1[yi] = r;
         } else if (p.op == 3u) {
             precise float r = b0[p.off0 + i] + b1[p.off1 + i];

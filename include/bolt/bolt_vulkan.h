@@ -45,6 +45,19 @@ namespace bolt::vulkan {
 // startup capability detection, not a hot-path check.
 bool available() noexcept;
 
+// ---- MAXX-112: developer validation ----------------------------------------
+// Off by default. When on, every Context::create() (and available()) after
+// the call enables VK_LAYER_KHRONOS_validation and VK_EXT_debug_utils if the
+// loader offers both, and counts the layer's error messages process-wide.
+// Tests turn it on to fail on invalid usage the driver happens to tolerate
+// (MoltenVK tolerates a lot). Call it before creating contexts, from one
+// thread; the counter itself is atomic.
+void set_validation(bool on) noexcept;
+// True when the last Context::create() really enabled the layer.
+bool validation_active() noexcept;
+// Error-severity messages the layer reported since the process started.
+uint64_t validation_error_count() noexcept;
+
 // One allocated GPU-visible buffer. `buffer`/`memory` are opaque
 // (VkBuffer/VkDeviceMemory) handles -- only bolt_vulkan.cpp's
 // implementation interprets them.
@@ -309,6 +322,13 @@ public:
     void*    native_queue() const noexcept { return queue_; }
     uint32_t queue_family_index() const noexcept { return queue_family_index_; }
 
+    // MAXX-112: true when the device was created with
+    // VK_KHR_portability_subset (MoltenVK), and whether the instance enabled
+    // VK_KHR_get_physical_device_properties2, which that extension requires
+    // on a Vulkan 1.0 instance (VUID-vkCreateDevice-ppEnabledExtensionNames-01387).
+    bool portability_subset_enabled() const noexcept { return portability_subset_; }
+    bool properties2_enabled() const noexcept { return properties2_; }
+
 private:
     void*    instance_ = nullptr;         // VkInstance
     void*    physical_device_ = nullptr;  // VkPhysicalDevice
@@ -317,6 +337,9 @@ private:
     uint32_t queue_family_index_ = 0;
     char     device_name_[256] = {};
     uint64_t device_local_heap_bytes_ = 0;
+    void*    messenger_ = nullptr;  // VkDebugUtilsMessengerEXT when validating
+    bool     portability_subset_ = false;
+    bool     properties2_ = false;
 };
 
 }  // namespace bolt::vulkan

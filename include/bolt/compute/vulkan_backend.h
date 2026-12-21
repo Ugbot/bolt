@@ -11,10 +11,15 @@
 // pool, command buffer, descriptor pool and fence.
 //
 // A stream records one command buffer: per op a descriptor set, push
-// constants (element counts and offsets; buffers are always bound whole, so
-// minStorageBufferOffsetAlignment never applies), a dispatch and a
-// compute->compute memory barrier; then one barrier to host reads. It is
-// submitted with one fence; stream_wait waits on it with a bounded timeout.
+// constants (element counts and offsets), a dispatch and a compute->compute
+// memory barrier; then one barrier to host reads. Each buffer argument is
+// bound as the sub-range the op touches, its start aligned down to
+// minStorageBufferOffsetAlignment, and the push-constant offsets count from
+// there (MAXX-112): a buffer may be larger than maxStorageBufferRange, and
+// an op whose range is not is refused at record time via
+// caps.max_binding_bytes. It is submitted with one fence; stream_wait waits
+// on it with ctx->wait_timeout_ns, and a stream or staging copy that timed
+// out stays in flight until a later wait sees its fence (device.h).
 //
 // Kernels never use subgroup operations, so results do not depend on the
 // driver's subgroup size. MoltenVK (macOS) is used for tests only; the real

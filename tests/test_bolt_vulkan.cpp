@@ -891,3 +891,26 @@ TEST(BoltVulkan, BatchedInt8ActivationSingleTokenBatchWorks) {
     }
     run_batched_int8act_case(WeightDType::Int8, /*rows=*/8, /*cols=*/64, /*n_tokens=*/1);
 }
+
+// MAXX-112: a portability-subset device (MoltenVK) needs the instance
+// extension VK_KHR_get_physical_device_properties2 on a Vulkan 1.0
+// instance; creating the device without it is invalid usage
+// (VUID-vkCreateDevice-ppEnabledExtensionNames-01387) that MoltenVK
+// tolerates. With the validation layer installed, creating a context must
+// report no errors at all.
+TEST(BoltVulkan, PortabilitySubsetDeviceHasProperties2AndValidates) {
+    if (!bolt::vulkan::available()) {
+        GTEST_SKIP() << "No Vulkan-capable device on this machine";
+    }
+    bolt::vulkan::set_validation(true);
+    const uint64_t before = bolt::vulkan::validation_error_count();
+    {
+        bolt::vulkan::Context ctx;
+        ASSERT_TRUE(ctx.create());
+        if (ctx.portability_subset_enabled()) EXPECT_TRUE(ctx.properties2_enabled());
+        ctx.destroy();
+    }
+    const bool validated = bolt::vulkan::validation_active();
+    bolt::vulkan::set_validation(false);
+    if (validated) EXPECT_EQ(bolt::vulkan::validation_error_count(), before);
+}

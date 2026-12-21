@@ -12,11 +12,17 @@
 //   fill  y[i] = value                      exact everywhere
 //   add   out[i] = a[i] + b[i]              correctly rounded everywhere
 //   mul   out[i] = a[i] * b[i]              correctly rounded everywhere
-//   axpy  y[i] = fma(a, x[i], y[i])         one rounding on CPU (std::fma)
-//                                           and Metal (fma, correctly rounded);
-//                                           Vulkan's spec allows fma to round
-//                                           twice, so Vulkan promises 1 ulp
-//                                           against the others, not bits.
+//   axpy  y[i] = fma(a, x[i], y[i])         correctly rounded everywhere: CPU
+//                                           (std::fma), Metal (fma, rounded
+//                                           once) and Vulkan, which does not
+//                                           use GLSL fma (the spec lets it round
+//                                           twice, thousands of ulp off where
+//                                           a*x nearly cancels y) but an exact
+//                                           emulation from adds and multiplies
+//                                           (device_basic.comp, MAXX-112). The
+//                                           emulation needs |a*x| >= 2^-102 or
+//                                           a*x == 0 (normal-range data, as
+//                                           everywhere in this layer).
 // Aliasing: out may alias a or b exactly (same buffer and offset); partial
 // overlaps are refused.
 //
