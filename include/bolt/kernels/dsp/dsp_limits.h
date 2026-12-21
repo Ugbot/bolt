@@ -78,5 +78,13 @@ inline constexpr uint32_t kStretchResampleZeros = 12u;
 inline constexpr uint32_t kStretchResampleRes = 512u;
 inline constexpr uint32_t kStretchMaxTaps = 64u;
 
+// ---- STFT (stft.h, MAXX-103) -------------------------------------------------
+
+// Largest n_fft (the real-FFT range), signal length and frame count of one
+// stft_forward / stft_inverse call.
+inline constexpr uint32_t kStftMaxNfft = 1u << kRealFftMaxLog2;
+inline constexpr uint32_t kStftMaxLength = 1u << 30;
+inline constexpr uint32_t kStftMaxFrames = 1u << 24;
+
 }  // namespace dsp
 }  // namespace bolt

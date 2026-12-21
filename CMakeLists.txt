@@ -152,6 +152,15 @@ elseif(BOLT_DSP_WITH_VDSP)
     message(WARNING "BOLT_DSP_WITH_VDSP needs Apple Accelerate; ignored on this platform")
 endif()
 
+# Neural-net CPU kernels (include/bolt/nn/, MAXX-104/105): packed NEON GEMM,
+# conv via im2col, norms, activations, softmax, attention, positional
+# embeddings. Header-only; needs nothing beyond bolt::core and the DSP ISA
+# tags in bolt::kernels. Used by bolt::models (htdemucs) and the compute
+# device layer's CPU backend.
+add_library(bolt_nn INTERFACE)
+add_library(bolt::nn ALIAS bolt_nn)
+target_link_libraries(bolt_nn INTERFACE bolt::core bolt::kernels)
+
 # Owned Arrow C Data snapshots and bounded copy ingress. This target has no
 # dependency on libarrow, Python or the IPC/file readers.
 add_library(bolt_interop STATIC
@@ -1587,7 +1596,7 @@ install(DIRECTORY include/bolt
 # satisfy boltapi. bolt_ybolt was likewise absent — its own CMakeLists claims
 # "its install set is independent", but no such install set exists anywhere.
 set(_bolt_exportable
-    bolt_core bolt_kernels bolt_join bolt_wire bolt_arrow bolt_interop bolt_thread bolt_datetime bolt_unicode bolt_obs bolt
+    bolt_core bolt_kernels bolt_join bolt_wire bolt_arrow bolt_interop bolt_thread bolt_datetime bolt_unicode bolt_obs bolt bolt_nn
     bolt_entropy bolt_ribbon bolt_net bolt_crypto bolt_lakehouse
     bolt_io bolt_io_file bolt_file_read bolt_parse bolt_reactor bolt_vulkan bolt_device bolt_ingest bolt_compute_idot
     bolt_ybolt)
