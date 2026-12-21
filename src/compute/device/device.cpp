@@ -5,6 +5,7 @@
 
 #include "bolt/compute/device.h"
 
+#include <atomic>
 #include <cassert>
 #include <cstdarg>
 #include <cstdio>
@@ -59,7 +60,33 @@ DevStatus device_fail(DeviceCtx* ctx, DevStatus status, const char* fmt, ...) no
     return status;
 }
 
+bool device_enter(DeviceCtx* ctx) noexcept {
+    assert(ctx != nullptr);
+    uint32_t idle = 0;
+    return ctx->busy.compare_exchange_strong(idle, 1u, std::memory_order_acquire,
+                                             std::memory_order_relaxed);
+}
+
+void device_leave(DeviceCtx* ctx) noexcept {
+    assert(ctx != nullptr);
+    assert(ctx->busy.load(std::memory_order_relaxed) == 1u);
+    ctx->busy.store(0u, std::memory_order_release);
+}
+
 namespace {
+
+// Holds the context's busy flag for one front-end call (zero allocation,
+// like ArenaGuard). `held` is false when another thread is inside a call.
+struct CtxUse {
+    DeviceCtx* ctx;
+    bool held;
+    explicit CtxUse(DeviceCtx* c) noexcept : ctx(c), held(device_enter(c)) {}
+    ~CtxUse() noexcept {
+        if (held) device_leave(ctx);
+    }
+    CtxUse(const CtxUse&) = delete;
+    CtxUse& operator=(const CtxUse&) = delete;
+};
 
 const char* device_label(Device device) noexcept {
     switch (device) {
@@ -120,8 +147,17 @@ DevStatus device_open(Device device, const DeviceOpenOptions* options, DeviceCtx
     if (ctx->open) return device_fail(ctx, DevStatus::BadState, "device_open: context already open");
     const DeviceOpenOptions defaults;
     const DeviceOpenOptions* opts = options != nullptr ? options : &defaults;
-    *ctx = DeviceCtx{};
+    CtxUse use(ctx);
+    if (!use.held) return DevStatus::BadState;
+    // Field by field: the busy flag is an atomic and is not reassigned.
     ctx->device = device;
+    ctx->open = false;
+    ctx->caps = DeviceCaps{};
+    ctx->ops = DeviceOps{};
+    ctx->scheduler = nullptr;
+    ctx->wait_timeout_ns = opts->wait_timeout_ns != 0 ? opts->wait_timeout_ns : kDeviceWaitTimeoutNs;
+    ctx->impl = nullptr;
+    ctx->error[0] = '\0';
     DevStatus st = DevStatus::NotCompiled;
     switch (device) {
         case Device::CPU: st = cpu_backend_open(opts, ctx); break;
@@ -142,16 +178,31 @@ DevStatus device_open(Device device, const DeviceOpenOptions* options, DeviceCtx
         return st;
     }
     assert(ctx->ops.buf_alloc != nullptr && ctx->ops.stream_submit != nullptr);
+    const uint64_t cap = opts->max_binding_bytes;
+    if (cap != 0 && (ctx->caps.max_binding_bytes == 0 || cap < ctx->caps.max_binding_bytes)) {
+        ctx->caps.max_binding_bytes = cap;
+    }
     ctx->open = true;
     return DevStatus::Ok;
 }
 
 void device_close(DeviceCtx* ctx) noexcept {
     if (!open_ctx(ctx)) return;
+    CtxUse use(ctx);
+    assert(use.held && "device_close: context in use on another thread");
+    if (!use.held) return;
     assert(ctx->ops.close != nullptr);
     ctx->ops.close(ctx);
     ctx->open = false;
     ctx->impl = nullptr;
+}
+
+DevStatus device_set_wait_timeout(DeviceCtx* ctx, uint64_t ns) noexcept {
+    if (!open_ctx(ctx)) return DevStatus::InvalidArg;
+    CtxUse use(ctx);
+    if (!use.held) return DevStatus::BadState;
+    ctx->wait_timeout_ns = ns != 0 ? ns : kDeviceWaitTimeoutNs;
+    return DevStatus::Ok;
 }
 
 bool device_supports(const DeviceCtx* ctx, OpKind kind) noexcept {
@@ -165,6 +216,8 @@ bool device_supports(const DeviceCtx* ctx, OpKind kind) noexcept {
 DevStatus buf_alloc(DeviceCtx* ctx, uint64_t bytes, BufMode mode, Buf* out) noexcept {
     if (!open_ctx(ctx) || out == nullptr) return DevStatus::InvalidArg;
     *out = Buf{};
+    CtxUse use(ctx);
+    if (!use.held) return DevStatus::BadState;
     if (bytes == 0 || bytes > kDeviceMaxBufBytes) {
         return device_fail(ctx, DevStatus::InvalidArg, "buf_alloc: %llu bytes is outside 1..%llu",
                            static_cast<unsigned long long>(bytes),
@@ -179,6 +232,8 @@ DevStatus buf_alloc(DeviceCtx* ctx, uint64_t bytes, BufMode mode, Buf* out) noex
 DevStatus buf_wrap_host(DeviceCtx* ctx, void* host, uint64_t bytes, Buf* out) noexcept {
     if (!open_ctx(ctx) || out == nullptr) return DevStatus::InvalidArg;
     *out = Buf{};
+    CtxUse use(ctx);
+    if (!use.held) return DevStatus::BadState;
     if (host == nullptr || bytes == 0 || bytes > kDeviceMaxBufBytes) {
         return device_fail(ctx, DevStatus::InvalidArg, "buf_wrap_host: null pointer or bad size");
     }
@@ -193,6 +248,9 @@ void buf_free(DeviceCtx* ctx, Buf* buf) noexcept {
     if (buf == nullptr || buf->flags == 0) return;
     assert(open_ctx(ctx));
     assert(buf->device == ctx->device);
+    CtxUse use(ctx);
+    assert(use.held && "buf_free: context in use on another thread");
+    if (!use.held) return;
     ctx->ops.buf_free(ctx, buf);
     *buf = Buf{};
 }
@@ -219,6 +277,8 @@ DevStatus check_range(DeviceCtx* ctx, const Buf* buf, uint64_t offset, const voi
 DevStatus buf_write(DeviceCtx* ctx, const Buf* dst, uint64_t offset, const void* src,
                     uint64_t bytes) noexcept {
     if (!open_ctx(ctx)) return DevStatus::InvalidArg;
+    CtxUse use(ctx);
+    if (!use.held) return DevStatus::BadState;
     const DevStatus st = check_range(ctx, dst, offset, src, bytes, "buf_write");
     if (st != DevStatus::Ok || bytes == 0) return st;
     return ctx->ops.buf_write(ctx, dst, offset, src, bytes);
@@ -227,6 +287,8 @@ DevStatus buf_write(DeviceCtx* ctx, const Buf* dst, uint64_t offset, const void*
 DevStatus buf_read(DeviceCtx* ctx, const Buf* src, uint64_t offset, void* dst,
                    uint64_t bytes) noexcept {
     if (!open_ctx(ctx)) return DevStatus::InvalidArg;
+    CtxUse use(ctx);
+    if (!use.held) return DevStatus::BadState;
     const DevStatus st = check_range(ctx, src, offset, dst, bytes, "buf_read");
     if (st != DevStatus::Ok || bytes == 0) return st;
     return ctx->ops.buf_read(ctx, src, offset, dst, bytes);
@@ -237,6 +299,8 @@ DevStatus buf_read(DeviceCtx* ctx, const Buf* src, uint64_t offset, void* dst,
 DevStatus stream_create(DeviceCtx* ctx, Stream** out) noexcept {
     if (!open_ctx(ctx) || out == nullptr) return DevStatus::InvalidArg;
     *out = nullptr;
+    CtxUse use(ctx);
+    if (!use.held) return DevStatus::BadState;
     void* mem = bolt_aligned_alloc(alignof(Stream) < 64 ? 64 : alignof(Stream), sizeof(Stream));
     if (mem == nullptr) return device_fail(ctx, DevStatus::OutOfMemory, "stream_create: no memory");
     Stream* s = new (mem) Stream();
@@ -252,11 +316,36 @@ DevStatus stream_create(DeviceCtx* ctx, Stream** out) noexcept {
     return DevStatus::Ok;
 }
 
+namespace {
+
+// The backend wait, with the state rules of device.h ("Timeouts"): Ok ->
+// Done; Timeout -> still Submitted; anything else -> Failed. The caller
+// holds the busy flag.
+DevStatus wait_held(Stream* stream) noexcept {
+    DeviceCtx* ctx = stream->ctx;
+    assert(stream->state == StreamState::Submitted || stream->state == StreamState::Failed);
+    const DevStatus st = ctx->ops.stream_wait(ctx, stream);
+    if (st == DevStatus::Ok) {
+        stream->state = StreamState::Done;
+    } else if (st != DevStatus::Timeout) {
+        stream->state = StreamState::Failed;
+    }
+    assert(st != DevStatus::Timeout || stream->state != StreamState::Done);
+    return st;
+}
+
+}  // namespace
+
 void stream_destroy(Stream* stream) noexcept {
     if (stream == nullptr) return;
     DeviceCtx* ctx = stream->ctx;
     assert(open_ctx(ctx));
-    if (stream->state == StreamState::Submitted) (void)stream_wait(stream);
+    CtxUse use(ctx);
+    assert(use.held && "stream_destroy: context in use on another thread");
+    if (!use.held) return;
+    if (stream->state == StreamState::Submitted) (void)wait_held(stream);
+    // The backend release waits again for anything still in flight and leaks
+    // its device objects rather than freeing them under the device.
     if (ctx->ops.stream_release != nullptr) ctx->ops.stream_release(ctx, stream);
     stream->~Stream();
     bolt_aligned_free(stream);
@@ -265,6 +354,8 @@ void stream_destroy(Stream* stream) noexcept {
 DevStatus stream_submit(Stream* stream) noexcept {
     if (stream == nullptr || !open_ctx(stream->ctx)) return DevStatus::InvalidArg;
     DeviceCtx* ctx = stream->ctx;
+    CtxUse use(ctx);
+    if (!use.held) return DevStatus::BadState;
     if (stream->state != StreamState::Recording) {
         return device_fail(ctx, DevStatus::BadState, "stream_submit: stream is not recording");
     }
@@ -277,22 +368,29 @@ DevStatus stream_submit(Stream* stream) noexcept {
 DevStatus stream_wait(Stream* stream) noexcept {
     if (stream == nullptr || !open_ctx(stream->ctx)) return DevStatus::InvalidArg;
     DeviceCtx* ctx = stream->ctx;
+    CtxUse use(ctx);
+    if (!use.held) return DevStatus::BadState;
     if (stream->state == StreamState::Done) return DevStatus::Ok;
     if (stream->state != StreamState::Submitted) {
         return device_fail(ctx, DevStatus::BadState, "stream_wait: stream was not submitted");
     }
-    const DevStatus st = ctx->ops.stream_wait(ctx, stream);
-    stream->state = st == DevStatus::Ok ? StreamState::Done : StreamState::Failed;
-    return st;
+    return wait_held(stream);
 }
 
 DevStatus stream_reset(Stream* stream) noexcept {
     if (stream == nullptr || !open_ctx(stream->ctx)) return DevStatus::InvalidArg;
-    DevStatus st = DevStatus::Ok;
-    if (stream->state == StreamState::Submitted) st = stream_wait(stream);
+    CtxUse use(stream->ctx);
+    if (!use.held) return DevStatus::BadState;
+    // A Failed stream may still have work on the device (a wait that failed
+    // for a reason other than Timeout); the backend wait returns Ok at once
+    // when nothing is in flight.
+    if (stream->state == StreamState::Submitted || stream->state == StreamState::Failed) {
+        const DevStatus st = wait_held(stream);
+        if (st != DevStatus::Ok) return st;
+    }
     stream->state = StreamState::Recording;
     stream->count = 0;
-    return st;
+    return DevStatus::Ok;
 }
 
 }  // namespace compute

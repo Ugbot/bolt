@@ -33,7 +33,8 @@ static_assert(kVkKernelCount <= kDeviceMaxKernels, "Vulkan kernel table");
 // buffer per op buffer argument, and one push-constant range.
 constexpr uint32_t kVkBindings = kDeviceMaxOpBufs;
 
-// Mirrors the push-constant block of device_basic.comp.
+// Mirrors the push-constant block of device_basic.comp. Offsets are in
+// elements from the start of each binding (bind_range), not of the buffer.
 struct BasicParams {
     uint32_t op;
     uint32_t n;
@@ -58,6 +59,14 @@ struct VkImpl {
     VkCommandPool xfer_pool = VK_NULL_HANDLE;
     VkCommandBuffer xfer_cb = VK_NULL_HANDLE;
     VkFence xfer_fence = VK_NULL_HANDLE;
+    // A staging copy whose wait timed out: xfer_cb, xfer_fence and the
+    // staging buffer are still the device's until the fence signals.
+    bool xfer_in_flight = false;
+    // Storage-buffer binding: descriptor offsets are multiples of this
+    // (minStorageBufferOffsetAlignment, at least 4), and one binding covers
+    // at most max_range bytes (maxStorageBufferRange).
+    uint64_t bind_align = 4;
+    uint64_t max_range = 0;
 };
 
 struct VkStream {
@@ -174,24 +183,39 @@ void memory_barrier(VkCommandBuffer cb, VkPipelineStageFlags src_stage, VkAccess
     vkCmdPipelineBarrier(cb, src_stage, dst_stage, 0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
-DevStatus submit_and_wait(DeviceCtx* ctx, VkImpl* impl, VkCommandBuffer cb, VkFence fence) noexcept {
+// Waits for the staging copy in flight, if any. On Timeout the copy stays
+// in flight and nothing may touch xfer_cb, xfer_fence or the staging
+// buffer; the next staging call waits again (device.h, "Timeouts").
+DevStatus drain_staging(DeviceCtx* ctx, VkImpl* impl) noexcept {
+    if (!impl->xfer_in_flight) return DevStatus::Ok;
+    VkResult r = vkWaitForFences(impl->device, 1, &impl->xfer_fence, VK_TRUE, ctx->wait_timeout_ns);
+    if (r == VK_ERROR_DEVICE_LOST) impl->xfer_in_flight = false;  // the device dropped it
+    if (r != VK_SUCCESS) return vk_fail(ctx, "vkWaitForFences (staging)", r);
+    impl->xfer_in_flight = false;
+    r = vkResetFences(impl->device, 1, &impl->xfer_fence);
+    if (r != VK_SUCCESS) return vk_fail(ctx, "vkResetFences", r);
+    assert(!impl->xfer_in_flight);
+    return DevStatus::Ok;
+}
+
+DevStatus submit_staging(DeviceCtx* ctx, VkImpl* impl) noexcept {
+    assert(!impl->xfer_in_flight);
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
-    si.pCommandBuffers = &cb;
-    VkResult r = vkQueueSubmit(impl->queue, 1, &si, fence);
+    si.pCommandBuffers = &impl->xfer_cb;
+    const VkResult r = vkQueueSubmit(impl->queue, 1, &si, impl->xfer_fence);
     if (r != VK_SUCCESS) return vk_fail(ctx, "vkQueueSubmit", r);
-    r = vkWaitForFences(impl->device, 1, &fence, VK_TRUE, kDeviceWaitTimeoutNs);
-    if (r != VK_SUCCESS) return vk_fail(ctx, "vkWaitForFences", r);
-    r = vkResetFences(impl->device, 1, &fence);
-    if (r != VK_SUCCESS) return vk_fail(ctx, "vkResetFences", r);
-    return DevStatus::Ok;
+    impl->xfer_in_flight = true;
+    return drain_staging(ctx, impl);
 }
 
 // One staging copy (either direction), recorded, submitted and waited on.
 DevStatus staging_copy(DeviceCtx* ctx, VkBuffer src, uint64_t src_off, VkBuffer dst, uint64_t dst_off,
                        uint64_t bytes, bool to_host) noexcept {
     VkImpl* impl = impl_of(ctx);
+    const DevStatus drained = drain_staging(ctx, impl);
+    if (drained != DevStatus::Ok) return drained;
     VkCommandBuffer cb = impl->xfer_cb;
     VkResult r = vkResetCommandBuffer(cb, 0);
     if (r != VK_SUCCESS) return vk_fail(ctx, "vkResetCommandBuffer", r);
@@ -211,7 +235,7 @@ DevStatus staging_copy(DeviceCtx* ctx, VkBuffer src, uint64_t src_off, VkBuffer 
     }
     r = vkEndCommandBuffer(cb);
     if (r != VK_SUCCESS) return vk_fail(ctx, "vkEndCommandBuffer", r);
-    return submit_and_wait(ctx, impl, cb, impl->xfer_fence);
+    return submit_staging(ctx, impl);
 }
 
 // ---- buffers ---------------------------------------------------------------
@@ -265,6 +289,9 @@ DevStatus vk_buf_write(DeviceCtx* ctx, const Buf* dst, uint64_t offset, const vo
     VkImpl* impl = impl_of(ctx);
     for (uint64_t done = 0; done < bytes;) {
         const uint64_t chunk = bytes - done < kDeviceStagingBytes ? bytes - done : kDeviceStagingBytes;
+        // A timed-out copy may still be reading the staging buffer.
+        const DevStatus drained = drain_staging(ctx, impl);
+        if (drained != DevStatus::Ok) return drained;
         std::memcpy(impl->staging_map, static_cast<const uint8_t*>(src) + done, static_cast<size_t>(chunk));
         const DevStatus st = staging_copy(ctx, static_cast<VkBuffer>(impl->staging.buffer), 0,
                                           static_cast<VkBuffer>(dst->handle), offset + done, chunk, false);
@@ -294,6 +321,30 @@ DevStatus vk_buf_read(DeviceCtx* ctx, const Buf* src, uint64_t offset, void* dst
 
 // ---- encoding ----------------------------------------------------------------
 
+// The sub-range of one f32 argument that an op binds: from its first
+// element, aligned down to bind_align, to one past its last element. The
+// shader indexes from `base`, so its element offset is `elem`. Never
+// VK_WHOLE_SIZE: a buffer larger than maxStorageBufferRange stays usable as
+// long as each op's range fits, which the recorder checked against
+// caps.max_binding_bytes (ops.cpp).
+struct BindRange {
+    uint64_t base = 0;   // bytes
+    uint64_t range = 0;  // bytes
+    uint32_t elem = 0;   // element offset inside the binding
+};
+
+BindRange bind_range(const VkImpl* impl, const OpRecord* op, uint32_t arg) noexcept {
+    const uint64_t first = op->bufs[arg].offset * 4u;
+    const uint64_t end = first + op->n * 4u;
+    BindRange br;
+    br.base = first - first % impl->bind_align;
+    br.range = end - br.base;
+    br.elem = static_cast<uint32_t>((first - br.base) / 4u);
+    assert(end <= op->bufs[arg].buf->bytes);
+    assert(br.range <= impl->max_range);
+    return br;
+}
+
 DevStatus bind_buffers(DeviceCtx* ctx, VkImpl* impl, VkStream* vs, const OpRecord* op,
                        VkDescriptorSet* out) noexcept {
     VkDescriptorSetAllocateInfo ai{};
@@ -303,14 +354,16 @@ DevStatus bind_buffers(DeviceCtx* ctx, VkImpl* impl, VkStream* vs, const OpRecor
     ai.pSetLayouts = &impl->set_layout;
     const VkResult r = vkAllocateDescriptorSets(impl->device, &ai, out);
     if (r != VK_SUCCESS) return vk_fail(ctx, "vkAllocateDescriptorSets", r);
-    // Unused bindings point at argument 0: every binding stays valid.
+    // Unused bindings repeat argument 0: every binding stays valid.
     VkDescriptorBufferInfo infos[kVkBindings] = {};
     VkWriteDescriptorSet writes[kVkBindings] = {};
     for (uint32_t b = 0; b < kVkBindings; ++b) {
-        const Buf* buf = op->bufs[b < op->nbufs ? b : 0].buf;
+        const uint32_t arg = b < op->nbufs ? b : 0u;
+        const Buf* buf = op->bufs[arg].buf;
+        const BindRange br = bind_range(impl, op, arg);
         infos[b].buffer = static_cast<VkBuffer>(buf->handle);
-        infos[b].offset = 0;
-        infos[b].range = VK_WHOLE_SIZE;
+        infos[b].offset = br.base;
+        infos[b].range = br.range;
         writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[b].dstSet = *out;
         writes[b].dstBinding = b;
@@ -333,9 +386,9 @@ DevStatus vk_encode_basic(DeviceCtx* ctx, void* encoder, const OpRecord* op) noe
     BasicParams p{};
     p.op = static_cast<uint32_t>(op->kind);
     p.n = static_cast<uint32_t>(op->n);
-    p.off0 = static_cast<uint32_t>(op->bufs[0].offset);
-    p.off1 = op->nbufs > 1 ? static_cast<uint32_t>(op->bufs[1].offset) : 0u;
-    p.off2 = op->nbufs > 2 ? static_cast<uint32_t>(op->bufs[2].offset) : 0u;
+    p.off0 = bind_range(impl, op, 0).elem;
+    p.off1 = op->nbufs > 1 ? bind_range(impl, op, 1).elem : 0u;
+    p.off2 = op->nbufs > 2 ? bind_range(impl, op, 2).elem : 0u;
     p.a = op->f[0];
     vkCmdBindPipeline(vs->cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl->pipelines[kVkBasic]);
     vkCmdBindDescriptorSets(vs->cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl->pipe_layout, 0, 1, &set, 0, nullptr);
@@ -380,9 +433,18 @@ DevStatus create_stream_objects(DeviceCtx* ctx, VkImpl* impl, VkStream* vs) noex
     return DevStatus::Ok;
 }
 
-void destroy_stream_objects(VkImpl* impl, VkStream* vs) noexcept {
+// Frees the stream's device objects. One still in flight (a wait that
+// timed out) is waited for once more; if the device still holds it, the
+// objects are leaked rather than destroyed under the device.
+void destroy_stream_objects(DeviceCtx* ctx, VkImpl* impl, VkStream* vs) noexcept {
     if (vs->in_flight) {
-        (void)vkWaitForFences(impl->device, 1, &vs->fence, VK_TRUE, kDeviceWaitTimeoutNs);
+        const VkResult r = vkWaitForFences(impl->device, 1, &vs->fence, VK_TRUE, ctx->wait_timeout_ns);
+        if (r != VK_SUCCESS && r != VK_ERROR_DEVICE_LOST) {
+            (void)vk_fail(ctx, "stream_destroy: still running, device objects leaked", r);
+            *vs = VkStream{};
+            return;
+        }
+        vs->in_flight = false;
     }
     if (vs->fence != VK_NULL_HANDLE) vkDestroyFence(impl->device, vs->fence, nullptr);
     if (vs->dpool != VK_NULL_HANDLE) vkDestroyDescriptorPool(impl->device, vs->dpool, nullptr);
@@ -393,7 +455,7 @@ void destroy_stream_objects(VkImpl* impl, VkStream* vs) noexcept {
 void vk_stream_release(DeviceCtx* ctx, Stream* s) noexcept {
     VkStream* vs = static_cast<VkStream*>(s->impl);
     if (vs == nullptr) return;
-    destroy_stream_objects(impl_of(ctx), vs);
+    destroy_stream_objects(ctx, impl_of(ctx), vs);
     vs->~VkStream();
     bolt_aligned_free(vs);
     s->impl = nullptr;
@@ -457,9 +519,14 @@ DevStatus vk_stream_submit(DeviceCtx* ctx, Stream* s) noexcept {
 DevStatus vk_stream_wait(DeviceCtx* ctx, Stream* s) noexcept {
     VkImpl* impl = impl_of(ctx);
     VkStream* vs = static_cast<VkStream*>(s->impl);
-    assert(vs != nullptr && vs->in_flight);
-    VkResult r = vkWaitForFences(impl->device, 1, &vs->fence, VK_TRUE, kDeviceWaitTimeoutNs);
-    if (r != VK_SUCCESS) return vk_fail(ctx, "vkWaitForFences", r);  // stays in flight on timeout
+    assert(vs != nullptr);
+    if (!vs->in_flight) return DevStatus::Ok;  // nothing in flight (device.h backend contract)
+    VkResult r = vkWaitForFences(impl->device, 1, &vs->fence, VK_TRUE, ctx->wait_timeout_ns);
+    // Timeout (and any error but device loss) keeps the stream in flight: its
+    // command buffer, descriptor pool and fence stay untouched until a later
+    // wait sees the fence signal.
+    if (r == VK_ERROR_DEVICE_LOST) vs->in_flight = false;
+    if (r != VK_SUCCESS) return vk_fail(ctx, "vkWaitForFences", r);
     vs->in_flight = false;
     r = vkResetFences(impl->device, 1, &vs->fence);
     if (r != VK_SUCCESS) return vk_fail(ctx, "vkResetFences", r);
@@ -513,6 +580,9 @@ void fill_caps(DeviceCtx* ctx, VkImpl* impl) noexcept {
     ctx->caps.host_visible_device_local = impl->staging.device_local;
     ctx->caps.wrap_host = false;
     ctx->caps.fp16 = false;
+    // An op's binding is its byte range plus up to bind_align - 4 bytes of
+    // alignment slack in front (bind_range).
+    ctx->caps.max_binding_bytes = impl->max_range - (impl->bind_align - 4u);
 }
 
 DevStatus open_objects(DeviceCtx* ctx, VkImpl* impl) noexcept {
@@ -526,6 +596,13 @@ DevStatus open_objects(DeviceCtx* ctx, VkImpl* impl) noexcept {
     if (width < threads) threads = width;
     if (invocations < threads) threads = invocations;
     impl->group_threads = threads;
+    const uint64_t align = props.limits.minStorageBufferOffsetAlignment;
+    impl->bind_align = align > 4u ? align : 4u;  // a power of two (spec)
+    impl->max_range = props.limits.maxStorageBufferRange;
+    if (impl->max_range < impl->bind_align * 2u) {
+        return device_fail(ctx, DevStatus::Unavailable, "vulkan: maxStorageBufferRange %llu is too small",
+                           static_cast<unsigned long long>(impl->max_range));
+    }
     DevStatus st = create_layouts(ctx, impl);
     if (st == DevStatus::Ok) {
         st = create_pipeline(ctx, impl, kVkBasic, vulkan::shaders::kdevice_basic_spv,

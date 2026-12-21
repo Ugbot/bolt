@@ -327,9 +327,12 @@ DevStatus metal_stream_submit(DeviceCtx* ctx, Stream* s) noexcept {
 
 DevStatus metal_stream_wait(DeviceCtx* ctx, Stream* s) noexcept {
     MetalStream* ms = static_cast<MetalStream*>(s->impl);
-    assert(ms != nullptr && ms->cb != nullptr);
-    const dispatch_time_t deadline =
-        dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(kDeviceWaitTimeoutNs));
+    assert(ms != nullptr);
+    assert(ctx->wait_timeout_ns != 0);
+    if (ms->cb == nullptr) return DevStatus::Ok;  // nothing in flight (device.h backend contract)
+    const uint64_t ns = ctx->wait_timeout_ns < static_cast<uint64_t>(INT64_MAX) ? ctx->wait_timeout_ns
+                                                                                : static_cast<uint64_t>(INT64_MAX);
+    const dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(ns));
     if (dispatch_semaphore_wait((__bridge dispatch_semaphore_t)ms->semaphore, deadline) != 0) {
         return device_fail(ctx, DevStatus::Timeout, "metal: stream did not finish in time");
     }

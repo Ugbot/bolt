@@ -9,8 +9,10 @@
 
 #include "bolt/bolt_vulkan.h"
 
+#include <atomic>
 #include <cassert>
 #include <cstring>
+#include <iterator>
 #include <vector>
 
 #include <vulkan/vulkan.h>
@@ -135,6 +137,37 @@ uint64_t largest_device_local_heap(const VkPhysicalDeviceMemoryProperties& mem_p
 constexpr const char* kPortabilityEnumerationExt = "VK_KHR_portability_enumeration";
 constexpr const char* kPortabilitySubsetExt = "VK_KHR_portability_subset";
 constexpr VkInstanceCreateFlags kPortabilityEnumerateFlag = 0x00000001;  // ENUMERATE_PORTABILITY_BIT_KHR
+// MAXX-112: VK_KHR_portability_subset requires this instance extension on a
+// Vulkan 1.0 instance (it is core from 1.1).
+constexpr const char* kProperties2Ext = "VK_KHR_get_physical_device_properties2";
+constexpr const char* kValidationLayer = "VK_LAYER_KHRONOS_validation";
+constexpr const char* kDebugUtilsExt = "VK_EXT_debug_utils";
+// Every instance extension create_instance may enable, in order.
+constexpr const char* kOptionalInstanceExts[] = {kPortabilityEnumerationExt, kProperties2Ext, kDebugUtilsExt};
+
+std::atomic<bool> g_validation_wanted{false};
+std::atomic<bool> g_validation_active{false};
+std::atomic<uint64_t> g_validation_errors{0};
+
+VKAPI_ATTR VkBool32 VKAPI_CALL count_validation_error(
+    VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT,
+    const VkDebugUtilsMessengerCallbackDataEXT*, void*) {
+    if ((severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0) {
+        g_validation_errors.fetch_add(1, std::memory_order_relaxed);
+    }
+    return VK_FALSE;
+}
+
+bool instance_has_layer(const char* name) noexcept {
+    uint32_t count = 0;
+    if (vkEnumerateInstanceLayerProperties(&count, nullptr) != VK_SUCCESS) return false;
+    std::vector<VkLayerProperties> props(count);
+    if (vkEnumerateInstanceLayerProperties(&count, props.data()) != VK_SUCCESS) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (std::strcmp(props[i].layerName, name) == 0) return true;
+    }
+    return false;
+}
 
 bool instance_has_extension(const char* name) noexcept {
     uint32_t count = 0;
@@ -160,7 +193,12 @@ bool device_has_extension(VkPhysicalDevice phys, const char* name) noexcept {
     return false;
 }
 
-bool create_instance(VkInstance* out_instance) noexcept {
+struct InstanceInfo {
+    bool properties2 = false;  // VK_KHR_get_physical_device_properties2 enabled
+    bool validation = false;   // validation layer + debug utils enabled
+};
+
+bool create_instance(VkInstance* out_instance, InstanceInfo* info) noexcept {
     VkApplicationInfo app_info{};
     app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app_info.pApplicationName = "boltllm";
@@ -175,30 +213,74 @@ bool create_instance(VkInstance* out_instance) noexcept {
     VkInstanceCreateInfo create_info{};
     create_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     create_info.pApplicationInfo = &app_info;
-    // No surface/swapchain extensions and no validation layers: this is
-    // compute-only, off-screen, and validation layers are a developer opt-in.
+    // No surface/swapchain extensions: this is compute-only and off-screen.
+    // Validation is a developer opt-in (set_validation).
     //
-    // MAXX-109: the one extension we do ask for is
-    // VK_KHR_portability_enumeration when the loader offers it. Since loader
-    // 1.3.216 a portability driver (MoltenVK on macOS) is only enumerated if
-    // the instance sets this flag; without it Bolt's Vulkan tests skip on
-    // every Mac. It changes nothing on Linux/Windows drivers.
-    const char* portability_ext = nullptr;
+    // MAXX-109: VK_KHR_portability_enumeration when the loader offers it.
+    // Since loader 1.3.216 a portability driver (MoltenVK on macOS) is only
+    // enumerated if the instance sets this flag; without it Bolt's Vulkan
+    // tests skip on every Mac. It changes nothing on Linux/Windows drivers.
+    // MAXX-112: with it, VK_KHR_get_physical_device_properties2, which a
+    // portability-subset device requires on a 1.0 instance.
+    const char* exts[std::size(kOptionalInstanceExts)] = {};
+    uint32_t n_exts = 0;
     if (instance_has_extension(kPortabilityEnumerationExt)) {
-        portability_ext = kPortabilityEnumerationExt;
-        create_info.enabledExtensionCount = 1;
-        create_info.ppEnabledExtensionNames = &portability_ext;
+        exts[n_exts++] = kPortabilityEnumerationExt;
         create_info.flags |= kPortabilityEnumerateFlag;
     }
-
+    if (instance_has_extension(kProperties2Ext)) {
+        exts[n_exts++] = kProperties2Ext;
+        info->properties2 = true;
+    }
+    const char* layer = kValidationLayer;
+    if (g_validation_wanted.load(std::memory_order_relaxed) && instance_has_layer(kValidationLayer) &&
+        instance_has_extension(kDebugUtilsExt)) {
+        exts[n_exts++] = kDebugUtilsExt;
+        create_info.enabledLayerCount = 1;
+        create_info.ppEnabledLayerNames = &layer;
+        info->validation = true;
+    }
+    assert(n_exts <= std::size(kOptionalInstanceExts));
+    create_info.enabledExtensionCount = n_exts;
+    create_info.ppEnabledExtensionNames = n_exts > 0 ? exts : nullptr;
     return vkCreateInstance(&create_info, nullptr, out_instance) == VK_SUCCESS;
+}
+
+// Installs the error counter on a validating instance; null when not.
+void* create_messenger(VkInstance instance) noexcept {
+    auto make = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
+        vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT"));
+    if (make == nullptr) return nullptr;
+    VkDebugUtilsMessengerCreateInfoEXT mi{};
+    mi.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+    mi.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+    mi.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+                     VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
+    mi.pfnUserCallback = &count_validation_error;
+    VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
+    if (make(instance, &mi, nullptr, &messenger) != VK_SUCCESS) return nullptr;
+    return reinterpret_cast<void*>(messenger);
+}
+
+void destroy_messenger(VkInstance instance, void* messenger) noexcept {
+    if (messenger == nullptr) return;
+    auto kill = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+        vkGetInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT"));
+    if (kill != nullptr) kill(instance, reinterpret_cast<VkDebugUtilsMessengerEXT>(messenger), nullptr);
 }
 
 }  // namespace
 
+void set_validation(bool on) noexcept { g_validation_wanted.store(on, std::memory_order_relaxed); }
+
+bool validation_active() noexcept { return g_validation_active.load(std::memory_order_relaxed); }
+
+uint64_t validation_error_count() noexcept { return g_validation_errors.load(std::memory_order_relaxed); }
+
 bool available() noexcept {
     VkInstance instance = VK_NULL_HANDLE;
-    if (!create_instance(&instance)) return false;
+    InstanceInfo info;
+    if (!create_instance(&instance, &info)) return false;
 
     uint32_t device_count = 0;
     vkEnumeratePhysicalDevices(instance, &device_count, nullptr);
@@ -217,28 +299,17 @@ bool available() noexcept {
 
 Context::~Context() noexcept { destroy(); }
 
-bool Context::create() noexcept {
-    if (device_ != nullptr) return false;  // already created -- see header's "at most once" contract
+namespace {
 
-    VkInstance instance = VK_NULL_HANDLE;
-    if (!create_instance(&instance)) return false;
-
-    uint32_t device_count = 0;
-    vkEnumeratePhysicalDevices(instance, &device_count, nullptr);
-    if (device_count == 0) {
-        vkDestroyInstance(instance, nullptr);
-        return false;
-    }
-    std::vector<VkPhysicalDevice> devices(device_count);
-    vkEnumeratePhysicalDevices(instance, &device_count, devices.data());
-
-    VkPhysicalDevice phys = VK_NULL_HANDLE;
-    uint32_t queue_family = 0;
-    if (!pick_physical_device(devices, &phys, &queue_family)) {
-        vkDestroyInstance(instance, nullptr);
-        return false;
-    }
-
+// The logical device with one compute queue. The only extension is the
+// portability subset, which the spec requires when the device lists it
+// (VUID-VkDeviceCreateInfo-pProperties-04451). MAXX-112: that extension
+// depends on the instance's VK_KHR_get_physical_device_properties2, so a
+// portability device on an instance without it is refused rather than
+// created invalidly. No features requested: buffer allocation and a compute
+// queue are core Vulkan 1.0.
+bool create_logical_device(VkPhysicalDevice phys, uint32_t queue_family, const InstanceInfo& info,
+                           VkDevice* out, bool* subset_out) noexcept {
     const float queue_priority = 1.0f;
     VkDeviceQueueCreateInfo queue_info{};
     queue_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -250,17 +321,50 @@ bool Context::create() noexcept {
     device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     device_info.queueCreateInfoCount = 1;
     device_info.pQueueCreateInfos = &queue_info;
-    // No features requested: this scaffolding only needs buffer allocation +
-    // a compute queue, both core Vulkan 1.0. The only extension is the
-    // portability subset, which the spec requires when the device lists it.
     const char* subset_ext = kPortabilitySubsetExt;
-    if (device_has_extension(phys, kPortabilitySubsetExt)) {
+    const bool subset = device_has_extension(phys, kPortabilitySubsetExt);
+    if (subset) {
+        if (!info.properties2) return false;
         device_info.enabledExtensionCount = 1;
         device_info.ppEnabledExtensionNames = &subset_ext;
     }
+    *subset_out = subset;
+    return vkCreateDevice(phys, &device_info, nullptr, out) == VK_SUCCESS;
+}
+
+}  // namespace
+
+bool Context::create() noexcept {
+    if (device_ != nullptr) return false;  // already created -- see header's "at most once" contract
+
+    VkInstance instance = VK_NULL_HANDLE;
+    InstanceInfo info;
+    if (!create_instance(&instance, &info)) return false;
+    void* messenger = info.validation ? create_messenger(instance) : nullptr;
+    g_validation_active.store(messenger != nullptr, std::memory_order_relaxed);
+
+    uint32_t device_count = 0;
+    vkEnumeratePhysicalDevices(instance, &device_count, nullptr);
+    if (device_count == 0) {
+        destroy_messenger(instance, messenger);
+        vkDestroyInstance(instance, nullptr);
+        return false;
+    }
+    std::vector<VkPhysicalDevice> devices(device_count);
+    vkEnumeratePhysicalDevices(instance, &device_count, devices.data());
+
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    uint32_t queue_family = 0;
+    if (!pick_physical_device(devices, &phys, &queue_family)) {
+        destroy_messenger(instance, messenger);
+        vkDestroyInstance(instance, nullptr);
+        return false;
+    }
 
     VkDevice device = VK_NULL_HANDLE;
-    if (vkCreateDevice(phys, &device_info, nullptr, &device) != VK_SUCCESS) {
+    bool subset = false;
+    if (!create_logical_device(phys, queue_family, info, &device, &subset)) {
+        destroy_messenger(instance, messenger);
         vkDestroyInstance(instance, nullptr);
         return false;
     }
@@ -281,6 +385,9 @@ bool Context::create() noexcept {
     std::memset(device_name_, 0, sizeof(device_name_));
     std::strncpy(device_name_, props.deviceName, sizeof(device_name_) - 1);
     device_local_heap_bytes_ = largest_device_local_heap(mem_props);
+    messenger_ = messenger;
+    portability_subset_ = subset;
+    properties2_ = info.properties2;
     return true;
 }
 
@@ -290,9 +397,13 @@ void Context::destroy() noexcept {
         device_ = nullptr;
     }
     if (instance_ != nullptr) {
+        destroy_messenger(static_cast<VkInstance>(instance_), messenger_);
+        messenger_ = nullptr;
         vkDestroyInstance(static_cast<VkInstance>(instance_), nullptr);
         instance_ = nullptr;
     }
+    portability_subset_ = false;
+    properties2_ = false;
     physical_device_ = nullptr;
     queue_ = nullptr;
     queue_family_index_ = 0;

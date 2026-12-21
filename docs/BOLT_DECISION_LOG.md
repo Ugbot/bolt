@@ -396,8 +396,9 @@ marbledb, chukonu or boltapi at the time of this change). Research note:
 **Trade-off (the design-log record for the device layer):** `include/bolt/compute/device.h`, target `bolt::device` (music-maxxing D1, stems plan
 `docs/research/2026-12-21-stems-pure-cpp.md`). Chosen: POD `DeviceCtx` with a `DeviceOps` function-pointer table
 filled once at `device_open`, `Buf` handles, bounded `Stream`s of recorded ops submitted as one command buffer
-(Metal) / one command buffer + fence (Vulkan) / in order on the Scheduler (CPU). Buffers bound whole, offsets in
-push constants. The CPU backend is the default and always present; Metal (`BOLT_BUILD_METAL`, Apple) and Vulkan
+(Metal) / one command buffer + fence (Vulkan) / in order on the Scheduler (CPU). Buffers bound whole on Metal;
+on Vulkan each op binds the sub-range it touches (MAXX-112, so one weight blob may pass maxStorageBufferRange),
+offsets in push constants. The CPU backend is the default and always present; Metal (`BOLT_BUILD_METAL`, Apple) and Vulkan
 (`BOLT_BUILD_VULKAN`) are compile-time options and are probed at run time. Alternatives: a virtual `Backend`
 interface (banned: no virtuals); per-op immediate dispatch like `bolt::vulkan::Context::matmul_dequant`
 (one `vkQueueWaitIdle` per op, which is what a 200-op model forward cannot afford); MoltenVK as the Mac GPU path
@@ -408,3 +409,14 @@ Why: the same stream records on every device, the result is the same bits per de
 count, and absent hardware is a clean `Unavailable`, never a silent fallback. What would flip it: a workload that
 needs concurrent streams on one device or GPU-side scheduling (Metal indirect command buffers); the table shape
 would hold, the stream would grow a queue/event model. Notes in `docs/research/2026-12-21-compute-device-layer.md`.
+
+**MAXX-112 (2026-12-21), review fixes to the device layer.** (1) Vulkan axpy is correctly rounded by an exact
+fma emulation from adds and multiplies instead of GLSL `fma`, which the spec lets round twice; every backend is
+now bit-equal for all four ops. Alternative rejected: a cross-device tolerance relative to |a*x|+|y| (it would
+keep a device-dependent axpy for no speed gain: axpy is memory-bound). (2) A timed-out wait leaves the stream
+Submitted; reset and destroy wait again; Vulkan staging tracks its copy in flight. (3) Vulkan binds sub-ranges
+and caps one op's range at `caps.max_binding_bytes`, refused at record time. (4) The instance enables
+`VK_KHR_get_physical_device_properties2` for the portability subset. (5) One thread at a time is now in
+device.h and enforced by an atomic busy flag (overlapping calls get BadState) rather than a queue mutex and
+per-stream staging: the layer stays lock-free and a caller that wants sharing serialises or opens a context per
+thread. What would flip (5): a real workload with two producers on one GPU queue.

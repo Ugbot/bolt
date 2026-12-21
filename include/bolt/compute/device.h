@@ -60,8 +60,42 @@
 //   - Anything that caches device results keys on (device, precision).
 //
 // Error handling: every call returns a DevStatus. The backend writes a
-// one-line reason into ctx->error (the last failure wins). A stream that
-// fails to submit or wait is left in StreamState::Failed until reset.
+// one-line reason into ctx->error (the last failure wins). A stream whose
+// submit fails, or whose wait fails for a reason other than Timeout, is left
+// in StreamState::Failed until reset.
+//
+// Timeouts (MAXX-112): stream_wait waits at most ctx->wait_timeout_ns
+// (DeviceOpenOptions::wait_timeout_ns, device_set_wait_timeout). On Timeout
+// the work is still running on the device, so the stream stays Submitted:
+// it cannot be recorded into or resubmitted until a later stream_wait or
+// stream_reset sees it finish. stream_reset never moves an in-flight stream
+// back to Recording; it waits, and on Timeout returns Timeout with the
+// stream still Submitted. stream_destroy waits too and, if the device still
+// has not finished, leaks the stream's device objects rather than freeing
+// objects the device is using. Staging copies (buf_write / buf_read on
+// DeviceLocal buffers) follow the same rule: a timed-out copy is waited out
+// before the staging buffer is touched again.
+//
+// Threads (MAXX-112): a DeviceCtx, its buffers and its streams are used
+// from one thread at a time. Different threads may take turns (hand the
+// context over with the usual happens-before), but two calls on one
+// context must never overlap: backends share one queue, one staging buffer
+// and ctx->error across all streams. The layer checks this with an atomic
+// busy flag on every call that touches the context: an overlapping call is
+// refused with BadState (ctx->error is left alone, since the other thread
+// owns it) and does nothing. buf_free, stream_destroy and device_close
+// cannot report a status: on overlap they assert, and in release builds
+// return without freeing (a leak, never a use-after-free). Callers that
+// share a device across threads serialise around it or open one context per
+// thread.
+//
+// Binding limits (MAXX-112): a GPU binds each op's buffer arguments as
+// sub-ranges covering only the elements the op touches. The bytes one op
+// may address in one buffer are capped by caps.max_binding_bytes (Vulkan:
+// maxStorageBufferRange less the offset alignment; 128 MiB is the spec
+// minimum, 4 GiB on MoltenVK). An op over the cap is refused at record time
+// with Unsupported, never truncated. Buffers themselves may be larger (one
+// weight blob), as long as each op's range fits.
 //
 // The existing bolt_compute.h GEMV table and the bolt::vulkan entry points
 // are unchanged; this layer sits beside them and reuses bolt::vulkan's
@@ -69,6 +103,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 #include "bolt/bolt_tensor.h"
@@ -122,6 +157,9 @@ struct DeviceCaps {
     bool host_visible_device_local = false;  // Shared buffers are device-local too
     bool wrap_host = false;         // buf_wrap_host works (with its alignment rules)
     bool fp16 = false;              // native half arithmetic in kernels
+    // Most bytes one op may address in one buffer argument; 0 = no limit
+    // beyond the buffer (CPU, Metal). See "Binding limits" above.
+    uint64_t max_binding_bytes = 0;
 };
 
 // One recorded op. OpKind values are append-only: new ops (gemm, conv,
@@ -186,6 +224,11 @@ struct DeviceOps {
 struct DeviceOpenOptions {
     Scheduler* scheduler = nullptr;  // CPU backend: run ops on it (optional)
     bool prefer_low_power = false;   // Metal: pick a low-power GPU when several exist
+    // Longest stream_wait / staging wait before Timeout; 0 = kDeviceWaitTimeoutNs.
+    uint64_t wait_timeout_ns = 0;
+    // Lowers caps.max_binding_bytes to this when non-zero and smaller than
+    // the device's own limit (to hold a stream to a stricter driver's rule).
+    uint64_t max_binding_bytes = 0;
 };
 
 struct DeviceCtx {
@@ -194,8 +237,11 @@ struct DeviceCtx {
     DeviceCaps caps;
     DeviceOps ops;
     Scheduler* scheduler = nullptr;
+    uint64_t wait_timeout_ns = kDeviceWaitTimeoutNs;
     void* impl = nullptr;  // backend state
     char error[kDeviceErrorBytes] = {};
+    // Non-zero while a call is using the context (see "Threads" above).
+    alignas(64) std::atomic<uint32_t> busy{0};
 };
 
 struct Stream {
@@ -233,6 +279,9 @@ DevStatus device_open(Device device, const DeviceOpenOptions* options, DeviceCtx
 // made from it must be freed first.
 void device_close(DeviceCtx* ctx) noexcept;
 
+// Sets the stream_wait / staging timeout of an open context (0 = the default).
+DevStatus device_set_wait_timeout(DeviceCtx* ctx, uint64_t ns) noexcept;
+
 // True when `ctx`'s backend has a kernel for `kind`.
 bool device_supports(const DeviceCtx* ctx, OpKind kind) noexcept;
 
@@ -256,14 +305,27 @@ void stream_destroy(Stream* stream) noexcept;  // waits for a submitted stream f
 DevStatus stream_record(Stream* stream, const OpRecord* op) noexcept;
 
 DevStatus stream_submit(Stream* stream) noexcept;
+// Timeout leaves the stream Submitted (still in flight); see "Timeouts".
 DevStatus stream_wait(Stream* stream) noexcept;
-// Back to Recording with no ops. Waits first if the stream is in flight.
+// Back to Recording with no ops. Waits first if the stream is in flight (or
+// failed); if that wait fails the stream keeps its state and the status is
+// returned.
 DevStatus stream_reset(Stream* stream) noexcept;
 
 // ---- backend helpers (used by the backends, not by callers) ----------------
 
 // Writes a formatted reason into ctx->error and returns `status`.
 DevStatus device_fail(DeviceCtx* ctx, DevStatus status, const char* fmt, ...) noexcept;
+
+// Takes the context's busy flag; false when another call holds it.
+bool device_enter(DeviceCtx* ctx) noexcept;
+void device_leave(DeviceCtx* ctx) noexcept;
+
+// Backend contract for DeviceOps::stream_wait: returns Ok at once when the
+// stream has nothing in flight (never submitted, or already waited); on
+// Timeout the stream stays in flight; on any other failure the backend
+// either still tracks it as in flight (a later wait retries) or knows the
+// device dropped it (device lost).
 
 }  // namespace compute
 }  // namespace bolt
