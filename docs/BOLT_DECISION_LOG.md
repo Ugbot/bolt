@@ -392,3 +392,19 @@ are Linux and Windows GPUs. This follows Venus decision 160 (Metal native, no Mo
 **Consequence:** any `switch` over `bolt::Device` outside Bolt needs a `Metal` case (none existed in Gestalt2,
 marbledb, chukonu or boltapi at the time of this change). Research note:
 `docs/research/2026-12-21-compute-device-layer.md`.
+
+**Trade-off (the design-log record for the device layer):** `include/bolt/compute/device.h`, target `bolt::device` (music-maxxing D1, stems plan
+`docs/research/2026-12-21-stems-pure-cpp.md`). Chosen: POD `DeviceCtx` with a `DeviceOps` function-pointer table
+filled once at `device_open`, `Buf` handles, bounded `Stream`s of recorded ops submitted as one command buffer
+(Metal) / one command buffer + fence (Vulkan) / in order on the Scheduler (CPU). Buffers bound whole, offsets in
+push constants. The CPU backend is the default and always present; Metal (`BOLT_BUILD_METAL`, Apple) and Vulkan
+(`BOLT_BUILD_VULKAN`) are compile-time options and are probed at run time. Alternatives: a virtual `Backend`
+interface (banned: no virtuals); per-op immediate dispatch like `bolt::vulkan::Context::matmul_dequant`
+(one `vkQueueWaitIdle` per op, which is what a 200-op model forward cannot afford); MoltenVK as the Mac GPU path
+(rejected, Venus decision 160: Metal is native, MoltenVK is for testing the Vulkan code on a Mac); metal-cpp
+(an external dependency; Decision-7).
+
+Why: the same stream records on every device, the result is the same bits per device and build at any worker
+count, and absent hardware is a clean `Unavailable`, never a silent fallback. What would flip it: a workload that
+needs concurrent streams on one device or GPU-side scheduling (Metal indirect command buffers); the table shape
+would hold, the stream would grow a queue/event model. Notes in `docs/research/2026-12-21-compute-device-layer.md`.
