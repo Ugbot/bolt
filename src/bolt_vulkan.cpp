@@ -129,6 +129,37 @@ uint64_t largest_device_local_heap(const VkPhysicalDeviceMemoryProperties& mem_p
 // Shared by available() and Context::create() -- both need an instance
 // plus the physical-device/queue-family pick, but available() tears
 // everything down immediately while create() keeps it.
+// MAXX-109: portability (MoltenVK) support. The names are spelled out rather
+// than taken from the headers so an older Vulkan SDK without the portability
+// extensions still compiles this file.
+constexpr const char* kPortabilityEnumerationExt = "VK_KHR_portability_enumeration";
+constexpr const char* kPortabilitySubsetExt = "VK_KHR_portability_subset";
+constexpr VkInstanceCreateFlags kPortabilityEnumerateFlag = 0x00000001;  // ENUMERATE_PORTABILITY_BIT_KHR
+
+bool instance_has_extension(const char* name) noexcept {
+    uint32_t count = 0;
+    if (vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr) != VK_SUCCESS) return false;
+    std::vector<VkExtensionProperties> props(count);
+    if (vkEnumerateInstanceExtensionProperties(nullptr, &count, props.data()) != VK_SUCCESS) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (std::strcmp(props[i].extensionName, name) == 0) return true;
+    }
+    return false;
+}
+
+// A device that advertises VK_KHR_portability_subset must have it enabled
+// (Vulkan spec, VUID-VkDeviceCreateInfo-pProperties-04451).
+bool device_has_extension(VkPhysicalDevice phys, const char* name) noexcept {
+    uint32_t count = 0;
+    if (vkEnumerateDeviceExtensionProperties(phys, nullptr, &count, nullptr) != VK_SUCCESS) return false;
+    std::vector<VkExtensionProperties> props(count);
+    if (vkEnumerateDeviceExtensionProperties(phys, nullptr, &count, props.data()) != VK_SUCCESS) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (std::strcmp(props[i].extensionName, name) == 0) return true;
+    }
+    return false;
+}
+
 bool create_instance(VkInstance* out_instance) noexcept {
     VkApplicationInfo app_info{};
     app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -144,9 +175,21 @@ bool create_instance(VkInstance* out_instance) noexcept {
     VkInstanceCreateInfo create_info{};
     create_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     create_info.pApplicationInfo = &app_info;
-    // No extensions/validation layers: this is compute-only, off-screen
-    // (no VK_KHR_surface/swapchain), and validation layers are a developer
-    // opt-in, not something this scaffolding should force on unconditionally.
+    // No surface/swapchain extensions and no validation layers: this is
+    // compute-only, off-screen, and validation layers are a developer opt-in.
+    //
+    // MAXX-109: the one extension we do ask for is
+    // VK_KHR_portability_enumeration when the loader offers it. Since loader
+    // 1.3.216 a portability driver (MoltenVK on macOS) is only enumerated if
+    // the instance sets this flag; without it Bolt's Vulkan tests skip on
+    // every Mac. It changes nothing on Linux/Windows drivers.
+    const char* portability_ext = nullptr;
+    if (instance_has_extension(kPortabilityEnumerationExt)) {
+        portability_ext = kPortabilityEnumerationExt;
+        create_info.enabledExtensionCount = 1;
+        create_info.ppEnabledExtensionNames = &portability_ext;
+        create_info.flags |= kPortabilityEnumerateFlag;
+    }
 
     return vkCreateInstance(&create_info, nullptr, out_instance) == VK_SUCCESS;
 }
@@ -207,8 +250,14 @@ bool Context::create() noexcept {
     device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     device_info.queueCreateInfoCount = 1;
     device_info.pQueueCreateInfos = &queue_info;
-    // No device extensions/features requested: this scaffolding only needs
-    // buffer allocation + a compute queue, both core Vulkan 1.0.
+    // No features requested: this scaffolding only needs buffer allocation +
+    // a compute queue, both core Vulkan 1.0. The only extension is the
+    // portability subset, which the spec requires when the device lists it.
+    const char* subset_ext = kPortabilitySubsetExt;
+    if (device_has_extension(phys, kPortabilitySubsetExt)) {
+        device_info.enabledExtensionCount = 1;
+        device_info.ppEnabledExtensionNames = &subset_ext;
+    }
 
     VkDevice device = VK_NULL_HANDLE;
     if (vkCreateDevice(phys, &device_info, nullptr, &device) != VK_SUCCESS) {

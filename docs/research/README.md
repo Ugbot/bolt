@@ -12,6 +12,7 @@ or plan prose. New topic → new file + add an entry below.
 
 - [2026-12-17-dsp-kernels-fft.md](2026-12-17-dsp-kernels-fft.md) — MAXX-5: `kernels/dsp/` v0 (own Stockham FFT scalar + NEON, optional vDSP backend, DSP windows, RBJ biquad, TPT SVF); API, scaling convention, accuracy and M5 Max benchmarks vs vDSP.
 - [2026-12-18-time-stretch.md](2026-12-18-time-stretch.md) — MAXX-39: `kernels/dsp/stretch.h` time-stretch / key-lock / pitch-shift (phase vocoder with identity phase locking, one rotation per bin for stereo coherence, onset lock frames on the ideal time map, sinc resampler for pitch); quality table, speed, listening renders.
+- [2026-12-21-compute-device-layer.md](2026-12-21-compute-device-layer.md) — MAXX-106: `bolt::compute` device layer (`compute/device.h`): op table per device, bounded streams, CPU backend on the Scheduler, optional Metal (`BOLT_BUILD_METAL`) and Vulkan (`BOLT_BUILD_VULKAN`) backends, determinism contract, MoltenVK portability enumeration and the glslangValidator fallback (G2CHK-1309).
 - [unicode-core-contract.md](unicode-core-contract.md) — bolt::unicode contract rev 2 (G2CHK-1358/1351): pinned UCD 16.0.0, generator, limits, UTF-8, UAX #29 segmentation, UAX #15 normalisation, case, DuckDB profile, word tokenizer.
 - [accept-retirement.md](accept-retirement.md) — checked listener retirement, original/cancel completion ownership and shared dispatcher lifetime; implementation qualification pending.
 

@@ -99,6 +99,9 @@ enum class Device : uint8_t {
     Vulkan = 1,
     CUDA   = 2,
     ROCm   = 3,
+    // MAXX-106: Apple Metal, for the bolt::compute device layer
+    // (compute/device.h). Appended, so the values above keep their ABI.
+    Metal  = 4,
 };
 
 // ---------------------------------------------------------------------------

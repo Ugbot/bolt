@@ -299,6 +299,16 @@ public:
                                                  const BufferHandle& out, int32_t out_rows,
                                                  int32_t cols, int32_t n_tokens) noexcept;
 
+    // ---- MAXX-109: native handles for bolt::compute's Vulkan device backend
+    // (src/compute/vulkan/bolt_vk_backend.cpp), which records its own
+    // pipelines and command buffers on this Context's device and queue.
+    // Valid only if is_valid(); the Context keeps ownership.
+    void*    native_instance() const noexcept { return instance_; }
+    void*    native_physical_device() const noexcept { return physical_device_; }
+    void*    native_device() const noexcept { return device_; }
+    void*    native_queue() const noexcept { return queue_; }
+    uint32_t queue_family_index() const noexcept { return queue_family_index_; }
+
 private:
     void*    instance_ = nullptr;         // VkInstance
     void*    physical_device_ = nullptr;  // VkPhysicalDevice

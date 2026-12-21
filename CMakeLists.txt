@@ -571,11 +571,37 @@ if(BOLT_BUILD_VULKAN)
     # -------------------------------------------------------------------
     find_program(Vulkan_GLSLC_EXECUTABLE glslc
                  HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
-    if(NOT Vulkan_GLSLC_EXECUTABLE)
-        message(WARNING "BOLT_BUILD_VULKAN is ON but glslc was not found -- BLLM-47 shaders will not be embedded")
+    # G2CHK-1309: glslangValidator is the fallback compiler (Homebrew and most
+    # Linux distros ship it without glslc).
+    find_program(Vulkan_GLSLANG_VALIDATOR_EXECUTABLE glslangValidator
+                 HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
+    if(NOT Vulkan_GLSLC_EXECUTABLE AND NOT Vulkan_GLSLANG_VALIDATOR_EXECUTABLE)
+        message(WARNING "BOLT_BUILD_VULKAN is ON but neither glslc nor glslangValidator was found -- BLLM-47 shaders will not be embedded")
     else()
+        set(BOLT_VULKAN_SHADERS_FOUND ON)
         set(_bolt_vulkan_shader_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/bolt/vulkan_shaders")
         file(MAKE_DIRECTORY "${_bolt_vulkan_shader_gen_dir}")
+        # bolt_vulkan_embed_shader(<out-list-var> <src.comp> <name> <target-env>)
+        # Adds a build step compiling <src.comp> into
+        # generated/bolt/vulkan_shaders/<name>.h (array k<name>_spv).
+        function(bolt_vulkan_embed_shader out_var src name target_env)
+            set(_out "${_bolt_vulkan_shader_gen_dir}/${name}.h")
+            add_custom_command(
+                OUTPUT "${_out}"
+                COMMAND ${CMAKE_COMMAND}
+                        "-DGLSLC=${Vulkan_GLSLC_EXECUTABLE}"
+                        "-DGLSLANG=${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE}"
+                        -DTARGET_ENV=${target_env}
+                        -DSRC=${src}
+                        -DOUT=${_out}
+                        -DVAR_NAME=k${name}_spv
+                        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CompileShaderToHeader.cmake"
+                DEPENDS "${src}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CompileShaderToHeader.cmake"
+                COMMENT "Compiling ${name}.comp -> embedded SPIR-V header"
+                VERBATIM
+            )
+            set(${out_var} ${${out_var}} "${_out}" PARENT_SCOPE)
+        endfunction()
         set(_bolt_vulkan_shader_names matmul_dequant_f32 matmul_dequant_int8 matmul_dequant_int4 matmul_dequant_int2
                                        matmul_dequant_int8act_int8 matmul_dequant_int8act_int4
                                        matmul_dequant_int8act_int8_batched matmul_dequant_int8act_int4_batched
@@ -585,27 +611,86 @@ if(BOLT_BUILD_VULKAN)
                                        attention)    # BLLM-178 flash-style decode attention
         set(_bolt_vulkan_shader_headers "")
         foreach(_shader_name ${_bolt_vulkan_shader_names})
-            set(_src "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${_shader_name}.comp")
-            set(_out "${_bolt_vulkan_shader_gen_dir}/${_shader_name}.h")
-            add_custom_command(
-                OUTPUT "${_out}"
-                COMMAND ${CMAKE_COMMAND}
-                        -DGLSLC=${Vulkan_GLSLC_EXECUTABLE}
-                        -DSRC=${_src}
-                        -DOUT=${_out}
-                        -DVAR_NAME=k${_shader_name}_spv
-                        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CompileShaderToHeader.cmake"
-                DEPENDS "${_src}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CompileShaderToHeader.cmake"
-                COMMENT "Compiling ${_shader_name}.comp -> embedded SPIR-V header"
-                VERBATIM
-            )
-            list(APPEND _bolt_vulkan_shader_headers "${_out}")
+            bolt_vulkan_embed_shader(_bolt_vulkan_shader_headers
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${_shader_name}.comp" ${_shader_name} vulkan1.2)
         endforeach()
         add_custom_target(bolt_vulkan_shaders DEPENDS ${_bolt_vulkan_shader_headers})
         add_dependencies(bolt_vulkan bolt_vulkan_shaders)
         target_include_directories(bolt_vulkan PUBLIC
             $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>)
     endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# bolt::device -- the bolt::compute device layer (MAXX-106): Buf / Stream /
+# op table per Device, with a CPU backend always and optional Metal and
+# Vulkan backends (include/bolt/compute/device.h). Compiled (not header-only)
+# because the GPU backends need Objective-C++ / the Vulkan loader; the CPU
+# kernels themselves are inline in compute/cpu_backend.h.
+#
+# BOLT_BUILD_METAL (Apple only) puts the Metal backend into bolt::device and
+# defines BOLT_WITH_METAL=1. Its MSL kernels are embedded as a source string
+# and compiled at device_open with MTLMathModeSafe. Default ON only when bolt
+# is the top-level project on Apple, the same rule as BOLT_BUILD_VULKAN.
+# The Vulkan backend comes in with BOLT_BUILD_VULKAN (and a shader compiler)
+# and defines BOLT_WITH_VULKAN=1. Neither is ever required.
+# ---------------------------------------------------------------------------
+option(BOLT_BUILD_DEVICE "Build bolt::device, the bolt::compute device layer" ${BOLT_IS_TOPLEVEL})
+if(APPLE AND BOLT_IS_TOPLEVEL)
+    set(BOLT_METAL_DEFAULT ON)
+else()
+    set(BOLT_METAL_DEFAULT OFF)
+endif()
+option(BOLT_BUILD_METAL "Build the Metal backend of bolt::device (Apple only)" ${BOLT_METAL_DEFAULT})
+if(BOLT_BUILD_METAL AND NOT APPLE)
+    message(WARNING "BOLT_BUILD_METAL needs Apple Metal; ignored on this platform")
+    set(BOLT_BUILD_METAL OFF)
+endif()
+
+if(BOLT_BUILD_DEVICE)
+    add_library(bolt_device STATIC
+        src/compute/device/device.cpp
+        src/compute/device/ops.cpp
+        src/compute/device/cpu_backend.cpp)
+    add_library(bolt::device ALIAS bolt_device)
+    target_link_libraries(bolt_device PUBLIC bolt::core)
+    target_include_directories(bolt_device PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>)
+    set(_bolt_with_metal 0)
+    set(_bolt_with_vulkan 0)
+
+    if(BOLT_BUILD_METAL)
+        enable_language(OBJCXX)
+        set(_bolt_msl_src "${CMAKE_CURRENT_SOURCE_DIR}/src/compute/metal/device_basic.metal")
+        set(_bolt_msl_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/metal")
+        file(READ "${_bolt_msl_src}" _bolt_msl_text)
+        file(CONFIGURE OUTPUT "${_bolt_msl_dir}/bolt/metal_kernels/device_basic_msl.h"
+             CONTENT "// Generated from src/compute/metal/device_basic.metal; do not edit.\n#pragma once\nnamespace bolt::compute {\ninline constexpr const char kDeviceBasicMsl[] = R\"BOLTMSL(@_bolt_msl_text@)BOLTMSL\";\n}\n"
+             @ONLY)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_bolt_msl_src}")
+        target_sources(bolt_device PRIVATE src/compute/metal/bolt_metal.mm)
+        set_source_files_properties(src/compute/metal/bolt_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        target_include_directories(bolt_device PRIVATE $<BUILD_INTERFACE:${_bolt_msl_dir}>)
+        target_link_libraries(bolt_device PUBLIC "-framework Metal" "-framework Foundation")
+        set(_bolt_with_metal 1)
+    endif()
+
+    if(BOLT_BUILD_VULKAN AND BOLT_VULKAN_SHADERS_FOUND)
+        set(_bolt_device_vk_headers "")
+        bolt_vulkan_embed_shader(_bolt_device_vk_headers
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/device/device_basic.comp" device_basic vulkan1.0)
+        add_custom_target(bolt_device_vulkan_shaders DEPENDS ${_bolt_device_vk_headers})
+        add_dependencies(bolt_device bolt_device_vulkan_shaders)
+        target_sources(bolt_device PRIVATE src/compute/vulkan/bolt_vk_backend.cpp)
+        target_link_libraries(bolt_device PUBLIC bolt::vulkan)
+        set(_bolt_with_vulkan 1)
+    endif()
+
+    target_compile_definitions(bolt_device PUBLIC
+        BOLT_WITH_METAL=${_bolt_with_metal} BOLT_WITH_VULKAN=${_bolt_with_vulkan})
+    bolt_apply_hardening(bolt_device)
+    message(STATUS "bolt: device layer -- cpu=ON metal=${_bolt_with_metal} vulkan=${_bolt_with_vulkan}")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -1504,7 +1589,7 @@ install(DIRECTORY include/bolt
 set(_bolt_exportable
     bolt_core bolt_kernels bolt_join bolt_wire bolt_arrow bolt_interop bolt_thread bolt_datetime bolt_unicode bolt_obs bolt
     bolt_entropy bolt_ribbon bolt_net bolt_crypto bolt_lakehouse
-    bolt_io bolt_io_file bolt_file_read bolt_parse bolt_reactor bolt_vulkan bolt_ingest bolt_compute_idot
+    bolt_io bolt_io_file bolt_file_read bolt_parse bolt_reactor bolt_vulkan bolt_device bolt_ingest bolt_compute_idot
     bolt_ybolt)
 ## BLLM-99: bolt_rocm is an IMPORTED target (built via a direct clang++
 ## invocation, not enable_language(HIP) -- see that block's own comment) --

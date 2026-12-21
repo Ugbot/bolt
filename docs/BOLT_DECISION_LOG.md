@@ -375,3 +375,20 @@ change allocation behaviour.
 
 **Not done:** a wake-up jitter bench (MM-4 optional); `WorkerThreadPool` (api/core) has no worker hooks yet.
 Contract: [THREAD_REALTIME.md](THREAD_REALTIME.md).
+
+### Decision: Device::Metal is appended to bolt::Device; Metal is the Mac GPU path (MAXX-106, 2026-12-21)
+
+**Problem:** the bolt::compute device layer (`include/bolt/compute/device.h`) needs a device id for Apple GPUs.
+`bolt::Device` had CPU=0, Vulkan=1, CUDA=2, ROCm=3, and those values are stored in `Tensor::device` and tested
+for their numbers (`test_bolt_tensor`). On a Mac, Vulkan works only through MoltenVK.
+
+**Decision:** append `Metal = 4`; no existing value moves. Metal is the native Mac GPU path, written in
+Objective-C++ against the system Metal framework (no metal-cpp, so Decision-7 holds), kernels compiled at open
+with `MTLMathModeSafe`. MoltenVK is used only to run Bolt's Vulkan code and tests on a Mac; Vulkan's real targets
+are Linux and Windows GPUs. This follows Venus decision 160 (Metal native, no MoltenVK features). The old
+`bolt_compute.h` GEMV table gains no Metal slot: `table_for(Device::Metal)` reaches the hard-failing
+`device_not_implemented` like any other unimplemented slot; Metal work goes through the device layer.
+
+**Consequence:** any `switch` over `bolt::Device` outside Bolt needs a `Metal` case (none existed in Gestalt2,
+marbledb, chukonu or boltapi at the time of this change). Research note:
+`docs/research/2026-12-21-compute-device-layer.md`.

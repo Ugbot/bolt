@@ -1332,6 +1332,18 @@ if(BOLT_BUILD_PARSE)
     add_test(NAME test_bolt_parse_jinja_eval COMMAND test_bolt_parse_jinja_eval)
 endif()
 
+# MAXX-106: the bolt::compute device layer, parametrised over every compiled
+# backend (CPU always, Metal with BOLT_BUILD_METAL, Vulkan with
+# BOLT_BUILD_VULKAN) against the CPU backend. A compiled backend with no
+# device on the machine skips its cases.
+if(TARGET bolt_device)
+    add_executable(test_compute_device test_compute_device.cpp)
+    target_link_libraries(test_compute_device PRIVATE bolt::bolt bolt::device GTest::gtest GTest::gtest_main)
+    bolt_apply_hardening(test_compute_device)
+    add_test(NAME test_compute_device COMMAND test_compute_device)
+    set_tests_properties(test_compute_device PROPERTIES TIMEOUT 300)
+endif()
+
 # Vulkan device/queue/memory scaffolding — BLLM-46. Runs against whatever
 # real Vulkan device this machine has; self-skips (GTEST_SKIP, not a
 # failure) if bolt::vulkan::available() is false.

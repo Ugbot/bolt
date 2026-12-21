@@ -1,27 +1,51 @@
 # CompileShaderToHeader.cmake -- compiles a GLSL compute shader to SPIR-V
-# via glslc and wraps the words as an embedded C++ header (no runtime
+# via glslc (or glslangValidator) and wraps the words as an embedded C++ header (no runtime
 # filesystem access needed to load a shader -- see bolt_vulkan.h's BLLM-47
 # banner). Invoked as a custom command at build time, once per shader.
 #
 # Required variables (passed via -D on the `cmake -P` invocation):
-#   GLSLC     -- path to glslc
+#   GLSLC     -- path to glslc, or
+#   GLSLANG   -- path to glslangValidator (used when GLSLC is empty)
+#   TARGET_ENV -- optional, default vulkan1.2
 #   SRC       -- input .comp file
 #   OUT       -- output .h file
 #   VAR_NAME  -- C++ identifier for the generated uint32_t array
 
-# --target-env=vulkan1.2: enables Vulkan 1.1+ features -- notably the
-# GL_KHR_shader_subgroup_* ops (subgroupAdd) the matvec/rmsnorm reduction
+# --target-env=vulkan1.2 (the default): enables Vulkan 1.1+ features -- notably
+# the GL_KHR_shader_subgroup_* ops (subgroupAdd) the matvec/rmsnorm reduction
 # shaders use (BLLM-160/176). glslc defaults to vulkan1.0, which rejects them.
+# A caller may pass -DTARGET_ENV=vulkan1.0 for a shader that needs nothing
+# newer (the bolt::device kernels, MAXX-106).
+#
+# Compiler: glslc when GLSLC is set, else glslangValidator (GLSLANG). Both
+# are Khronos tools that ship with the Vulkan SDK; Homebrew and most Linux
+# distros package glslangValidator alone, which left BOLT_BUILD_VULKAN with
+# no shaders on those boxes (G2CHK-1309). glslc -mfmt=c writes a braced
+# word list; glslangValidator -x writes the same words without the braces.
+if(NOT TARGET_ENV)
+    set(TARGET_ENV vulkan1.2)
+endif()
+if(GLSLC)
+    set(_cmd "${GLSLC}" -fshader-stage=compute --target-env=${TARGET_ENV} -mfmt=c "${SRC}" -o "${OUT}.tmp")
+elseif(GLSLANG)
+    set(_cmd "${GLSLANG}" -V -S comp --target-env ${TARGET_ENV} -x "${SRC}" -o "${OUT}.tmp")
+else()
+    message(FATAL_ERROR "CompileShaderToHeader: set GLSLC or GLSLANG")
+endif()
 execute_process(
-    COMMAND "${GLSLC}" -fshader-stage=compute --target-env=vulkan1.2 -mfmt=c "${SRC}" -o "${OUT}.tmp"
+    COMMAND ${_cmd}
     RESULT_VARIABLE _glslc_result
+    OUTPUT_VARIABLE _glslc_output
     ERROR_VARIABLE _glslc_error
 )
 if(NOT _glslc_result EQUAL 0)
-    message(FATAL_ERROR "glslc failed compiling ${SRC}:\n${_glslc_error}")
+    message(FATAL_ERROR "shader compile failed for ${SRC}:\n${_glslc_output}${_glslc_error}")
 endif()
 
 file(READ "${OUT}.tmp" _spirv_body)
+if(NOT GLSLC)
+    set(_spirv_body "{\n${_spirv_body}\n}")
+endif()
 file(REMOVE "${OUT}.tmp")
 
 file(WRITE "${OUT}"
