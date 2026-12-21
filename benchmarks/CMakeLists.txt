@@ -63,6 +63,12 @@ target_link_libraries(bench_dsp_stretch PRIVATE bolt::kernels)
 bolt_apply_hardening(bench_dsp_stretch)
 bolt_apply_bench_tuning(bench_dsp_stretch)
 
+# MAXX-104: bolt::nn GEMM GFLOP/s by shape at 1, 2, 4 .. N workers.
+add_executable(bench_nn_gemm bench_nn_gemm.cpp)
+target_link_libraries(bench_nn_gemm PRIVATE bolt::nn)
+bolt_apply_hardening(bench_nn_gemm)
+bolt_apply_bench_tuning(bench_nn_gemm)
+
 add_executable(stretch_render stretch_render.cpp)
 target_link_libraries(stretch_render PRIVATE bolt::kernels)
 bolt_apply_hardening(stretch_render)

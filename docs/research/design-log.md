@@ -2638,3 +2638,21 @@ core. Worse: pre-echo reaches -24 dB at strong PV compression (time * pitch ~0.4
 speed-up); formants move with pitch shifts. What would flip it: a listening test where dense mixes at
 DJ ratios sound phasey next to a reference engine; next steps then are adaptive frame size and a
 per-bin transient/tonal split. Numbers in `docs/research/2026-12-18-time-stretch.md`.
+
+## 2026-12-21 / bolt::nn CPU kernels: packed 8x12 GEMM, slot-striped determinism (MAXX-104, MAXX-105)
+
+`include/bolt/nn/` (music-maxxing D1/D3; stems plan `docs/research/2026-12-21-stems-pure-cpp.md` there).
+Chosen: one GEMM that packs A into 8-row and B into 12-column k-major panels (f16 widened to f32 while
+packing, transposes resolved while packing) and runs an 8x12 micro-kernel over MC 128 x NC 192 tiles in
+KC 256 slices; NEON on AArch64, the same loop in scalar C++ elsewhere. Conv is im2col/col2im around it;
+attention scores 64 query rows per task against packed K^T and multiplies by packed V. Work is a
+shape-only task list striped over slots, each output written by one task: bit-identical results for any
+worker count, no atomics. Alternatives: a no-pack direct kernel (one kernel per transpose/dtype, worse
+cache use for large k); dynamic work claiming (better balance on mixed P/E cores; kept out so every
+kernel, including the reductions, has one fixed owner per output); Accelerate/BLAS (an external
+dependency, Decision-7); a vendored ggml (another library's conventions on our hot path).
+
+Why: ~100 GFLOP/s per P-core (~70% of NEON peak) and 0.6-0.9 TFLOP/s on the M5 Max, deterministic per
+build, MSVC/x86 portable. What would flip it: a workload where slot striping leaves E-cores as the tail
+(measure per-core-class weights before adding claims), or an SME path on M4+ proving worth a separate
+opt-in. Numbers in `docs/research/2026-12-21-nn-cpu-kernels.md`.
