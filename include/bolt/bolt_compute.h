@@ -145,6 +145,7 @@ struct SampleParams {
     const char* device_name = (device == Device::Vulkan) ? "Vulkan"
                             : (device == Device::CUDA)   ? "CUDA"
                             : (device == Device::ROCm)   ? "ROCm"
+                            : (device == Device::Metal)  ? "Metal"
                                                           : "<unrecognized>";
     std::fprintf(stderr,
                  "bolt::compute: '%s' has no implementation for Device::%s "
@@ -658,6 +659,9 @@ inline const ComputeTable& table_for(Device device) noexcept {
         case Device::Vulkan: return vulkan_table;
         case Device::CUDA:   return cuda_table;
         case Device::ROCm:   return rocm_table;
+        // MAXX-106: Metal has no GEMV table here; it is served by the
+        // bolt::compute device layer (compute/device.h) only.
+        case Device::Metal:  break;
     }
     device_not_implemented("table_for", device);  // unrecognized enum value.
 }

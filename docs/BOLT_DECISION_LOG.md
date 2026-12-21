@@ -375,3 +375,36 @@ change allocation behaviour.
 
 **Not done:** a wake-up jitter bench (MM-4 optional); `WorkerThreadPool` (api/core) has no worker hooks yet.
 Contract: [THREAD_REALTIME.md](THREAD_REALTIME.md).
+
+### Decision: Device::Metal is appended to bolt::Device; Metal is the Mac GPU path (MAXX-106, 2026-12-21)
+
+**Problem:** the bolt::compute device layer (`include/bolt/compute/device.h`) needs a device id for Apple GPUs.
+`bolt::Device` had CPU=0, Vulkan=1, CUDA=2, ROCm=3, and those values are stored in `Tensor::device` and tested
+for their numbers (`test_bolt_tensor`). On a Mac, Vulkan works only through MoltenVK.
+
+**Decision:** append `Metal = 4`; no existing value moves. Metal is the native Mac GPU path, written in
+Objective-C++ against the system Metal framework (no metal-cpp, so Decision-7 holds), kernels compiled at open
+with `MTLMathModeSafe`. MoltenVK is used only to run Bolt's Vulkan code and tests on a Mac; Vulkan's real targets
+are Linux and Windows GPUs. This follows Venus decision 160 (Metal native, no MoltenVK features). The old
+`bolt_compute.h` GEMV table gains no Metal slot: `table_for(Device::Metal)` reaches the hard-failing
+`device_not_implemented` like any other unimplemented slot; Metal work goes through the device layer.
+
+**Consequence:** any `switch` over `bolt::Device` outside Bolt needs a `Metal` case (none existed in Gestalt2,
+marbledb, chukonu or boltapi at the time of this change). Research note:
+`docs/research/2026-12-21-compute-device-layer.md`.
+
+**Trade-off (the design-log record for the device layer):** `include/bolt/compute/device.h`, target `bolt::device` (music-maxxing D1, stems plan
+`docs/research/2026-12-21-stems-pure-cpp.md`). Chosen: POD `DeviceCtx` with a `DeviceOps` function-pointer table
+filled once at `device_open`, `Buf` handles, bounded `Stream`s of recorded ops submitted as one command buffer
+(Metal) / one command buffer + fence (Vulkan) / in order on the Scheduler (CPU). Buffers bound whole, offsets in
+push constants. The CPU backend is the default and always present; Metal (`BOLT_BUILD_METAL`, Apple) and Vulkan
+(`BOLT_BUILD_VULKAN`) are compile-time options and are probed at run time. Alternatives: a virtual `Backend`
+interface (banned: no virtuals); per-op immediate dispatch like `bolt::vulkan::Context::matmul_dequant`
+(one `vkQueueWaitIdle` per op, which is what a 200-op model forward cannot afford); MoltenVK as the Mac GPU path
+(rejected, Venus decision 160: Metal is native, MoltenVK is for testing the Vulkan code on a Mac); metal-cpp
+(an external dependency; Decision-7).
+
+Why: the same stream records on every device, the result is the same bits per device and build at any worker
+count, and absent hardware is a clean `Unavailable`, never a silent fallback. What would flip it: a workload that
+needs concurrent streams on one device or GPU-side scheduling (Metal indirect command buffers); the table shape
+would hold, the stream would grow a queue/event model. Notes in `docs/research/2026-12-21-compute-device-layer.md`.

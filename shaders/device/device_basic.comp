@@ -1,0 +1,50 @@
+#version 450
+// device_basic.comp — the bolt::compute device layer's elementwise kernels
+// for Vulkan (MAXX-106): fill, axpy, add, mul, picked by push constant
+// `op` (one pipeline, one descriptor layout).
+//
+// Buffers are bound whole; element offsets come in push constants, so
+// minStorageBufferOffsetAlignment never applies. Each invocation walks the
+// range grid-stride (stride = workgroups * workgroup width), so the result never
+// depends on the group count. No subgroup operations: nothing depends on
+// the driver's subgroup size. `precise` keeps the compiler from
+// re-associating or splitting the arithmetic; add and mul are correctly
+// rounded in Vulkan, fma may round once or twice (the spec allows both).
+//
+// Compiled for vulkan1.0 (SPIR-V 1.0) by CompileShaderToHeader.cmake.
+
+// Workgroup width is specialization constant 0: 256, or the device's
+// maxComputeWorkGroupSize[0] if that is smaller (Vulkan only promises 128).
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer Buf0 { float b0[]; };
+layout(std430, set = 0, binding = 1) buffer Buf1 { float b1[]; };
+layout(std430, set = 0, binding = 2) buffer Buf2 { float b2[]; };
+
+layout(push_constant) uniform Params {
+    uint op;    // 1 fill, 2 axpy, 3 add, 4 mul (== bolt::compute::OpKind)
+    uint n;
+    uint off0;
+    uint off1;
+    uint off2;
+    float a;
+} p;
+
+void main() {
+    const uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint i = gl_GlobalInvocationID.x; i < p.n; i += stride) {
+        if (p.op == 1u) {
+            b0[p.off0 + i] = p.a;
+        } else if (p.op == 2u) {
+            const uint yi = p.off1 + i;
+            precise float r = fma(p.a, b0[p.off0 + i], b1[yi]);
+            b1[yi] = r;
+        } else if (p.op == 3u) {
+            precise float r = b0[p.off0 + i] + b1[p.off1 + i];
+            b2[p.off2 + i] = r;
+        } else if (p.op == 4u) {
+            precise float r = b0[p.off0 + i] * b1[p.off1 + i];
+            b2[p.off2 + i] = r;
+        }
+    }
+}
