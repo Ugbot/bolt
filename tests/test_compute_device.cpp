@@ -4,8 +4,9 @@
 // BOLT_WITH_VULKAN) runs the same streams and is compared with the CPU
 // backend. fill / add / mul must match bit for bit everywhere (they are
 // exactly rounded); axpy must match bit for bit on CPU and Metal (fma rounds
-// once) and within 1 ulp on Vulkan (its spec lets fma round twice). A
-// backend that is compiled but has no device on this machine is skipped.
+// once) and within 1 ulp on Vulkan (its spec lets fma round twice). Only
+// compiled backends are instantiated; one that is compiled but has no device
+// on this machine is skipped.
 // All data is seeded and in the normal float range (GPUs may flush
 // denormals).
 
@@ -339,8 +340,20 @@ TEST_P(DeviceBackend, CapsAreFilled) {
     EXPECT_FALSE(device_supports(&b.ctx, OpKind::None));
 }
 
-INSTANTIATE_TEST_SUITE_P(Backends, DeviceBackend,
-                         ::testing::Values(Device::CPU, Device::Metal, Device::Vulkan),
+// Only compiled backends are instantiated, so a build without Metal or
+// Vulkan has no skipped cases (the land gate counts a partial skip as not
+// passing). A compiled backend with no device at run time still skips.
+const Device kCompiledBackends[] = {
+    Device::CPU,
+#if BOLT_WITH_METAL
+    Device::Metal,
+#endif
+#if BOLT_WITH_VULKAN
+    Device::Vulkan,
+#endif
+};
+
+INSTANTIATE_TEST_SUITE_P(Backends, DeviceBackend, ::testing::ValuesIn(kCompiledBackends),
                          [](const ::testing::TestParamInfo<Device>& info) { return name_of(info.param); });
 
 // CPU on the Scheduler: the same bits at 1, 2 and 4 workers as inline.
