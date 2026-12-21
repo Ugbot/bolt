@@ -671,6 +671,13 @@ if(BOLT_BUILD_DEVICE)
 
     if(BOLT_BUILD_METAL)
         enable_language(OBJCXX)
+        # The .mm compiles with exactly the C++ flags of each configuration,
+        # so a build that keeps asserts live in Release (the Gestalt land
+        # gate, G2CHK-1313) keeps them live here too; CMake's OBJCXX
+        # defaults would add -DNDEBUG on their own.
+        foreach(_cfg IN ITEMS DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+            set(CMAKE_OBJCXX_FLAGS_${_cfg} "${CMAKE_CXX_FLAGS_${_cfg}}")
+        endforeach()
         set(_bolt_msl_src "${CMAKE_CURRENT_SOURCE_DIR}/src/compute/metal/device_basic.metal")
         set(_bolt_msl_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/metal")
         file(READ "${_bolt_msl_src}" _bolt_msl_text)
