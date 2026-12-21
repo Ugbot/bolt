@@ -7,7 +7,8 @@
 // and MSVC, and give the same bits for the same build on every platform:
 //
 //   exp_f32   Cephes expf range reduction + degree-6 polynomial;
-//             max rel err ~2e-7 on [-87.3, 88.3]; 0 below, +inf above.
+//             max rel err ~2e-7 on [-87.3, 88.3]; 0 below, +inf above,
+//             NaN in gives NaN out (so do tanh, sigmoid and softmax).
 //   erf_f32   rational minimax x*P(x^2)/Q(x^2) on [-4, 4] (the XLA/Eigen
 //             float erf); abs err < 1e-7 (|erf| = 1 to float beyond 4).
 //   tanh_f32  Cephes tanhf: odd polynomial for |x| < 0.625, else via exp.
@@ -31,7 +32,10 @@ namespace nn {
 
 BOLT_FORCE_INLINE float exp_f32(float x) noexcept {
     const float hi = 88.3762626647949f, lo = -87.3365447505531f;
-    const float xc = x > hi ? hi : (x < lo ? lo : x);
+    // NaN fails both compares, so it is clamped to lo: n stays in int range
+    // (a float -> int cast of NaN is UB, and the optimiser exploits it) and
+    // the final select hands the NaN back.
+    const float xc = x > hi ? hi : (x >= lo ? x : lo);
     const float n = std::floor(xc * 1.44269504088896341f + 0.5f);
     float r = xc - n * 0.693359375f;
     r = r - n * -2.12194440e-4f;
@@ -46,7 +50,7 @@ BOLT_FORCE_INLINE float exp_f32(float x) noexcept {
     float scale = 0.0f;
     std::memcpy(&scale, &e, sizeof(scale));
     const float y = p * scale;
-    return x > hi ? INFINITY : (x < lo ? 0.0f : y);
+    return x > hi ? INFINITY : (x >= lo ? y : (x < lo ? 0.0f : x));
 }
 
 BOLT_FORCE_INLINE float erf_f32(float x) noexcept {
