@@ -481,6 +481,18 @@ target_link_libraries(test_bolt_dsp_stretch
 bolt_apply_hardening(test_bolt_dsp_stretch)
 add_test(NAME test_bolt_dsp_stretch COMMAND test_bolt_dsp_stretch)
 
+# MAXX-103/104/105: bolt::nn CPU kernels (GEMM, conv, norms, activations,
+# softmax, attention, positional embeddings) and the STFT (kernels/dsp/stft.h).
+# Every test checks against a double-precision reference computed in the test,
+# so no fixtures are needed.
+foreach(_nn_test IN ITEMS test_nn_gemm test_nn_conv test_nn_norm test_nn_activation
+                          test_nn_attention test_bolt_stft)
+    add_executable(${_nn_test} ${_nn_test}.cpp)
+    target_link_libraries(${_nn_test} PRIVATE bolt::nn GTest::gtest GTest::gtest_main)
+    bolt_apply_hardening(${_nn_test})
+    add_test(NAME ${_nn_test} COMMAND ${_nn_test})
+endforeach()
+
 add_executable(test_bolt_fintech_phase4b test_bolt_fintech_phase4b.cpp)
 
 target_link_libraries(test_bolt_fintech_phase4b
