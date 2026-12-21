@@ -493,6 +493,27 @@ foreach(_nn_test IN ITEMS test_nn_gemm test_nn_conv test_nn_norm test_nn_activat
     add_test(NAME ${_nn_test} COMMAND ${_nn_test})
 endforeach()
 
+# NaN through exp_f32 / tanh / sigmoid / softmax. A float -> int cast of NaN
+# is UB; where the compiler can trap on it without a sanitiser runtime, this
+# target is built with that check so a regression aborts in every build type.
+add_executable(test_nn_activation_nan test_nn_activation_nan.cpp)
+target_link_libraries(test_nn_activation_nan PRIVATE bolt::nn GTest::gtest GTest::gtest_main)
+bolt_apply_hardening(test_nn_activation_nan)
+if(NOT MSVC)
+    include(CheckCXXSourceCompiles)
+    set(CMAKE_REQUIRED_FLAGS "-fsanitize=float-cast-overflow -fsanitize-trap=float-cast-overflow")
+    check_cxx_source_compiles("int main(int c, char**) { return static_cast<int>(c * 0.5f); }"
+                              BOLT_HAS_FLOAT_CAST_TRAP)
+    unset(CMAKE_REQUIRED_FLAGS)
+    if(BOLT_HAS_FLOAT_CAST_TRAP)
+        target_compile_options(test_nn_activation_nan PRIVATE
+            -fsanitize=float-cast-overflow -fsanitize-trap=float-cast-overflow)
+        target_link_options(test_nn_activation_nan PRIVATE
+            -fsanitize=float-cast-overflow -fsanitize-trap=float-cast-overflow)
+    endif()
+endif()
+add_test(NAME test_nn_activation_nan COMMAND test_nn_activation_nan)
+
 add_executable(test_bolt_fintech_phase4b test_bolt_fintech_phase4b.cpp)
 
 target_link_libraries(test_bolt_fintech_phase4b
