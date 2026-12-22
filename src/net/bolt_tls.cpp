@@ -39,6 +39,7 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 
 #include <chrono>
 
@@ -310,6 +311,28 @@ static bool load_key_pem(SSL_CTX* ctx, const char* pem, std::uint32_t len) noexc
     return ok;
 }
 
+// A statically linked OpenSSL looks where IT was built to look (OPENSSLDIR), not
+// where the running distribution keeps its roots. RHEL-family and SUSE systems
+// ship one bundle and no hashed directory, so /etc/ssl finds nothing there.
+// Debian's /etc/ssl/certs is hashed and Alpine and macOS have /etc/ssl/cert.pem.
+static constexpr const char* k_system_ca_bundles[] = {
+    "/etc/pki/tls/certs/ca-bundle.crt",  // RHEL, Alma, Rocky, Fedora, Amazon Linux
+    "/etc/ssl/ca-bundle.pem",            // SUSE
+};
+
+// Adds the distribution's bundle unless the user named a store or OpenSSL's own default file exists.
+static void add_system_ca_bundle(SSL_CTX* ctx) noexcept {
+    assert(ctx != nullptr);
+    if (std::getenv(X509_get_default_cert_file_env()) != nullptr ||
+        std::getenv(X509_get_default_cert_dir_env()) != nullptr) return;
+    if (std::FILE* f = std::fopen(X509_get_default_cert_file(), "rb")) { std::fclose(f); return; }
+    for (const char* bundle : k_system_ca_bundles) {
+        if (SSL_CTX_load_verify_locations(ctx, bundle, nullptr) == 1) break;
+    }
+    ERR_clear_error();  // an absent bundle is not an error: verification then names the missing root
+    assert(ERR_peek_error() == 0);
+}
+
 static bool configure_trust(SSL_CTX* ctx, const TlsConfig* cfg, char* err) noexcept {
     assert(ctx != nullptr && cfg != nullptr && err != nullptr);
     char why[128];
@@ -336,6 +359,7 @@ static bool configure_trust(SSL_CTX* ctx, const TlsConfig* cfg, char* err) noexc
         set_error(err, "cannot load the system trust store: %s", why);
         return false;
     }
+    add_system_ca_bundle(ctx);
     return true;
 }
 
