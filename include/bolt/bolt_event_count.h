@@ -44,7 +44,7 @@ using ParkWord = int32_t;
 struct EventCount {
     using Key = ParkWord;
 
-    EventCount() noexcept : epoch_(0), sleepers_(0) {}
+    constexpr EventCount() noexcept : epoch_(0), sleepers_(0) {}
     EventCount(const EventCount&)            = delete;
     EventCount& operator=(const EventCount&) = delete;
 
