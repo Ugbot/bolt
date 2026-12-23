@@ -4,8 +4,8 @@
 // AArch64) and Apple vDSP (when built with -DBOLT_DSP_WITH_VDSP=ON), complex
 // and real-input, sizes 256..8192. Plus biquad and SVF throughput in
 // samples/s (one channel, 512-sample blocks), the LR4 crossover, and the
-// vocal kernels (pYIN, TD-PSOLA, cepstral envelope; MAXX-63) in ns per sample
-// or per frame. Best-of-N timing, 1 thread.
+// vocal kernels (pYIN, TD-PSOLA, cepstral envelope; MAXX-63) and fingerprint
+// kernels (peaks, pair and quad hashes, scalar and default ISA; MAXX-81). Best-of-N timing, 1 thread.
 //
 // Usage: bench_dsp [reps]   (default 7 timed repeats per row)
 
@@ -15,8 +15,11 @@
 #include "bolt/kernels/dsp/crossover.h"
 #include "bolt/kernels/dsp/fft.h"
 #include "bolt/kernels/dsp/fft_vdsp.h"
+#include "bolt/kernels/dsp/pair_hash.h"
+#include "bolt/kernels/dsp/peaks2d.h"
 #include "bolt/kernels/dsp/psola.h"
 #include "bolt/kernels/dsp/pyin.h"
+#include "bolt/kernels/dsp/quad_hash.h"
 #include "bolt/kernels/dsp/svf.h"
 
 #include <chrono>
@@ -218,6 +221,56 @@ void bench_voice() {
     std::printf("cepstral    %7.2f us/envelope, n_fft 2048, %u refinements\n", ce / 1e3, it);
 }
 
+// 16 kHz, 1024-point frames, hop 128: the front end music-maxxing specifies.
+template <class Isa>
+void bench_fingerprint() {
+    std::vector<float> x(16000u * 4u);
+    fill(x, 7);
+    bolt::Arena arena;
+    Peaks2dPlan* p = make_peaks2d_plan(&arena, Peaks2dConfig{});
+    const uint32_t frames = static_cast<uint32_t>((x.size() - 1024u) / 128u) + 1u;
+    std::vector<uint32_t> t, f;
+    std::vector<float> tf, ff;
+    Peak2d out[kPeaksMaxPerFrame];
+    for (uint32_t i = 0; i < 20u * frames; ++i) {  // 80 s of peaks for the hash rows
+        const uint32_t c = peaks2d_push_frame<Isa>(p, x.data() + (i % frames) * 128u, out);
+        for (uint32_t k = 0; k < c; ++k) {
+            t.push_back(out[k].frame);
+            f.push_back(out[k].bin);
+            tf.push_back(static_cast<float>(out[k].frame));
+            ff.push_back(static_cast<float>(out[k].bin) + out[k].d_bin);
+        }
+    }
+    uint32_t at = 0u;
+    const double pf = time_ns(4000u, [&] {
+        const uint32_t c = peaks2d_push_frame<Isa>(p, x.data() + at * 128u, out);
+        at = at + 1u < frames ? at + 1u : 0u;
+        do_not_optimize(c);
+    });
+    at = 0u;
+    const double ps = time_ns(4000u, [&] {
+        const uint32_t c = peaks2d_push_spectrum<Isa>(p, p->re, p->im, out);
+        do_not_optimize(c);
+    });
+    const uint32_t n = static_cast<uint32_t>(t.size());
+    const PairHashConfig pc;
+    const QuadHashConfig qc;
+    std::vector<PairHash> ph(n * pc.fan_out);
+    std::vector<QuadHash> qh(n * qc.per_root);
+    uint32_t np = 0u, nq = 0u;
+    const double pt = time_ns(50u, [&] {
+        np = pair_hash_emit<Isa>(t.data(), f.data(), n, 0u, n, pc, ph.data(), n * pc.fan_out);
+        do_not_optimize(np);
+    });
+    const double qt = time_ns(50u, [&] {
+        nq = quad_hash_emit<Isa>(tf.data(), ff.data(), n, 0u, n, qc, qh.data(), n * qc.per_root);
+        do_not_optimize(nq);
+    });
+    std::printf("fingerprint %-6s  peaks2d %6.2f us/frame (%5.2f without the FFT)  pair %6.1f ns/peak"
+                "  quad %7.1f ns/peak  (%u peaks, %u pairs, %u quads)\n",
+                Isa::kName, pf / 1e3, ps / 1e3, pt / n, qt / n, n, np, nq);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -234,5 +287,9 @@ int main(int argc, char** argv) {
     bench_filters();
     bench_crossover();
     bench_voice();
+    bench_fingerprint<IsaScalar>();
+#if BOLT_DSP_HAS_NEON
+    bench_fingerprint<IsaNeon>();
+#endif
     return 0;
 }

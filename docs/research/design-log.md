@@ -2673,3 +2673,18 @@ opt-in. Numbers in `docs/research/2026-12-21-nn-cpu-kernels.md`.
   harmonics) and not LPC (pulled onto single harmonics at high f0).
 - Crossover: LR4 from two SVF sections per side, not biquads, so the cutoff can move while it runs. It costs
   an allpass on every band that skips a split. A linear-phase FIR would avoid that at the price of latency.
+
+## 2026-12-23 / Fingerprint kernels: peaks2d, pair_hash, quad_hash (MAXX-81)
+
+`include/bolt/kernels/dsp/{peaks2d,pair_hash,quad_hash}.h`; numbers in
+`docs/research/2026-12-23-dsp-blocks-and-vocal-kernels.md`.
+
+- Max filter: frequency by window doubling (log2 passes, vectorises), time by a direct max over the 2T + 1
+  kept rows. A two-stack or van Herk filter would be O(1) in T; worth it only past T of about 16.
+- Threshold: band mean plus a margin steered to a target peak rate. A fixed margin gives a density that
+  follows the material; keeping the N strongest per second needs a buffer and adds latency.
+- `quad_hash` defaults to the scalar path even on AArch64, the first kernel here to do so: a box test runs
+  over a handful of candidates, and the hand-written NEON was 5-20% slower. A much larger candidate cap
+  (`kQuadMaxCandidates`, 64) could flip it.
+- The quad hash is four floats for a range search, not a quantised key: a quantised key loses the quads that
+  sit on a cell edge unless every query probes the neighbouring cells.

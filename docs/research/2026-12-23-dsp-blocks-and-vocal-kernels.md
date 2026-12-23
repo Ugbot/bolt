@@ -1,4 +1,4 @@
-# DSP blocks and vocal kernels (MAXX-63, MAXX-35)
+# DSP blocks, vocal kernels and fingerprint kernels (MAXX-63, MAXX-81, MAXX-35)
 
 Date: 2026-12-23. For music-maxxing (its decisions 0001 D3 and 0003 V2-15: DSP kernels live in
 `bolt/kernels/dsp`). The engineering KB was down (HTTP 502), so this builds on the repo's own records:
@@ -40,8 +40,41 @@ Speed, M5 Max, one thread, shared machine (load average about 35), `bench_dsp 9`
 - The true envelope overshot the first two harmonics by 7-8 dB: the spectrum mirrors at DC, so the smoother
   spans an empty gap of two harmonics there. A Hann or Hamming lifter did not fix it (5 dB) and lost detail
   elsewhere. Holding the first harmonic's level down to DC did (about 2 dB).
-- PSOLA marks have to be fractional. The YIN frame has to start 3/8 of a frame before the time it
-  describes, not half: the difference function only looks at `W + tau` samples.
+- Two choices made by reasoning, not by a comparison run: PSOLA marks are fractional (whole samples would
+  jitter a 480 Hz voice at 48 kHz by up to 1%), and the YIN frame starts 3/8 of a frame before the time it
+  describes, not half, because the difference function only looks at `W + tau` samples.
+
+## Fingerprint kernels (MAXX-81)
+
+`peaks2d.h`, `pair_hash.h`, `quad_hash.h`: the front end and the two hashes of music-maxxing
+`docs/research/2026-12-18-listen-and-reimagine.md` (section on identification: 16 kHz, 1024-point FFT, hop
+128, about 150 Hz to 5 kHz, 20-30 peaks per second, relative thresholds). Written from Wang (ISMIR 2003) and
+Sonnleitner and Widmer (DAFx 2014). That research note says the quad work may be patented and that nobody
+has checked; still true.
+
+Measured on synthetic signals by `tests/test_bolt_dsp_fingerprint.cpp`:
+
+- Peaks equal a brute-force neighbourhood search on rows full of ties, for time radius 1-11 and random
+  frequency radius. 181 of 183 tone bursts found at 25 peaks/s. The density settles at 0.199-0.200 per frame
+  for a target of 0.2, on white and on low-passed noise.
+- Pairs: an 8 s excerpt at half level with added noise gives 122 matching hashes, 120 of them on the right
+  offset.
+- Quads: with time and frequency scaled by (1.08, 1.00), (0.92, 1.06) and (1.30, 0.94), 100%, 99% and 93% of
+  the quads are in the reference with the right scale factors. This scales the peak positions, not audio, so
+  it says nothing about how well peaks survive a real tempo change.
+
+Speed, M5 Max, one thread, load average about 90-110, best of 25 over three runs, `bench_dsp 25`:
+
+| Kernel | scalar | NEON |
+|---|---|---|
+| peaks2d, per frame, with the FFT | 2.2-3.4 us | 1.8-2.5 us |
+| peaks2d, per frame, without it | 0.97-1.4 us | 0.86-1.1 us |
+| pair_hash, per peak | 12-17 ns | 10-14 ns |
+| quad_hash, per root, 32 quads each | 139-200 ns | 160-240 ns |
+
+The scalar columns are what clang makes of the scalar source, vectorised where it can. `quad_hash` therefore
+defaults to the scalar path everywhere: it won or tied at every density tried (2000 random peaks, 1-5 frames
+apart on average, 32 and 1500 quads per root). The NEON path stays selectable and gives the same bits.
 
 ## The SVF
 

@@ -117,5 +117,21 @@ inline constexpr uint32_t kPsolaMaxSamples = 1u << 30;
 // tolerance.
 inline constexpr uint32_t kCepstralMaxIterations = 64u;
 
+// ---- fingerprinting (peaks2d.h, pair_hash.h, quad_hash.h; MAXX-81) ------------
+
+// Neighbourhood of a spectral peak: frames each side, bins each side.
+inline constexpr uint32_t kPeaksMaxTimeRadius = 64u;
+inline constexpr uint32_t kPeaksMaxFreqRadius = 256u;
+inline constexpr uint32_t kPeaksMaxBands = 32u;
+// Peaks one frame may report; the strongest are kept.
+inline constexpr uint32_t kPeaksMaxPerFrame = 64u;
+// Pair hash fields: 10 bits per frequency, 12 bits of time difference.
+inline constexpr uint32_t kPairFreqBits = 10u;
+inline constexpr uint32_t kPairTimeBits = 12u;
+inline constexpr uint32_t kPairMaxFanOut = 64u;
+// Peaks considered per quad root (the earliest in its region).
+inline constexpr uint32_t kQuadMaxCandidates = 64u;
+inline constexpr uint32_t kQuadMaxPerRoot = 2048u;
+
 }  // namespace dsp
 }  // namespace bolt
