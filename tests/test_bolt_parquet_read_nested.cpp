@@ -592,6 +592,33 @@ TEST(NestedSource, MetadataOutputsPublishTogether) {
     EXPECT_EQ(tree.n_top, 713u);
 }
 
+// MAXX-36: the staged metadata (~720 KB) lives in the caller's arena, never on the stack. An arena
+// that cannot hold it refuses with Capacity and leaves both outputs alone.
+TEST(NestedSource, ArenaTooSmallForStagedMetadataIsCapacity) {
+    const auto buf = slurp(data_path("map_v2_dict.parquet"));
+    ASSERT_FALSE(buf.empty());
+    Arena outputs;
+    auto* meta = outputs.allocate_array<PqMeta>(1);
+    ASSERT_NE(meta, nullptr);
+    *meta = PqMeta{};
+    meta->n_columns = 712;
+    PqSchemaTree tree{};
+    tree.n_top = 713;
+    std::vector<uint8_t> scratch(buf.size());
+    PinnedMemory memory{&buf};
+    ParquetByteSource source{buf.size(), &memory, PinnedMemory::read};
+    ParquetSourceWorkspace w{scratch.data(), scratch.size(), 37};
+    Arena small({4096, 4096, 64, false});
+    small.set_growth_enabled(false);
+    EXPECT_EQ(parquet_read_meta_source(&source, &w, &small, meta), ParquetSourceStatus::Capacity);
+    EXPECT_EQ(parquet_read_meta_source_nested(&source, &w, &small, meta, &tree),
+              ParquetSourceStatus::Capacity);
+    EXPECT_EQ(parquet_read_meta_source_nested_strict(&source, &w, &small, meta, &tree),
+              ParquetSourceStatus::Capacity);
+    EXPECT_EQ(meta->n_columns, 712u);
+    EXPECT_EQ(tree.n_top, 713u);
+}
+
 TEST(NestedSource, ErrorsNeverPublishOrRepin) {
     const auto buf = slurp(data_path("struct_v2_dict.parquet"));
     ASSERT_FALSE(buf.empty());

@@ -142,7 +142,7 @@ TEST(BoltStft, RoundTripIsIdentity) {
         std::vector<float> y(5000), work(stft_inverse_work_floats(256, 64, frames));
         ASSERT_TRUE(stft_inverse(p, StftIn{s.re.data(), s.im.data(), s.ld, p->bins}, frames, 0, frames,
                                  0, 5000, y.data(), work.data()));
-        for (uint32_t i = 0; i < 5000; ++i) ASSERT_NEAR(y[i], x[i], 2e-6) << i;
+        for (uint32_t i = 0; i < 5000; ++i) ASSERT_NEAR(y[i], x[i], 1e-6) << i;
     }
 }
 

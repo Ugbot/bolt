@@ -9,6 +9,8 @@
 //
 // The 1-worker line is the serial kernel (no thread, no hop). Usage:
 //   bench_nn_gemm [max_workers] [reps]
+//   bench_nn_gemm --gate     1 worker, prepacked, as `ns/op` lines for ci/perf_check.py; one op is
+//                            1024 multiply-adds
 
 #include "bolt/nn/gemm.h"
 #include "bolt/nn/gemm_ref.h"
@@ -18,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <vector>
 
@@ -104,9 +107,30 @@ void bench_naive() {
                 ms, 2.0 * n * n * n / (ms * 1e6));
 }
 
+// The perf-gate lines: serial, weight prepacked, best of `reps`.
+void bench_gate(const Shape& s, int reps) {
+    std::vector<float> a(uint64_t{s.m} * s.k), b(uint64_t{s.k} * s.n), c(uint64_t{s.m} * s.n);
+    fill(a, 1);
+    fill(b, 2);
+    GemmArgs g = gemm_args(s.m, s.n, s.k, mat_f32(a.data(), s.k),
+                           mat_f32(b.data(), s.tb ? s.k : s.n, s.tb), c.data(), s.n);
+    std::vector<float> pb(gemm_packed_b_floats(s.k, s.n));
+    gemm_pack_b(g.b, s.k, s.n, pb.data(), nullptr);
+    g.packed_b = pb.data();
+    std::vector<float> ws(gemm_workspace_floats(g) + 1u);
+    const double kmacs = 1.0 * s.m * s.n * s.k / 1024.0;
+    std::printf("gemm-1w %s  %.3f ns/op\n", s.name, time_ms(g, ws, nullptr, reps) * 1e6 / kmacs);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--gate") == 0) {
+        for (const Shape& s : kShapes) {
+            if (uint64_t{s.m} * s.n * s.k <= uint64_t{1} << 30) bench_gate(s, 5);
+        }
+        return 0;
+    }
     uint32_t max_workers = std::thread::hardware_concurrency();
     if (argc > 1) max_workers = static_cast<uint32_t>(std::atoi(argv[1]));
     const int reps = argc > 2 ? std::atoi(argv[2]) : 5;

@@ -226,6 +226,9 @@ bolt/
 │   │   ├── promql_histogram.h         histogram_quantile — classic le-bucket interpolation
 │   │   ├── packed_labels.h            packed key/value set (name 0x1f value 0x1e): get one value, drop names; column kernels
 │   │   │                               (Prometheus-exact; oracle-tested test_promql_kernels)
+│   │   ├── dsp/                       Realtime audio: FFT/STFT, resample, stretch, SVF, LR4, delay line,
+│   │   │                               LFO, envelope, Hilbert, oversample, pitch shifter, FDN8, pYIN, PSOLA,
+│   │   │                               cepstral envelope, spectral peaks, pair/quad hashes (limits: dsp_limits.h)
 │   │   └── fintech/
 │   │       ├── book_types.h          Runtime-admitted exact values, scales, cuts and statuses
 │   │       ├── book_l2.h             Price-keyed AVL book, atomic chunked events/replacements

@@ -38,8 +38,13 @@ uint32_t  stretch_latency(const StretchState*);                                 
 - Time map: output sample n holds input time n / time_ratio since the last reset, at constant
   ratios. There is no output delay. The cost is input lookahead: the engine must have read
   `stretch_latency()` frames past the input position that maps to the next output sample
-  (2.25 N + 128 at ratio 1: 4736 frames, ~99 ms at 48 kHz; more with a pitch shift). A deck reads ahead from its file; a live input would see this
-  as latency.
+  (lookahead - N/2 + (N/2 + w)/s + 1, with lookahead = 2.5 N + 128 and w the resampler half-width:
+  5249 frames, ~109 ms at 48 kHz at ratio 1; 4737 at time 2, 6273 at time 0.5, 8373 at time and
+  pitch 0.5). A deck reads ahead from its file; a live input would see this as latency.
+  Test `LatencyCoversEveryOutputFrame` checks the figure against the input each output frame
+  really waited for, feeding one frame at a time (it is within 3 frames of the worst case).
+- The ratios may be set before or after `stretch_reset()`; until the first frame runs, setting
+  them also places the stream's start on the time map (test `RatioOrderDoesNotMoveTimeMap`).
 - Frame size: auto picks the power of two closest to 43 ms (2048 at 44.1/48 kHz, 4096 at 88.2/96 kHz);
   9..13 (512..8192) can be forced. Synthesis hop is always N/4.
 - Ratios change between calls; time applies from the next frame and pitch from the next output
@@ -70,7 +75,15 @@ uint32_t  stretch_latency(const StretchState*);                                 
    local ratio 1, phase rotation reset to 0, so the frames around the hit are copied rather than
    re-phased. The lock's starting offset is chosen so the onset lands exactly where the ideal time
    map puts it (click position error <= 1 sample unpitched). The time spent at ratio 1 is repaid by
-   the normal frames after the lock. A lock spans at most 16 hops.
+   the normal frames after the lock. A lock spans at most 16 hops. No frame may sit more than
+   N/2 ahead of its ideal position (more at PV ratios < 1, where a lock's first frame is placed
+   ahead on purpose, capped at lookahead - N): at PV ratios >= 1 a lock that would cross that is
+   cut, and an onset that cannot be locked within it plays through the plain vocoder. Without the
+   cap, onsets closer than a lock can repay (every ~2500 frames or less at N = 2048) chained locks
+   at ratio 1, the analysis ran ahead of the map without bound, and a deck feeding
+   `stretch_input_needed()` stalled for good (test `DenseOnsetsNeverStallOrDrift`). The input
+   ring keeps everything back to the furthest frame's history, so a lock that jumps back never
+   reads input that a full ring has overwritten.
 5. **Pitch by resampling.** The PV runs at ratio s = time * pitch, then a windowed-sinc resampler
    (Blackman-windowed, +-12 zero crossings, 512-step table with linear interpolation, cutoff 0.95
    Nyquist scaled down for upward shifts) reads the PV output at speed pitch_ratio. Pitch 1 on an
@@ -139,7 +152,7 @@ product or a polyphase table would roughly halve them; not needed for the budget
 
 ## Tests
 
-`tests/test_bolt_dsp_stretch.cpp` (14 tests): approximation accuracy; config and frame size;
+`tests/test_bolt_dsp_stretch.cpp` (17 tests): approximation accuracy; config and frame size;
 pitch within 0.5% at time ratios 0.5..2.0 (sine at two registers, harmonic tone); pitch-shift lands on
 +-1, 7, 12 semitones alone and combined with a stretch; clicks land on the ideal time map within 1
 sample (2 with pitch) with onset spread <= 0.1 ms (2 ms with pitch) and the output length is exact;
@@ -147,7 +160,11 @@ burst pre-echo < -30 dB at 0.8..1.25; stereo inter-channel phase held within 0.0
 channels give identical output; unity ratios are transparent (< 1e-5 relative error); process() does
 no heap allocation across ratio changes and a reset; output bit-identical across runs, across call
 block sizes (512 vs a 1..4096 mix) and after a reset; NEON within 1e-3 of scalar; ratio sweeps every
-block stay click-free; latency reported and a short feed stalls without garbage.
+block stay click-free; latency reported and a short feed stalls without garbage; the reported
+latency covers every output frame and is not padded; dense onsets (every 1100..3000 frames at
+N = 2048, 7919 at N = 8192, PV ratios 0.8..2.5) never stall a deck fed `stretch_input_needed()`
+or one fed more, and no frame runs more than 0.75 N ahead of the map; ratios set before or after a
+reset give a bit-identical stream.
 
 Also checked once by hand: a `[[clang::nonblocking]]` harness built with `-fsanitize=realtime`
 (Homebrew LLVM) runs 2000 blocks of `stretch_process` with ratio changes and a reset with no RTSan

@@ -481,6 +481,16 @@ target_link_libraries(test_bolt_dsp_stretch
 bolt_apply_hardening(test_bolt_dsp_stretch)
 add_test(NAME test_bolt_dsp_stretch COMMAND test_bolt_dsp_stretch)
 
+# Per-sample DSP blocks (MAXX-35, MAXX-63: SVF modes, LR4), the vocal kernels (MAXX-63: pYIN,
+# TD-PSOLA, cepstral envelope) and fingerprinting (MAXX-81: peaks2d, pair_hash, quad_hash).
+# Header-only, like the rest of kernels/dsp.
+foreach(_dsp_test IN ITEMS test_bolt_dsp_blocks test_bolt_dsp_voice test_bolt_dsp_fingerprint)
+    add_executable(${_dsp_test} ${_dsp_test}.cpp)
+    target_link_libraries(${_dsp_test} PRIVATE bolt::kernels GTest::gtest GTest::gtest_main)
+    bolt_apply_hardening(${_dsp_test})
+    add_test(NAME ${_dsp_test} COMMAND ${_dsp_test})
+endforeach()
+
 # MAXX-103/104/105: bolt::nn CPU kernels (GEMM, conv, norms, activations,
 # softmax, attention, positional embeddings) and the STFT (kernels/dsp/stft.h).
 # Every test checks against a double-precision reference computed in the test,
@@ -1725,6 +1735,18 @@ target_compile_definitions(test_bolt_parquet_source PRIVATE
 bolt_apply_hardening(test_bolt_parquet_source)
 add_test(NAME test_bolt_parquet_source COMMAND test_bolt_parquet_source)
 set_tests_properties(test_bolt_parquet_source PROPERTIES TIMEOUT 120)
+
+# MAXX-36: the frame budget must also hold unoptimised (a debug consumer builds bolt at -O0, where
+# `*p = BigStruct{}` is a stack temporary). CI builds ingest in release, so compile this file once
+# at -O0 with the budget on; a frame past it fails the build.
+if(NOT MSVC)
+    add_library(bolt_parquet_source_o0_frames OBJECT
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/ingest/bolt_parquet_source.cpp)
+    target_link_libraries(bolt_parquet_source_o0_frames PRIVATE bolt::ingest)
+    bolt_apply_hardening(bolt_parquet_source_o0_frames)
+    target_compile_options(bolt_parquet_source_o0_frames PRIVATE -O0)
+    add_dependencies(test_bolt_parquet_source bolt_parquet_source_o0_frames)
+endif()
 
 # G2PQ-18 — legacy Hadoop-framed LZ4 (parquet CompressionCodec.LZ4 = 5)
 # reader support: single- and multi-sub-block fixtures hand-built by
