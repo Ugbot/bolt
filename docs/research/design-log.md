@@ -2656,3 +2656,16 @@ Why: ~100 GFLOP/s per P-core (~70% of NEON peak) and 0.6-0.9 TFLOP/s on the M5 M
 build, MSVC/x86 portable. What would flip it: a workload where slot striping leaves E-cores as the tail
 (measure per-core-class weights before adding claims), or an SME path on M4+ proving worth a separate
 opt-in. Numbers in `docs/research/2026-12-21-nn-cpu-kernels.md`.
+
+## 2026-12-23 / Weight files: own canonical .boltw, checkpoint parser kept out of the runtime (MAXX-102)
+
+`include/bolt/io/bolt_weights.h`, `bolt_torch_zip.h`. Chosen: a fixed-record binary file with sorted tables and one
+legal encoding per model, 16 KiB-aligned data for no-copy Metal wrapping, a mandatory licence tag and the source
+sha256; a separate offline library reads PyTorch checkpoints with an allowlisted, non-executing pickle reader.
+Alternatives: safetensors (a JSON header on the load path, 8-byte alignment, no licence or provenance field, many
+encodings per model); a one-off Python/torch conversion (runs the checkpoint's code; owner rule: no PyTorch); parsing
+the checkpoint at run time (puts a hostile-input parser in the engine process).
+
+Why: the reader checks equality instead of plausibility, opening touches only metadata pages, and the runtime never
+links the pickle code. What would flip it: needing to exchange weights with other tools, which would add a
+safetensors importer beside `bolt_torch_zip`, not a second runtime format.

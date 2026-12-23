@@ -10,6 +10,7 @@ or plan prose. New topic → new file + add an entry below.
 
 ## Index
 
+- [2026-12-23-boltw-weights.md](2026-12-23-boltw-weights.md) — MAXX-102: `.boltw` memory-mapped weight file (`io/bolt_weights.h`), the PyTorch checkpoint reader that executes nothing (`io/bolt_torch_zip.h`: STORED zip, 29 pickle opcodes, global allowlist), `bolt_weights_convert`, fuzz target.
 - [2026-12-21-compute-device-layer.md](2026-12-21-compute-device-layer.md) — MAXX-106: `bolt::compute` device layer (`compute/device.h`): op table per device, bounded streams, CPU backend on the Scheduler, optional Metal (`BOLT_BUILD_METAL`) and Vulkan (`BOLT_BUILD_VULKAN`) backends, determinism contract, MoltenVK portability enumeration and the glslangValidator fallback (G2CHK-1309).
 - [2026-12-17-dsp-kernels-fft.md](2026-12-17-dsp-kernels-fft.md) — MAXX-5: `kernels/dsp/` v0 (own Stockham FFT scalar + NEON, optional vDSP backend, DSP windows, RBJ biquad, TPT SVF); API, scaling convention, accuracy and M5 Max benchmarks vs vDSP.
 - [2026-12-18-time-stretch.md](2026-12-18-time-stretch.md) — MAXX-39: `kernels/dsp/stretch.h` time-stretch / key-lock / pitch-shift (phase vocoder with identity phase locking, one rotation per bin for stereo coherence, onset lock frames on the ideal time map, sinc resampler for pitch); quality table, speed, listening renders.

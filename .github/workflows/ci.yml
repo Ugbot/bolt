@@ -129,7 +129,7 @@ jobs:
       - name: Build fuzz targets
         run: >
           cmake --build build/fuzz --parallel 4 --target
-          fuzz_unicode_segment fuzz_unicode_normalize fuzz_unicode_case fuzz_unicode_tokenize
+          fuzz_unicode_segment fuzz_unicode_normalize fuzz_unicode_case fuzz_unicode_tokenize fuzz_torch_zip
 
       - name: Fuzz (60 s per target)
         run: ctest --test-dir build/fuzz -L fuzz --output-on-failure --parallel 2
