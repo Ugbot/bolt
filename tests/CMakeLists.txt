@@ -1726,6 +1726,18 @@ bolt_apply_hardening(test_bolt_parquet_source)
 add_test(NAME test_bolt_parquet_source COMMAND test_bolt_parquet_source)
 set_tests_properties(test_bolt_parquet_source PROPERTIES TIMEOUT 120)
 
+# MAXX-36: the frame budget must also hold unoptimised (a debug consumer builds bolt at -O0, where
+# `*p = BigStruct{}` is a stack temporary). CI builds ingest in release, so compile this file once
+# at -O0 with the budget on; a frame past it fails the build.
+if(NOT MSVC)
+    add_library(bolt_parquet_source_o0_frames OBJECT
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/ingest/bolt_parquet_source.cpp)
+    target_link_libraries(bolt_parquet_source_o0_frames PRIVATE bolt::ingest)
+    bolt_apply_hardening(bolt_parquet_source_o0_frames)
+    target_compile_options(bolt_parquet_source_o0_frames PRIVATE -O0)
+    add_dependencies(test_bolt_parquet_source bolt_parquet_source_o0_frames)
+endif()
+
 # G2PQ-18 — legacy Hadoop-framed LZ4 (parquet CompressionCodec.LZ4 = 5)
 # reader support: single- and multi-sub-block fixtures hand-built by
 # scripts/make_lz4_hadoop_fixture.py (no local tool emits codec 5), plus a
