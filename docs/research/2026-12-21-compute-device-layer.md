@@ -127,8 +127,8 @@ Linux and Windows GPUs.
 
 ## NN ops (added 2026-12-23)
 
-`nn_ops.h` adds 17 kinds: Gemm, Conv2d, ConvTranspose2d, GroupNorm, LayerNorm, Gelu, Sigmoid, Tanh, Glu, Scale,
-ScaleRows, ScaleCols, AddRows, Softmax, Attention, Copy, Permute. The CPU backend implements all of them on
+`nn_ops.h` adds 18 kinds: Gemm, Conv2d, ConvTranspose2d, GroupNorm, LayerNorm, Gelu, Sigmoid, Tanh, Glu, Scale,
+ScaleRows, ScaleCols, AddRows, AddCols, Softmax, Attention, Copy, Permute. The CPU backend implements all of them on
 `bolt::nn` (`cpu_nn_ops.cpp`); Metal and Vulkan leave the slots null, so recording one there returns `Unsupported`
 until MAXX-108 / MAXX-109. (`eng_kb` was down, HTTP 502, when this was written.)
 
@@ -138,6 +138,8 @@ until MAXX-108 / MAXX-109. (`eng_kb` was down, HTTP 502, when this was written.)
 - All validation is in `nn_ops.cpp` and is a function of the record, so a hand-made record gets the same checks.
 - Scratch is a caller's buffer sized by `gemm_scratch` / `conv2d_scratch` / ... for the open context
   (`DeviceOps::scratch_floats`). Attention's grows with the worker count. A backend that needs none returns 0.
+- The CPU's forward conv works in tiles of 12288 output positions, so its scratch is one tile of im2col columns.
+  `nn::conv2d` materialises them all: about 600 MB with packing for HTDemucs' last 3x3 decoder conv.
 - GroupNorm has a `height`: height = H normalises H items held as [C][H][L] without the permutes a [H*C][L]
   layout would need, which is what HTDemucs' frequency branch does around every DConv.
 

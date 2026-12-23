@@ -93,6 +93,75 @@ nn::ConvShape conv_shape_of(const Conv2dShape& s) noexcept {
     return nn::ConvShape{s.cin, s.cout, s.h, s.w, s.kh, s.kw, s.sh, s.sw, s.ph, s.pw, s.dh, s.dw, s.oph, s.opw, s.groups};
 }
 
+// Forward conv over tiles of kDeviceCpuConvTile output positions: weights
+// packed once, then per tile im2col + GEMM. nn::conv2d is the same with one
+// tile for the whole image, whose columns (kernel taps x image) reach
+// hundreds of MB on a spectrogram.
+struct ConvTile {
+    const nn::ConvShape* s;
+    const float* x;
+    float* cols;  // [cin * kh * kw][n]
+    uint32_t wo, begin, n;
+};
+
+uint32_t conv_tile_positions(const nn::ConvShape& s) noexcept {
+    const uint32_t n = nn::conv_out_h(s) * nn::conv_out_w(s);
+    return n < kDeviceCpuConvTile ? n : kDeviceCpuConvTile;
+}
+
+uint64_t conv_tile_floats(const nn::ConvShape& s) noexcept {
+    const uint32_t n = conv_tile_positions(s), kk = (s.cin / s.groups) * s.kh * s.kw;
+    const uint64_t cols = nn::conv_detail::is_pointwise(s) ? 0u : uint64_t{s.groups} * kk * n;
+    return nn::conv_packed_weight_floats(s) + s.groups * nn::gemm_packed_b_floats(kk, n) + cols;
+}
+
+// One tap (row of cols) at output positions [begin, begin + n).
+void conv_tile_row(const ConvTile& t, uint32_t row) noexcept {
+    const nn::ConvShape& s = *t.s;
+    const uint32_t ci = row / (s.kh * s.kw), ki = row / s.kw % s.kh, kj = row % s.kw;
+    const float* xc = t.x + uint64_t{ci} * s.h * s.w;
+    float* out = t.cols + uint64_t{row} * t.n;
+    const int64_t left = int64_t{kj} * s.dw - s.pw;
+    for (uint32_t done = 0; done < t.n;) {
+        const uint32_t oh = (t.begin + done) / t.wo, ow = (t.begin + done) % t.wo;
+        const uint32_t run = t.wo - ow < t.n - done ? t.wo - ow : t.n - done;
+        const int64_t ih = int64_t{oh} * s.sh + int64_t{ki} * s.dh - s.ph;
+        const float* line = ih >= 0 && ih < int64_t{s.h} ? xc + ih * s.w : nullptr;
+        for (uint32_t i = 0; i < run; ++i) {
+            const int64_t iw = int64_t{ow + i} * s.sw + left;
+            out[done + i] = line != nullptr && iw >= 0 && iw < int64_t{s.w} ? line[iw] : 0.0f;
+        }
+        done += run;
+    }
+}
+
+void conv_tile_slot(void* ctx, uint32_t slot, uint32_t num_slots) noexcept {
+    const ConvTile& t = *static_cast<const ConvTile*>(ctx);
+    assert(slot < num_slots);
+    for (uint32_t r = slot; r < t.s->cin * t.s->kh * t.s->kw; r += num_slots) conv_tile_row(t, r);
+}
+
+bool conv_tiled(const nn::ConvShape& s, const float* x, nn::MatView w, const float* bias, float* y, float* ws,
+                uint64_t ws_floats, const nn::NnParallel* par) noexcept {
+    if (ws_floats < conv_tile_floats(s) || !nn::conv_prepack_weights(s, w, ws, par)) return false;
+    const uint32_t kk = (s.cin / s.groups) * s.kh * s.kw, tile = conv_tile_positions(s);
+    const uint64_t total = uint64_t{nn::conv_out_h(s)} * nn::conv_out_w(s);
+    const bool pointwise = nn::conv_detail::is_pointwise(s);
+    float* cols = ws + nn::conv_packed_weight_floats(s);
+    float* gemm_ws = cols + (pointwise ? 0u : uint64_t{s.groups} * kk * tile);
+    bool ok = true;
+    for (uint64_t p = 0; ok && p < total; p += tile) {
+        const uint32_t n = static_cast<uint32_t>(total - p < tile ? total - p : tile);
+        ConvTile t{&s, x, cols, nn::conv_out_w(s), static_cast<uint32_t>(p), n};
+        if (!pointwise) nn::nn_run(par, &conv_tile_slot, &t, nn::nn_slots_for(par, s.cin * s.kh * s.kw));
+        const float* b = pointwise ? x + p : cols;
+        nn::GemmArgs g = nn::conv_detail::forward_gemm(s, w, ws, b, pointwise ? total : n, y + p, bias);
+        g.n = n;  // forward_gemm set the whole image; ldc and stride_c stay
+        ok = nn::gemm(g, gemm_ws, ws_floats - static_cast<uint64_t>(gemm_ws - ws), par);
+    }
+    return ok;
+}
+
 DevStatus run_conv(DeviceCtx* ctx, void*, const OpRecord* op) noexcept {
     const Conv2dShape s = nn_shape<Conv2dShape>(*op);
     const nn::ConvShape c = conv_shape_of(s);
@@ -107,7 +176,7 @@ DevStatus run_conv(DeviceCtx* ctx, void*, const OpRecord* op) noexcept {
         float* y = f32(op, 3) + b * out;
         const nn::MatView w = view(op, 1, 0u, false);  // the kernel sets the stride
         ok = transposed ? nn::conv_transpose2d(c, x, w, nullptr, f32_or_null(op, 2), y, f32(op, 4), op->bufs[4].elems, &par)
-                        : nn::conv2d(c, x, w, nullptr, f32_or_null(op, 2), y, f32(op, 4), op->bufs[4].elems, &par);
+                        : conv_tiled(c, x, w, f32_or_null(op, 2), y, f32(op, 4), op->bufs[4].elems, &par);
     }
     return done(ctx, ok);
 }
@@ -288,6 +357,8 @@ void rows_range(const OpRecord* op, uint64_t begin, uint64_t end) noexcept {
         } else if (op->kind == OpKind::AddRows) {
             const float a = v[r];
             for (uint64_t c = 0; c < cols; ++c) y[c] = x[c] + a;
+        } else if (op->kind == OpKind::AddCols) {
+            for (uint64_t c = 0; c < cols; ++c) y[c] = x[c] + v[c];
         } else {
             assert(op->kind == OpKind::ScaleCols);
             for (uint64_t c = 0; c < cols; ++c) y[c] = x[c] * v[c];
@@ -360,7 +431,7 @@ DevStatus run_permute(DeviceCtx* ctx, void*, const OpRecord* op) noexcept {
 uint64_t cpu_scratch_floats(const DeviceCtx* ctx, const OpRecord* op) noexcept {
     switch (op->kind) {
         case OpKind::Gemm: return nn::gemm_workspace_floats(gemm_args_of(op));
-        case OpKind::Conv2d: return nn::conv_workspace_floats(conv_shape_of(nn_shape<Conv2dShape>(*op)), false);
+        case OpKind::Conv2d: return conv_tile_floats(conv_shape_of(nn_shape<Conv2dShape>(*op)));
         case OpKind::ConvTranspose2d:
             return nn::conv_transpose_workspace_floats(conv_shape_of(nn_shape<Conv2dShape>(*op)), false);
         case OpKind::Attention: {
@@ -382,7 +453,7 @@ void cpu_nn_register(DeviceOps* ops) noexcept {
     set(OpKind::GroupNorm, &run_group_norm);
     set(OpKind::LayerNorm, &run_layer_norm);
     for (OpKind k : {OpKind::Gelu, OpKind::Sigmoid, OpKind::Tanh, OpKind::Glu, OpKind::Scale}) set(k, &run_elementwise);
-    for (OpKind k : {OpKind::ScaleRows, OpKind::ScaleCols, OpKind::AddRows}) set(k, &run_rows);
+    for (OpKind k : {OpKind::ScaleRows, OpKind::ScaleCols, OpKind::AddRows, OpKind::AddCols}) set(k, &run_rows);
     set(OpKind::Softmax, &run_softmax);
     set(OpKind::Attention, &run_attention);
     set(OpKind::Copy, &run_copy);

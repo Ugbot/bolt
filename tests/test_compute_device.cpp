@@ -891,7 +891,12 @@ TEST(ComputeNnOps, Conv2d) {
     one_d.cin = 6, one_d.cout = 4, one_d.w = 400, one_d.kw = 3, one_d.pw = 2, one_d.dw = 2, one_d.groups = 2;
     Conv2dShape point = plain;
     point.kh = point.kw = 1, point.ph = point.pw = 0;
-    for (const Conv2dShape& s : {plain, strided, one_d, point}) {
+    // Images of more than one tile (kDeviceCpuConvTile positions).
+    Conv2dShape tiled = one_d;
+    tiled.h = 97, tiled.w = 301, tiled.kh = 3, tiled.ph = 1, tiled.sw = 2, tiled.cin = tiled.cout = 4;
+    Conv2dShape tiled_point = point;
+    tiled_point.h = 97, tiled_point.w = 301, tiled_point.cin = 3, tiled_point.cout = 2;
+    for (const Conv2dShape& s : {plain, strided, one_d, point, tiled, tiled_point}) {
         uint32_t ho = 0, wo = 0;
         ASSERT_TRUE(conv2d_out(s, &ho, &wo));
         const Vec x = small(uint64_t{s.batch} * s.cin * s.h * s.w, 4), bias = small(s.cout, 6);
@@ -1006,7 +1011,9 @@ TEST(ComputeNnOps, RowAndColumnOps) {
     const Vec rows = nn_out({x, v}, n, [&](NnRun& r) { return op_scale_rows(r.b.s, s, r.arg(0), r.arg(1), r.dst()); });
     const Vec cols = nn_out({x, v}, n, [&](NnRun& r) { return op_scale_cols(r.b.s, s, r.arg(0), r.arg(1), r.dst()); });
     const Vec add = nn_out({x, v}, n, [&](NnRun& r) { return op_add_rows(r.b.s, s, r.arg(0), r.arg(1), r.dst()); });
+    const Vec add_cols = nn_out({x, v}, n, [&](NnRun& r) { return op_add_cols(r.b.s, s, r.arg(0), r.arg(1), r.dst()); });
     for (uint64_t i = 0; i < n; ++i) {
+        ASSERT_EQ(add_cols[i], x[i] + v[i % s.cols]);
         ASSERT_EQ(rows[i], x[i] * v[i / s.cols]);
         ASSERT_EQ(cols[i], x[i] * v[i % s.cols]);
         ASSERT_EQ(add[i], x[i] + v[i / s.cols]);

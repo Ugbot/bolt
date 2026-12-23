@@ -190,7 +190,8 @@ enum class OpKind : uint16_t {
     Attention = 19,
     Copy = 20,
     Permute = 21,
-    Count = 22,
+    AddCols = 22,
+    Count = 23,
 };
 inline constexpr uint32_t kOpKindCount = static_cast<uint32_t>(OpKind::Count);
 

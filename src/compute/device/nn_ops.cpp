@@ -233,7 +233,8 @@ bool extents_of(const OpRecord& op, Extents* e) noexcept {
         case OpKind::Glu: return ext_elementwise(op, 2u, e);
         case OpKind::ScaleRows:
         case OpKind::AddRows: return ext_rows(op, false, e);
-        case OpKind::ScaleCols: return ext_rows(op, true, e);
+        case OpKind::ScaleCols:
+        case OpKind::AddCols: return ext_rows(op, true, e);
         case OpKind::Softmax: return ext_softmax(op, e);
         case OpKind::Attention: return ext_attention(op, e);
         case OpKind::Copy: return ext_copy(op, e);
@@ -434,6 +435,10 @@ DevStatus op_scale_cols(Stream* s, const RowsShape& shape, BufArg x, BufArg v, B
 }
 DevStatus op_add_rows(Stream* s, const RowsShape& shape, BufArg x, BufArg v, BufArg y) noexcept {
     OpRecord op = make(OpKind::AddRows, shape);
+    return record(s, &op, x, v, y);
+}
+DevStatus op_add_cols(Stream* s, const RowsShape& shape, BufArg x, BufArg v, BufArg y) noexcept {
+    OpRecord op = make(OpKind::AddCols, shape);
     return record(s, &op, x, v, y);
 }
 

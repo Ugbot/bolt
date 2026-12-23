@@ -17,7 +17,7 @@
 // is 0. The size depends on the device and its worker count, not on data.
 //
 // Aliasing: an output never overlaps an input partially. In-place (same
-// range) is allowed for the norms, activations, scales, AddRows and Softmax;
+// range) is allowed for the norms, activations, scales, AddRows, AddCols and Softmax;
 // Gemm, Conv*, Attention, Copy and Permute need a separate output. Scratch
 // overlaps nothing.
 //
@@ -120,6 +120,7 @@ struct RowsShape {
 DevStatus op_scale_rows(Stream* s, const RowsShape& shape, BufArg x, BufArg v, BufArg y) noexcept;  // x * v[row]
 DevStatus op_scale_cols(Stream* s, const RowsShape& shape, BufArg x, BufArg v, BufArg y) noexcept;  // x * v[col]
 DevStatus op_add_rows(Stream* s, const RowsShape& shape, BufArg x, BufArg v, BufArg y) noexcept;    // x + v[row]
+DevStatus op_add_cols(Stream* s, const RowsShape& shape, BufArg x, BufArg v, BufArg y) noexcept;    // x + v[col]
 
 // ---- softmax and attention -------------------------------------------------
 
