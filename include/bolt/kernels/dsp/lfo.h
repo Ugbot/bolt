@@ -33,8 +33,10 @@ inline float lfo_unipolar(LfoShape s, float phase, float pulse_width = 0.5f) noe
 }
 
 inline LfoShape lfo_shape_from(float v) noexcept {
-    const auto i = static_cast<int>(v + 0.5f);
-    return i <= 0 ? LfoShape::Sine : (i >= static_cast<int>(LfoShape::Count) ? LfoShape::SawDown : static_cast<LfoShape>(i));
+    const float r = v + 0.5f;  // range first: casting NaN or a huge value to an integer is undefined
+    if (!(r >= 1.0f)) return LfoShape::Sine;
+    if (r >= static_cast<float>(LfoShape::Count)) return LfoShape::SawDown;
+    return static_cast<LfoShape>(static_cast<uint8_t>(r));
 }
 
 // Phase of a beat-synced LFO with period `period_beats` at absolute beat `beat`, plus offset (cycles).

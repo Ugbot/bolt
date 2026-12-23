@@ -86,6 +86,7 @@ struct Fdn8 {
             used += n;
         }
         assert(used == floats(rate));
+        reset();  // a second init() at another rate must not keep the old line lengths and gains
     }
 
     void reset() noexcept {

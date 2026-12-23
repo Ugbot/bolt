@@ -315,6 +315,12 @@ TEST(DspLfo, ShapesPhaseAndBeatSync) {
     EXPECT_EQ(lfo_shape_from(-4.0f), LfoShape::Sine);
     EXPECT_EQ(lfo_shape_from(3.2f), LfoShape::SawUp);
     EXPECT_EQ(lfo_shape_from(77.0f), LfoShape::SawDown);
+    EXPECT_EQ(lfo_shape_from(1e30f), LfoShape::SawDown);
+    EXPECT_EQ(lfo_shape_from(std::nanf("")), LfoShape::Sine);
+    for (int s = 0; s < static_cast<int>(LfoShape::Count); ++s) {
+        EXPECT_EQ(lfo_shape_from(static_cast<float>(s)), static_cast<LfoShape>(s));
+        EXPECT_EQ(lfo_shape_from(static_cast<float>(s) - 0.5f), static_cast<LfoShape>(s));
+    }
     // A quarter-beat square at 120 bpm flips on the exact frame, an hour in.
     const double beats_per_frame = 120.0 / 60.0 / kSr;
     const int64_t hour = 3600ll * 48000ll;
@@ -517,6 +523,24 @@ TEST(DspFdn8, DecaysAtTheRequestedRateAndStaysInItsMemory) {
         }
     }
     for (size_t i = need; i < mem.size(); ++i) EXPECT_EQ(mem[i], 5.0f);
+}
+
+TEST(DspFdn8, SecondInitAtAnotherRateStartsFresh) {
+    std::vector<float> a(Fdn8::floats(96000.0f)), b(a.size());
+    Fdn8 used, fresh;
+    float l = 0.0f, r = 0.0f;
+    used.init(48000.0f, a.data());
+    for (int i = 0; i < 9000; ++i) used.tick(1.0f, 2.0f, 1.0f, 0.2f, l, r, nullptr, 0.0f, 1.0f, 0.0f);
+    used.init(96000.0f, a.data());
+    fresh.init(96000.0f, b.data());
+    for (int i = 0; i < 30000; ++i) {
+        float l2 = 0.0f, r2 = 0.0f;
+        const float x = i == 0 ? 1.0f : 0.0f;
+        used.tick(x, 2.0f, 1.0f, 0.2f, l, r, nullptr, 0.0f, 1.0f, 0.0f);
+        fresh.tick(x, 2.0f, 1.0f, 0.2f, l2, r2, nullptr, 0.0f, 1.0f, 0.0f);
+        ASSERT_EQ(l, l2) << i;
+        ASSERT_EQ(r, r2) << i;
+    }
 }
 
 TEST(DspFdn8, DampingShortensHighsAndShimmerStaysBounded) {

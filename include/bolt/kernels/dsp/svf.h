@@ -117,7 +117,8 @@ inline void svf_set(SvfState* s, SvfMode mode, double fc, double fs, double q,
 inline SvfState* make_svf_state(::bolt::Arena* arena, uint32_t channels, SvfMode mode,
                                 double fc, double fs, double q, double gain_db = 0.0) noexcept {
     assert(arena != nullptr);
-    if (channels == 0u || channels > kMaxFilterChannels || !(q > 0.0) || !(fs > 0.0)) {
+    if (channels == 0u || channels > kMaxFilterChannels || !(q > 0.0) || !(fs > 0.0) ||
+        !std::isfinite(gain_db)) {
         return nullptr;
     }
     SvfState* s = arena->allocate_array<SvfState>(1);
