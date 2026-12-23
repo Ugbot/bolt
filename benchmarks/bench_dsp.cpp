@@ -15,7 +15,11 @@
 #include "bolt/kernels/dsp/crossover.h"
 #include "bolt/kernels/dsp/fft.h"
 #include "bolt/kernels/dsp/fft_vdsp.h"
+#include "bolt/kernels/dsp/fdn8.h"
+#include "bolt/kernels/dsp/hilbert.h"
+#include "bolt/kernels/dsp/oversample.h"
 #include "bolt/kernels/dsp/pair_hash.h"
+#include "bolt/kernels/dsp/pitch_shifter.h"
 #include "bolt/kernels/dsp/peaks2d.h"
 #include "bolt/kernels/dsp/psola.h"
 #include "bolt/kernels/dsp/pyin.h"
@@ -169,6 +173,45 @@ void bench_crossover() {
 }
 
 // One second of a 200 Hz pulse-like voice at 48 kHz.
+// Per-sample blocks (MAXX-35), ns per input sample, one instance.
+void bench_blocks() {
+    std::vector<float> x(512u), mem(Fdn8::floats(48000.0f)), line(8192u);
+    fill(x, 9);
+    float acc = 0.0f;
+    const auto per_sample = [&](auto&& tick) {
+        return time_ns(2000u, [&] {
+            for (const float v : x) acc += tick(v);
+            do_not_optimize(acc);
+        }) / 512.0;
+    };
+    Hilbert h;
+    const double hi = per_sample([&](float v) {
+        float re = 0.0f, im = 0.0f;
+        h.tick(v, re, im);
+        return re + im;
+    });
+    Oversampler2x o2;
+    const double t2 = per_sample([&](float v) {
+        float a = 0.0f, b = 0.0f;
+        o2.up(v, a, b);
+        return o2.down(fast_tanh(a), fast_tanh(b));
+    });
+    Oversampler4x o4;
+    const double t4 = per_sample([&](float v) { return o4.process(v, [](float u) { return fast_tanh(u); }); });
+    PitchShifter ps;
+    ps.attach(line.data(), 8192u);
+    const double pi = per_sample([&](float v) { return ps.tick(v, 1.5f, 2400.0f); });
+    Fdn8 f;
+    f.init(48000.0f, mem.data());
+    const double fd = per_sample([&](float v) {
+        float l = 0.0f, r = 0.0f;
+        f.tick(v, 2.0f, 1.0f, 0.3f, l, r, nullptr, 0.0f, 1.0f, 0.0f);
+        return l + r;
+    });
+    std::printf("blocks ns/sample: hilbert %.1f  oversample 2x+tanh %.1f  4x+tanh %.1f  pitch_shifter %.1f  fdn8 %.1f\n",
+                hi, t2, t4, pi, fd);
+}
+
 void bench_voice() {
     const uint32_t n = 48000u;
     std::vector<float> x(n), y(n), sum(n), noise(n);
@@ -286,6 +329,7 @@ int main(int argc, char** argv) {
     for (uint32_t n = 256u; n <= 8192u; n *= 2u) bench_real(n);
     bench_filters();
     bench_crossover();
+    bench_blocks();
     bench_voice();
     bench_fingerprint<IsaScalar>();
 #if BOLT_DSP_HAS_NEON

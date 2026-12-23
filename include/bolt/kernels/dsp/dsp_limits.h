@@ -117,6 +117,11 @@ inline constexpr uint32_t kPsolaMaxSamples = 1u << 30;
 // tolerance.
 inline constexpr uint32_t kCepstralMaxIterations = 64u;
 
+// ---- delay lines (delay_line.h, MAXX-35) ----------------------------------------
+
+// Longest line, frames: 2^26 is 23 minutes at 48 kHz.
+inline constexpr uint32_t kDelayMaxFrames = 1u << 26;
+
 // ---- fingerprinting (peaks2d.h, pair_hash.h, quad_hash.h; MAXX-81) ------------
 
 // Neighbourhood of a spectral peak: frames each side, bins each side.

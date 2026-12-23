@@ -81,3 +81,27 @@ apart on average, 32 and 1500 quads per root). The NEON path stays selectable an
 `SvfMode` gains `Bell`, `LowShelf` and `HighShelf`. `SvfCoefs` / `svf_coefs` / `SvfCell` are music-maxxing's
 inline cell, moved with its arithmetic unchanged. `SvfMode` numbers the types differently from
 music-maxxing's `SvfType` (`AllPass` comes before `Bell`), so convert by name, not by value.
+
+## The per-sample blocks (MAXX-35)
+
+`delay_line.h`, `lfo.h`, `envelope.h`, `hilbert.h`, `oversample.h`, `pitch_shifter.h` and `fdn8.h` are moved
+from music-maxxing (`src/core/dsp/`, and `Fdn8` from `src/core/fx_space.cpp`) with the arithmetic unchanged, so
+its renders should not change when it switches over. Compared directly with the originals, with random input
+and parameters: 30,951,896 float values per build, none different, for Apple clang and Homebrew clang at -O0,
+`-O2 -DNDEBUG`, `-O3 -march=native` and `-O3 -DNDEBUG` on arm64. That is block by block; music-maxxing's own
+golden renders were not run against this branch. The bits depend on the C library's `exp2`, `exp`, `tan` and
+`log2`, as they did before.
+
+`Fdn8::init` takes memory from the caller (`Fdn8::floats(rate)` floats) in place of the original's private
+carver; the line lengths and order are the same.
+
+Measured by `tests/test_bolt_dsp_blocks.cpp`:
+
+- Hilbert: at most 1.65 degrees from quadrature at eight frequencies from 20 Hz to 20 kHz (48 kHz).
+- Oversampling, tanh with a drive of 4 on a 9 kHz tone, product at 3 kHz relative to the tone: -19.2 dB with
+  none, -40.5 dB at 2x, -76.7 dB at 4x. The 2x figure is the 11th harmonic (99 kHz, itself -40.4 dB) folding
+  at 96 kHz, not a filter leak: hard drive on high notes needs 4x.
+- FDN: decay time within 10% of the request, for 0.8 and 2.5 s at sizes 0.4 and 1.
+
+M5 Max, one thread, best of 25, three runs at a load average of about 110-130, ns per input sample: Hilbert
+3.5-5.5, 2x with tanh 9.6-15.1, 4x with tanh 34-54, pitch shifter 8.2-13.5, FDN 23-37.

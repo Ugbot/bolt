@@ -2688,3 +2688,15 @@ opt-in. Numbers in `docs/research/2026-12-21-nn-cpu-kernels.md`.
   (`kQuadMaxCandidates`, 64) could flip it.
 - The quad hash is four floats for a range search, not a quantised key: a quantised key loses the quads that
   sit on a cell edge unless every query probes the neighbouring cells.
+
+## 2026-12-23 / Per-sample DSP blocks moved from music-maxxing (MAXX-35)
+
+`include/bolt/kernels/dsp/{delay_line,lfo,envelope,hilbert,oversample,pitch_shifter,fdn8}.h`; numbers in
+`docs/research/2026-12-23-dsp-blocks-and-vocal-kernels.md`.
+
+- Kept as small structs with inline methods, not plans plus free functions: they are ticked per sample inside
+  someone else's loop, and the source expressions had to stay as they were for the output bits to match.
+- Scalar only. The feedback in the Hilbert, FDN and allpass loops leaves little to vectorise in one channel;
+  the oversampler FIR could use NEON, but summing in another order changes the bits, so it needs a second,
+  opt-in path.
+- `Fdn8` takes caller memory (`floats()` / `init()`), like `DelayLine::attach`, so no arena is needed.
