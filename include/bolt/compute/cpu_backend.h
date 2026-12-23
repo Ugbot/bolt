@@ -43,5 +43,8 @@ inline void cpu_mul_f32(const float* a, const float* b, float* out, uint64_t n) 
 // inline on the submitting thread.
 DevStatus cpu_backend_open(const DeviceOpenOptions* options, DeviceCtx* ctx) noexcept;
 
+// Fills the NN op slots and the scratch hook (cpu_nn_ops.cpp).
+void cpu_nn_register(DeviceOps* ops) noexcept;
+
 }  // namespace compute
 }  // namespace bolt

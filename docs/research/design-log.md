@@ -2669,3 +2669,14 @@ the checkpoint at run time (puts a hostile-input parser in the engine process).
 Why: the reader checks equality instead of plausibility, opening touches only metadata pages, and the runtime never
 links the pickle code. What would flip it: needing to exchange weights with other tools, which would add a
 safetensors importer beside `bolt_torch_zip`, not a second runtime format.
+
+## 2026-12-23 / NN ops record a POD shape; scratch is the caller's buffer (MAXX-106)
+
+`include/bolt/compute/nn_ops.h`, `src/compute/device/{nn_ops,cpu_nn_ops}.cpp`. Chosen: one op kind per layer type, its
+shape struct copied into `OpRecord::i`, all bounds and alias checks at record time, scratch passed as a buffer.
+Alternatives: scratch owned by the context (hidden allocation, and a size that depends on what was recorded before);
+finer ops such as im2col + gemm (fixes the CPU's strategy for the GPUs too); a graph IR with shape inference (nothing
+needs it: the model code knows its shapes).
+
+Why: a stream still allocates nothing, and a GPU backend can pick its own conv algorithm. What would flip it: op fusion
+or automatic buffer reuse across a graph, which need an IR.

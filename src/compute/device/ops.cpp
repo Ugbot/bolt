@@ -6,6 +6,8 @@
 
 #include <cassert>
 
+#include "bolt/compute/nn_ops.h"
+
 namespace bolt {
 namespace compute {
 
@@ -26,6 +28,10 @@ uint64_t dtype_bytes(DType dtype) noexcept {
 DevStatus check_arg(DeviceCtx* ctx, const OpRecord* op, uint32_t index) noexcept {
     const BufArg& arg = op->bufs[index];
     const Buf* buf = arg.buf;
+    // An optional NN argument that was not given (nn_record_prepare refuses a
+    // missing required one).
+    if (buf == nullptr && op_is_nn(op->kind)) return DevStatus::Ok;
+    const uint64_t n = arg.elems != 0u ? arg.elems : op->n;
     if (buf == nullptr || buf->flags == 0 || buf->handle == nullptr) {
         return device_fail(ctx, DevStatus::InvalidArg, "op %u: buffer %u is null or freed",
                            static_cast<unsigned>(op->kind), index);
@@ -34,9 +40,10 @@ DevStatus check_arg(DeviceCtx* ctx, const OpRecord* op, uint32_t index) noexcept
         return device_fail(ctx, DevStatus::InvalidArg, "op %u: buffer %u is on another device",
                            static_cast<unsigned>(op->kind), index);
     }
-    const uint64_t esize = dtype_bytes(op->dtype);
+    const uint64_t esize = dtype_bytes(arg.dtype);
+    if (esize == 0u) return device_fail(ctx, DevStatus::InvalidArg, "stream_record: bad buffer dtype");
     const uint64_t elems = buf->bytes / esize;
-    if (arg.offset > elems || op->n > elems - arg.offset || arg.offset + op->n > kDeviceMaxElemEnd) {
+    if (arg.offset > elems || n > elems - arg.offset || arg.offset + n > kDeviceMaxElemEnd) {
         return device_fail(ctx, DevStatus::InvalidArg, "op %u: buffer %u range is out of bounds",
                            static_cast<unsigned>(op->kind), index);
     }
@@ -44,11 +51,11 @@ DevStatus check_arg(DeviceCtx* ctx, const OpRecord* op, uint32_t index) noexcept
     // device's limit rather than let the GPU read short (device.h, "Binding
     // limits"). n <= 2^31 and esize <= 4, so the product cannot overflow.
     const uint64_t limit = ctx->caps.max_binding_bytes;
-    if (limit != 0 && op->n * esize > limit) {
+    if (limit != 0 && n * esize > limit) {
         return device_fail(ctx, DevStatus::Unsupported,
                            "op %u: buffer %u range of %llu bytes is over this device's binding limit (%llu)",
                            static_cast<unsigned>(op->kind), index,
-                           static_cast<unsigned long long>(op->n * esize),
+                           static_cast<unsigned long long>(n * esize),
                            static_cast<unsigned long long>(limit));
     }
     return DevStatus::Ok;
@@ -89,7 +96,9 @@ DevStatus stream_record(Stream* stream, const OpRecord* op) noexcept {
 
 namespace {
 
-DevStatus record_held(Stream* stream, const OpRecord* op) noexcept {
+DevStatus record_held(Stream* stream, const OpRecord* record) noexcept {
+    OpRecord prepared = *record;
+    OpRecord* op = &prepared;
     DeviceCtx* ctx = stream->ctx;
     assert(ctx->open);
     if (stream->state != StreamState::Recording) {
@@ -102,6 +111,16 @@ DevStatus record_held(Stream* stream, const OpRecord* op) noexcept {
     if (ctx->ops.op[kind] == nullptr) {
         return device_fail(ctx, DevStatus::Unsupported, "stream_record: op %u has no kernel on this device",
                            kind);
+    }
+    if (op_is_nn(op->kind)) {
+        const DevStatus st = nn_record_prepare(ctx, op);
+        if (st != DevStatus::Ok) return st;
+    } else {
+        // The basic ops are f32 and touch n elements of every buffer.
+        for (uint32_t i = 0; i < op->nbufs; ++i) {
+            op->bufs[i].elems = 0;
+            if (op->bufs[i].dtype != op->dtype) return device_fail(ctx, DevStatus::InvalidArg, "stream_record: buffer dtype");
+        }
     }
     if (op->n == 0 || op->n > kDeviceMaxOpElems || dtype_bytes(op->dtype) == 0) {
         return device_fail(ctx, DevStatus::InvalidArg, "stream_record: n must be in 1..2^31");

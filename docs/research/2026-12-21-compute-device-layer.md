@@ -40,7 +40,7 @@ pointers (buffer calls, stream calls, and `op[OpKind]`), once. A null `op[kind]`
 kernel; the recorder returns `Unsupported` at record time. Nothing falls back to another device inside a call;
 the caller picks the device, `device_probe` says what is compiled and present.
 
-A `Stream` is a fixed array of `OpRecord`s (heap-allocated once by `stream_create`, ~115 KiB). Recording only
+A `Stream` is a fixed array of `OpRecord`s (heap-allocated once by `stream_create`, ~160 KiB). Recording only
 validates and copies a record. `stream_submit` hands the list to the backend in order:
 
 - CPU: runs each op during submit; ops of at least 2 x 65536 elements split into 65536-element morsels on the
@@ -125,6 +125,22 @@ braces, and takes a target env per shader (the device-layer shader is SPIR-V 1.0
 MoltenVK is for tests only. The production Mac path is Metal (Venus decision 160); the Vulkan target is
 Linux and Windows GPUs.
 
+## NN ops (added 2026-12-23)
+
+`nn_ops.h` adds 17 kinds: Gemm, Conv2d, ConvTranspose2d, GroupNorm, LayerNorm, Gelu, Sigmoid, Tanh, Glu, Scale,
+ScaleRows, ScaleCols, AddRows, Softmax, Attention, Copy, Permute. The CPU backend implements all of them on
+`bolt::nn` (`cpu_nn_ops.cpp`); Metal and Vulkan leave the slots null, so recording one there returns `Unsupported`
+until MAXX-108 / MAXX-109. (`eng_kb` was down, HTTP 502, when this was written.)
+
+- `OpRecord::i` holds the op's POD shape struct (96 bytes at most, checked at compile time); `nn_shape<T>()` reads it.
+- `BufArg` gained `dtype` (weights and Copy sources may be F16) and `elems`, the exact range the op touches.
+  `stream_record` computes it, so a Vulkan kernel can bind sub-ranges without knowing the shape rules.
+- All validation is in `nn_ops.cpp` and is a function of the record, so a hand-made record gets the same checks.
+- Scratch is a caller's buffer sized by `gemm_scratch` / `conv2d_scratch` / ... for the open context
+  (`DeviceOps::scratch_floats`). Attention's grows with the worker count. A backend that needs none returns 0.
+- GroupNorm has a `height`: height = H normalises H items held as [C][H][L] without the permutes a [H*C][L]
+  layout would need, which is what HTDemucs' frequency branch does around every DConv.
+
 ## Adding an op (for the NN kernels, MAXX-104/105/107)
 
 1. Append an `OpKind` in `device.h` (values are append-only) before `Count`.
@@ -150,7 +166,7 @@ GPU throughput claim is made here; MAXX-108/109 add `bench_*` for the real kerne
 
 ## Not done here
 
-- NN ops (gemm, conv, norms, attention): MAXX-104/105 on the CPU, MAXX-108/109 on the GPUs.
-- F16 buffers in kernels (`DeviceCaps::fp16` is reported; no op uses it yet).
+- NN ops on the GPUs: MAXX-108 (Metal) and MAXX-109 (Vulkan).
+- F16 outputs and activations; only weights and Copy sources are F16.
 - A low-priority Metal queue: Metal has no queue priority API; the submitting thread's QoS applies.
 - Wiring Metal/Vulkan into the old `bolt_compute.h` GEMV table: unchanged, as the ticket asks.

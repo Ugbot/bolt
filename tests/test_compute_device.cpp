@@ -18,10 +18,13 @@
 
 #include "bolt/compute/device.h"
 #include "bolt/compute/cpu_backend.h"
+#include "bolt/compute/nn_ops.h"
 #include "bolt/compute/ops.h"
+#include "bolt/nn/nn_half.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -353,8 +356,18 @@ TEST_P(DeviceBackend, CapsAreFilled) {
     EXPECT_TRUE(b.ctx.open);
     EXPECT_EQ(b.ctx.device, GetParam());
     EXPECT_GT(std::strlen(b.ctx.caps.name), 0u);
-    for (uint32_t k = 1; k < kOpKindCount; ++k) {
-        EXPECT_TRUE(device_supports(&b.ctx, static_cast<OpKind>(k))) << k;
+    for (OpKind k : {OpKind::Fill, OpKind::Axpy, OpKind::Add, OpKind::Mul}) {
+        EXPECT_TRUE(device_supports(&b.ctx, k)) << static_cast<uint32_t>(k);
+    }
+    // The NN ops: all on the CPU, none elsewhere until MAXX-108 / MAXX-109.
+    for (uint32_t k = static_cast<uint32_t>(OpKind::Gemm); k < kOpKindCount; ++k) {
+        EXPECT_EQ(device_supports(&b.ctx, static_cast<OpKind>(k)), GetParam() == Device::CPU) << k;
+    }
+    if (GetParam() != Device::CPU) {
+        Buf x = b.upload(std::vector<float>(16, 1.0f)), y = b.upload(std::vector<float>(16, 0.0f));
+        EXPECT_EQ(op_gelu(b.s, buf_f32(&x), buf_f32(&y), 16), DevStatus::Unsupported);
+        buf_free(&b.ctx, &x);
+        buf_free(&b.ctx, &y);
     }
     EXPECT_FALSE(device_supports(&b.ctx, OpKind::None));
 }
@@ -707,6 +720,441 @@ TEST(ComputeDeviceNumerics, ShaderFmaEmulationIsCorrectlyRounded) {
         }
         ASSERT_EQ(bits(shader_fma(a, x, y)), bits(std::fma(a, x, y))) << a << " " << x << " " << y;
     }
+}
+
+// ---- NN ops (nn_ops.h) ------------------------------------------------------
+//
+// Each op against its definition in double precision, on sub-ranges of the
+// buffers, and bit-identical inline and at 1, 3 and 4 workers.
+
+using Vec = std::vector<float>;
+constexpr uint64_t kPad = 11;
+constexpr float kGuard = 12345.0f;
+
+Vec small(uint64_t n, uint32_t seed) {
+    Vec v = seeded(n, seed);
+    for (float& f : v) f *= 0.25f;  // |v| <= 1
+    return v;
+}
+
+struct NnRun {
+    Bench b;
+    std::vector<Buf> in;  // each input starts at element kPad
+    Buf out, scratch;
+    BufArg arg(uint32_t i) const { return buf_f32(&in[i], kPad); }
+    BufArg dst() const { return buf_f32(&out, kPad); }
+    BufArg tmp(uint64_t floats) {
+        if (floats == 0) return BufArg{};
+        EXPECT_EQ(buf_alloc(&b.ctx, (floats + kPad) * 4, BufMode::Shared, &scratch), DevStatus::Ok) << b.ctx.error;
+        return buf_f32(&scratch, kPad);
+    }
+};
+
+// Runs what `record(NnRun&)` records; returns the n output elements.
+template <class Record>
+Vec nn_out(const std::vector<Vec>& inputs, uint64_t n, Record record) {
+    Vec first;
+    for (uint32_t workers : {0u, 1u, 3u, 4u}) {
+        bolt::Scheduler sched;
+        DeviceOpenOptions opts;
+        if (workers != 0u) {
+            EXPECT_TRUE(sched.init(workers));
+            opts.scheduler = &sched;
+        }
+        NnRun r;
+        EXPECT_EQ(r.b.open(Device::CPU, &opts), DevStatus::Ok);
+        for (const Vec& v : inputs) {
+            Vec padded(kPad, kGuard);
+            padded.insert(padded.end(), v.begin(), v.end());
+            r.in.push_back(r.b.upload(padded));
+        }
+        r.out = r.b.upload(Vec(n + 2 * kPad, kGuard));
+        EXPECT_EQ(record(r), DevStatus::Ok) << r.b.ctx.error;
+        r.b.run();
+        const Vec all = r.b.download(r.out);
+        for (uint64_t i = 0; i < kPad; ++i) {
+            EXPECT_EQ(all[i], kGuard);
+            EXPECT_EQ(all[kPad + n + i], kGuard);
+        }
+        const Vec got(all.begin() + kPad, all.end() - kPad);
+        if (workers == 0u) first = got;
+        else EXPECT_EQ(std::memcmp(got.data(), first.data(), n * 4), 0) << workers << " workers";
+        for (Buf& b : r.in) buf_free(&r.b.ctx, &b);
+        if (r.scratch.flags != 0) buf_free(&r.b.ctx, &r.scratch);
+        buf_free(&r.b.ctx, &r.out);
+        r.b.close();
+        if (workers != 0u) sched.shutdown();
+    }
+    return first;
+}
+
+void expect_near(const Vec& got, const std::vector<double>& want, double tol) {
+    ASSERT_EQ(got.size(), want.size());
+    for (size_t i = 0; i < got.size(); ++i) ASSERT_NEAR(got[i], want[i], tol) << i;
+}
+
+// v as binary16 values packed two per float, and v rounded to match.
+Vec as_half(Vec* v) {
+    std::vector<uint16_t> h(v->size() + 1u);
+    for (size_t i = 0; i < v->size(); ++i) {
+        h[i] = bolt::nn::float_to_half((*v)[i]);
+        (*v)[i] = bolt::nn::half_to_float(h[i]);
+    }
+    Vec packed((v->size() + 1u) / 2u);
+    std::memcpy(packed.data(), h.data(), packed.size() * 4u);
+    return packed;
+}
+
+BufArg half_arg(const NnRun& r, uint32_t i) { return buf_f16(&r.in[i], 2 * kPad); }
+
+TEST(ComputeNnOps, Gemm) {
+    GemmShape g;
+    g.m = 130, g.n = 77, g.k = 65, g.batch = 2;
+    g.lda = 131, g.trans_a = true;
+    g.ldb = 66, g.trans_b = true, g.stride_b = 0;  // b shared by both items
+    g.stride_a = uint64_t{g.lda} * g.k;
+    g.ldc = 80, g.stride_c = g.ldc * g.m;
+    g.bias = GemmBias::PerCol;
+    const Vec a = small(g.stride_a * 2, 1), bias = small(g.n, 3);
+    Vec b = small(g.ldb * g.n, 2);
+    const Vec b16 = as_half(&b);
+    const uint64_t n = g.stride_c + (g.m - 1) * g.ldc + g.n;
+    const auto record = [&](NnRun& r) {
+        return op_gemm(r.b.s, g, r.arg(0), half_arg(r, 1), r.arg(2), r.dst(), r.tmp(gemm_scratch(&r.b.ctx, g)));
+    };
+    const Vec got = nn_out({a, b16, bias}, n, record);
+    for (uint32_t t = 0; t < 2; ++t) {
+        for (uint32_t i = 0; i < g.m; ++i) {
+            for (uint32_t j = 0; j < g.ldc; ++j) {
+                const uint64_t at = t * g.stride_c + i * g.ldc + j;
+                if (at >= n) break;
+                if (j >= g.n) { ASSERT_EQ(got[at], kGuard); continue; }  // between rows
+                double want = bias[j];
+                for (uint32_t k = 0; k < g.k; ++k) want += double{a[t * g.stride_a + k * g.lda + i]} * b[j * g.ldb + k];
+                ASSERT_NEAR(got[at], want, 2e-5);
+            }
+        }
+    }
+    g.accumulate = true;  // onto the guard value the output starts with
+    const Vec acc = nn_out({a, b16, bias}, n, record);
+    ASSERT_NEAR(acc[0], got[0] + kGuard, 4e-3);
+}
+
+std::vector<double> naive_conv(const Conv2dShape& s, const Vec& x, const Vec& w, const Vec& bias, uint32_t ho, uint32_t wo) {
+    std::vector<double> y(uint64_t{s.batch} * s.cout * ho * wo);
+    const uint32_t gi = s.cin / s.groups, go = s.cout / s.groups;
+    for (uint32_t b = 0; b < s.batch; ++b)
+        for (uint32_t c = 0; c < s.cout; ++c)
+            for (uint32_t i = 0; i < ho; ++i)
+                for (uint32_t j = 0; j < wo; ++j) {
+                    double v = bias[c];
+                    for (uint32_t k = 0; k < gi; ++k)
+                        for (uint32_t p = 0; p < s.kh; ++p)
+                            for (uint32_t q = 0; q < s.kw; ++q) {
+                                const int64_t r = int64_t{i} * s.sh + p * s.dh - int64_t{s.ph}, t = int64_t{j} * s.sw + q * s.dw - int64_t{s.pw};
+                                if (r < 0 || t < 0 || r >= s.h || t >= s.w) continue;
+                                const uint32_t ci = c / go * gi + k;
+                                const uint64_t plane = (uint64_t{b} * s.cin + ci) * s.h * s.w;
+                                v += double{x[plane + static_cast<uint64_t>(r * s.w + t)]} * w[((uint64_t{c} * gi + k) * s.kh + p) * s.kw + q];
+                            }
+                    y[((uint64_t{b} * s.cout + c) * ho + i) * wo + j] = v;
+                }
+    return y;
+}
+
+std::vector<double> naive_conv_transpose(const Conv2dShape& s, const Vec& x, const Vec& w, const Vec& bias, uint32_t ho, uint32_t wo) {
+    std::vector<double> y(uint64_t{s.batch} * s.cout * ho * wo);
+    const uint32_t gi = s.cin / s.groups, go = s.cout / s.groups;
+    for (uint64_t i = 0; i < y.size(); ++i) y[i] = bias[i / (uint64_t{ho} * wo) % s.cout];
+    for (uint32_t b = 0; b < s.batch; ++b)
+        for (uint32_t ci = 0; ci < s.cin; ++ci)
+            for (uint32_t i = 0; i < s.h; ++i)
+                for (uint32_t j = 0; j < s.w; ++j)
+                    for (uint32_t k = 0; k < go; ++k)
+                        for (uint32_t p = 0; p < s.kh; ++p)
+                            for (uint32_t q = 0; q < s.kw; ++q) {
+                                const int64_t r = int64_t{i} * s.sh + p * s.dh - int64_t{s.ph}, t = int64_t{j} * s.sw + q * s.dw - int64_t{s.pw};
+                                if (r < 0 || t < 0 || r >= ho || t >= wo) continue;
+                                const uint32_t c = ci / gi * go + k;
+                                y[(uint64_t{b} * s.cout + c) * ho * wo + static_cast<uint64_t>(r * wo + t)] +=
+                                    double{x[((uint64_t{b} * s.cin + ci) * s.h + i) * s.w + j]} * w[((uint64_t{ci} * go + k) * s.kh + p) * s.kw + q];
+                            }
+    return y;
+}
+
+TEST(ComputeNnOps, Conv2d) {
+    Conv2dShape plain;  // the 3x3 rewrite of a decoder
+    plain.cin = 6, plain.cout = 10, plain.h = 21, plain.w = 33, plain.kh = plain.kw = 3, plain.ph = plain.pw = 1, plain.batch = 2;
+    Conv2dShape strided = plain;  // an encoder: 8x1, stride 4, padding 2
+    strided.kh = 8, strided.kw = 1, strided.sh = 4, strided.ph = 2, strided.pw = 0;
+    Conv2dShape one_d;  // DConv: dilated and grouped, h = 1
+    one_d.cin = 6, one_d.cout = 4, one_d.w = 400, one_d.kw = 3, one_d.pw = 2, one_d.dw = 2, one_d.groups = 2;
+    Conv2dShape point = plain;
+    point.kh = point.kw = 1, point.ph = point.pw = 0;
+    for (const Conv2dShape& s : {plain, strided, one_d, point}) {
+        uint32_t ho = 0, wo = 0;
+        ASSERT_TRUE(conv2d_out(s, &ho, &wo));
+        const Vec x = small(uint64_t{s.batch} * s.cin * s.h * s.w, 4), bias = small(s.cout, 6);
+        Vec w = small(uint64_t{s.cout} * (s.cin / s.groups) * s.kh * s.kw, 5);
+        const Vec w16 = as_half(&w);
+        const uint64_t n = uint64_t{s.batch} * s.cout * ho * wo;
+        const Vec got = nn_out({x, w16, bias}, n, [&](NnRun& r) {
+            return op_conv2d(r.b.s, s, r.arg(0), half_arg(r, 1), r.arg(2), r.dst(), r.tmp(conv2d_scratch(&r.b.ctx, s)));
+        });
+        expect_near(got, naive_conv(s, x, w, bias, ho, wo), 2e-5);
+        const Vec no_bias = nn_out({x, w}, n, [&](NnRun& r) {
+            return op_conv2d(r.b.s, s, r.arg(0), r.arg(1), BufArg{}, r.dst(), r.tmp(conv2d_scratch(&r.b.ctx, s)));
+        });
+        expect_near(no_bias, naive_conv(s, x, w, Vec(s.cout, 0.0f), ho, wo), 2e-5);
+    }
+}
+
+TEST(ComputeNnOps, ConvTranspose2d) {
+    Conv2dShape freq;  // a frequency decoder: 8x1, stride 4
+    freq.cin = 8, freq.cout = 6, freq.h = 9, freq.w = 40, freq.kh = 8, freq.sh = 4, freq.batch = 2;
+    Conv2dShape time;  // a time decoder
+    time.cin = 8, time.cout = 4, time.w = 300, time.kw = 8, time.sw = 4, time.pw = 2, time.opw = 1, time.groups = 2;
+    for (const Conv2dShape& s : {freq, time}) {
+        uint32_t ho = 0, wo = 0;
+        ASSERT_TRUE(conv_transpose2d_out(s, &ho, &wo));
+        const Vec x = small(uint64_t{s.batch} * s.cin * s.h * s.w, 7), bias = small(s.cout, 9);
+        Vec w = small(uint64_t{s.cin} * (s.cout / s.groups) * s.kh * s.kw, 8);
+        const Vec w16 = as_half(&w);
+        const Vec got = nn_out({x, w16, bias}, uint64_t{s.batch} * s.cout * ho * wo, [&](NnRun& r) {
+            return op_conv_transpose2d(r.b.s, s, r.arg(0), half_arg(r, 1), r.arg(2), r.dst(),
+                                       r.tmp(conv_transpose2d_scratch(&r.b.ctx, s)));
+        });
+        expect_near(got, naive_conv_transpose(s, x, w, bias, ho, wo), 2e-5);
+    }
+}
+
+TEST(ComputeNnOps, GroupNorm) {
+    for (uint32_t height : {1u, 5u}) {
+        GroupNormShape s;
+        s.batch = 2, s.channels = 12, s.height = height, s.groups = 4, s.length = 4099;
+        const uint64_t plane = s.height * s.length, n = s.batch * s.channels * plane;
+        const Vec x = small(n, 10), gamma = small(s.channels, 11), beta = small(s.channels, 12);
+        std::vector<double> want(n);
+        for (uint64_t g = 0; g < 8; ++g) {  // batch * groups
+            for (uint32_t h = 0; h < height; ++h) {
+                double mean = 0, var = 0;
+                const auto at = [&](uint64_t c, uint64_t i) { return (g * 3 + c) * plane + h * s.length + i; };
+                for (uint64_t c = 0; c < 3; ++c) for (uint64_t i = 0; i < s.length; ++i) mean += x[at(c, i)];
+                mean /= 3.0 * static_cast<double>(s.length);
+                for (uint64_t c = 0; c < 3; ++c) for (uint64_t i = 0; i < s.length; ++i) var += (x[at(c, i)] - mean) * (x[at(c, i)] - mean);
+                var /= 3.0 * static_cast<double>(s.length);
+                for (uint64_t c = 0; c < 3; ++c) {
+                    const uint64_t ch = (g * 3 + c) % s.channels;
+                    for (uint64_t i = 0; i < s.length; ++i) want[at(c, i)] = (x[at(c, i)] - mean) / std::sqrt(var + 1e-5) * gamma[ch] + beta[ch];
+                }
+            }
+        }
+        expect_near(nn_out({x, gamma, beta}, n, [&](NnRun& r) {
+            return op_group_norm(r.b.s, s, r.arg(0), r.arg(1), r.arg(2), r.dst());
+        }), want, 2e-6);
+        // In place and without weights.
+        const Vec plain = nn_out({x}, n, [&](NnRun& r) {
+            const DevStatus st = op_scale(r.b.s, r.arg(0), 1.0f, r.dst(), n);
+            return st == DevStatus::Ok ? op_group_norm(r.b.s, s, r.dst(), BufArg{}, BufArg{}, r.dst()) : st;
+        });
+        for (uint64_t i = 0; i < n; ++i) {
+            const uint64_t ch = i / plane % s.channels;
+            ASSERT_NEAR(plain[i] * double{gamma[ch]} + beta[ch], want[i], 2e-6);
+        }
+    }
+}
+
+TEST(ComputeNnOps, LayerNorm) {
+    LayerNormShape s;
+    s.rows = 700, s.d = 129, s.ldx = 130, s.ldy = 129;
+    const Vec x = small(s.ldx * s.rows, 13), gamma = small(s.d, 14), beta = small(s.d, 15);
+    std::vector<double> want(uint64_t{s.rows} * s.d);
+    for (uint64_t r = 0; r < s.rows; ++r) {
+        double mean = 0, var = 0;
+        for (uint32_t i = 0; i < s.d; ++i) mean += x[r * s.ldx + i];
+        mean /= s.d;
+        for (uint32_t i = 0; i < s.d; ++i) var += (x[r * s.ldx + i] - mean) * (x[r * s.ldx + i] - mean);
+        var /= s.d;
+        for (uint32_t i = 0; i < s.d; ++i) want[r * s.d + i] = (x[r * s.ldx + i] - mean) / std::sqrt(var + 1e-5) * gamma[i] + beta[i];
+    }
+    expect_near(nn_out({x, gamma, beta}, want.size(), [&](NnRun& r) {
+        return op_layer_norm(r.b.s, s, r.arg(0), r.arg(1), r.arg(2), r.dst());
+    }), want, 2e-6);
+}
+
+TEST(ComputeNnOps, ActivationsAndScales) {
+    const uint64_t n = 3ull * kDeviceCpuGrainElems + 17;
+    const Vec x = seeded(n, 16), g = seeded(n, 17);
+    const auto check = [&](auto record, auto want, double tol) {
+        const Vec got = nn_out({x, g}, n, record);
+        for (uint64_t i = 0; i < n; ++i) ASSERT_NEAR(got[i], want(double{x[i]}, double{g[i]}), tol) << i;
+    };
+    check([&](NnRun& r) { return op_gelu(r.b.s, r.arg(0), r.dst(), n); },
+          [](double v, double) { return 0.5 * v * std::erfc(-v / std::sqrt(2.0)); }, 2e-6);
+    check([&](NnRun& r) { return op_sigmoid(r.b.s, r.arg(0), r.dst(), n); }, [](double v, double) { return 1 / (1 + std::exp(-v)); }, 1e-6);
+    check([&](NnRun& r) { return op_tanh(r.b.s, r.arg(0), r.dst(), n); }, [](double v, double) { return std::tanh(v); }, 1e-6);
+    check([&](NnRun& r) { return op_scale(r.b.s, r.arg(0), -0.3f, r.dst(), n); }, [](double v, double) { return v * -0.3f; }, 1e-6);
+    check([&](NnRun& r) { return op_glu(r.b.s, r.arg(0), r.arg(1), r.dst(), n); },
+          [](double v, double w) { return v / (1 + std::exp(-w)); }, 2e-6);
+}
+
+TEST(ComputeNnOps, RowAndColumnOps) {
+    RowsShape s;
+    s.rows = 301, s.cols = 1003;
+    const uint64_t n = s.rows * s.cols;
+    const Vec x = seeded(n, 18), v = seeded(s.cols, 19);  // cols > rows: long enough for both
+    const Vec rows = nn_out({x, v}, n, [&](NnRun& r) { return op_scale_rows(r.b.s, s, r.arg(0), r.arg(1), r.dst()); });
+    const Vec cols = nn_out({x, v}, n, [&](NnRun& r) { return op_scale_cols(r.b.s, s, r.arg(0), r.arg(1), r.dst()); });
+    const Vec add = nn_out({x, v}, n, [&](NnRun& r) { return op_add_rows(r.b.s, s, r.arg(0), r.arg(1), r.dst()); });
+    for (uint64_t i = 0; i < n; ++i) {
+        ASSERT_EQ(rows[i], x[i] * v[i / s.cols]);
+        ASSERT_EQ(cols[i], x[i] * v[i % s.cols]);
+        ASSERT_EQ(add[i], x[i] + v[i / s.cols]);
+    }
+}
+
+TEST(ComputeNnOps, Softmax) {
+    SoftmaxShape s;
+    s.rows = 500, s.n = 301, s.ldx = 303, s.ldy = 301, s.scale = 0.7f;
+    const Vec x = seeded(s.ldx * s.rows, 20);
+    std::vector<double> want(uint64_t{s.rows} * s.n);
+    for (uint64_t r = 0; r < s.rows; ++r) {
+        double sum = 0;
+        for (uint32_t i = 0; i < s.n; ++i) sum += std::exp(double{s.scale} * x[r * s.ldx + i]);
+        for (uint32_t i = 0; i < s.n; ++i) want[r * s.n + i] = std::exp(double{s.scale} * x[r * s.ldx + i]) / sum;
+    }
+    expect_near(nn_out({x}, want.size(), [&](NnRun& r) { return op_softmax(r.b.s, s, r.arg(0), r.dst()); }), want, 1e-6);
+}
+
+TEST(ComputeNnOps, Attention) {
+    AttentionShape s;
+    s.tq = 90, s.tk = 131, s.dim = 48, s.heads = 4, s.batch = 2;
+    s.ldq = 50, s.ldk = 48, s.ldv = 49, s.ldo = 48;
+    s.stride_q = s.tq * s.ldq, s.stride_k = 0, s.stride_v = 0, s.stride_o = s.tq * s.ldo;
+    const Vec q = seeded(2 * s.stride_q, 21), k = seeded(s.tk * s.ldk, 22), v = seeded(s.tk * s.ldv, 23);
+    std::vector<double> want(2 * s.stride_o);
+    for (uint32_t b = 0; b < 2; ++b)
+        for (uint32_t t = 0; t < s.tq; ++t)
+            for (uint32_t h = 0; h < 4; ++h) {
+                std::vector<double> p(s.tk);
+                double sum = 0;
+                for (uint32_t u = 0; u < s.tk; ++u) {
+                    double dot = 0;
+                    for (uint32_t d = h * 12; d < h * 12 + 12; ++d) dot += double{q[b * s.stride_q + t * s.ldq + d]} * k[u * s.ldk + d];
+                    sum += p[u] = std::exp(dot / std::sqrt(12.0));
+                }
+                for (uint32_t d = h * 12; d < h * 12 + 12; ++d)
+                    for (uint32_t u = 0; u < s.tk; ++u) want[b * s.stride_o + t * s.ldo + d] += p[u] / sum * v[u * s.ldv + d];
+            }
+    expect_near(nn_out({q, k, v}, want.size(), [&](NnRun& r) {
+        return op_attention(r.b.s, s, r.arg(0), r.arg(1), r.arg(2), r.dst(), r.tmp(attention_scratch(&r.b.ctx, s)));
+    }), want, 2e-5);
+}
+
+TEST(ComputeNnOps, CopyAndPermute) {
+    CopyShape c;
+    c.rows = 400, c.cols = 501, c.lds = 510, c.ldd = 503;
+    Vec x = seeded(c.rows * c.lds, 24);
+    const Vec x16 = as_half(&x);
+    const uint64_t n = (c.rows - 1) * c.ldd + c.cols;
+    const Vec from32 = nn_out({x}, n, [&](NnRun& r) { return op_copy(r.b.s, c, r.arg(0), r.dst()); });
+    const Vec from16 = nn_out({x16}, n, [&](NnRun& r) { return op_copy(r.b.s, c, half_arg(r, 0), r.dst()); });
+    for (uint64_t i = 0; i < n; ++i) {
+        const float want = i % c.ldd < c.cols ? x[i / c.ldd * c.lds + i % c.ldd] : kGuard;
+        ASSERT_EQ(from32[i], want);
+        ASSERT_EQ(from16[i], want);
+    }
+    PermuteShape p;
+    uint32_t dims[4] = {3, 17, 50, 61};
+    const Vec y = seeded(3 * 17 * 50 * 61, 25);
+    uint32_t order[4] = {0, 1, 2, 3};
+    do {  // all 24 permutations
+        std::memcpy(p.dims, dims, sizeof(dims));
+        std::memcpy(p.perm, order, sizeof(order));
+        const Vec got = nn_out({y}, y.size(), [&](NnRun& r) { return op_permute(r.b.s, p, r.arg(0), r.dst()); });
+        uint64_t at = 0;
+        uint32_t i[4];
+        for (i[0] = 0; i[0] < dims[order[0]]; ++i[0])
+            for (i[1] = 0; i[1] < dims[order[1]]; ++i[1])
+                for (i[2] = 0; i[2] < dims[order[2]]; ++i[2])
+                    for (i[3] = 0; i[3] < dims[order[3]]; ++i[3]) {
+                        uint32_t j[4];
+                        for (uint32_t a = 0; a < 4; ++a) j[order[a]] = i[a];
+                        ASSERT_EQ(got[at++], y[((j[0] * 17ull + j[1]) * 50 + j[2]) * 61 + j[3]]);
+                    }
+    } while (std::next_permutation(order, order + 4));
+}
+
+// Bad shapes, short buffers, aliasing, dtypes: refused at record time, and
+// the stream stays usable.
+TEST(ComputeNnOps, RecordersRefuseBadArguments) {
+    Bench b;
+    ASSERT_EQ(b.open(Device::CPU), DevStatus::Ok);
+    Buf x = b.upload(Vec(1000, 1.0f)), y = b.upload(Vec(1000, 0.0f)), t = b.upload(Vec(200000, 0.0f));
+    const BufArg X = buf_f32(&x), Y = buf_f32(&y), T = buf_f32(&t), none;
+    const auto bad = [&](DevStatus st) { return st == DevStatus::InvalidArg && std::strlen(b.ctx.error) > 0u && b.s->count == 0u; };
+
+    GemmShape g;
+    g.m = g.n = g.k = 10, g.lda = g.ldb = g.ldc = 10;
+    const auto gemm = [&](GemmShape s, BufArg bias, BufArg c, BufArg tmp) { return op_gemm(b.s, s, X, buf_f32(&x, 100), bias, c, tmp); };
+    GemmShape s = g;
+    s.m = 0;
+    EXPECT_TRUE(bad(gemm(s, none, Y, T)));
+    EXPECT_EQ(gemm_scratch(&b.ctx, s), 0u);
+    s = g, s.ldc = 9;
+    EXPECT_TRUE(bad(gemm(s, none, Y, T)));
+    s = g, s.batch = 2;  // c items overlap
+    EXPECT_TRUE(bad(gemm(s, none, Y, T)));
+    s = g, s.lda = UINT64_MAX;
+    EXPECT_TRUE(bad(gemm(s, none, Y, T)));
+    s = g, s.bias = GemmBias::PerRow;
+    EXPECT_TRUE(bad(gemm(s, none, Y, T))) << "bias mode without a buffer";
+    EXPECT_TRUE(bad(gemm(g, X, Y, T))) << "bias buffer without a mode";
+    EXPECT_TRUE(bad(gemm(g, none, Y, none))) << "no scratch";
+    EXPECT_TRUE(bad(gemm(g, none, Y, Y))) << "short scratch";
+    EXPECT_TRUE(bad(gemm(g, none, buf_f32(&y, 901), T))) << "past the end";
+    EXPECT_TRUE(bad(gemm(g, none, buf_f32(&y, UINT64_MAX), T)));
+    EXPECT_TRUE(bad(gemm(g, none, buf_f32(&x, 50), T))) << "output over an input";
+    EXPECT_TRUE(bad(gemm(g, none, X, T))) << "gemm in place";
+    EXPECT_TRUE(bad(gemm(g, none, buf_f16(&y), T))) << "f16 output";
+    EXPECT_TRUE(bad(gemm(g, none, BufArg{&y, 0, bolt::DType::Int8, 0}, T)));
+
+    Conv2dShape c;
+    c.cin = 4, c.cout = 4, c.w = 10, c.kw = 3;
+    Conv2dShape d = c;
+    d.kw = 11;
+    EXPECT_TRUE(bad(op_conv2d(b.s, d, X, X, none, Y, T))) << "empty output";
+    d = c, d.groups = 3;
+    EXPECT_TRUE(bad(op_conv2d(b.s, d, X, X, none, Y, T)));
+    d = c, d.opw = 1;
+    EXPECT_TRUE(bad(op_conv2d(b.s, d, X, X, none, Y, T))) << "output padding on a forward conv";
+    EXPECT_TRUE(bad(op_conv_transpose2d(b.s, d, X, X, none, Y, T))) << "output padding >= stride";
+    d = c, d.w = 1u << 26, d.kw = 1024, d.cin = 1u << 26;
+    EXPECT_TRUE(bad(op_conv2d(b.s, d, X, X, none, Y, T)));
+
+    GroupNormShape gn;
+    gn.channels = 10, gn.length = 10, gn.groups = 3;
+    EXPECT_TRUE(bad(op_group_norm(b.s, gn, X, none, none, Y)));
+    gn.groups = 1, gn.eps = std::nanf("");
+    EXPECT_TRUE(bad(op_group_norm(b.s, gn, X, none, none, Y)));
+    gn.eps = 0.0f;
+    EXPECT_TRUE(bad(op_group_norm(b.s, gn, X, none, none, buf_f32(&x, 1)))) << "partial overlap";
+    AttentionShape at;
+    at.tq = at.tk = 4, at.dim = 8, at.heads = 3, at.ldq = at.ldk = at.ldv = at.ldo = 8;
+    EXPECT_TRUE(bad(op_attention(b.s, at, X, X, X, Y, T)));
+    PermuteShape p;
+    p.dims[3] = 10, p.perm[0] = 3;
+    EXPECT_TRUE(bad(op_permute(b.s, p, X, Y))) << "repeated axis";
+    EXPECT_TRUE(bad(op_gelu(b.s, X, Y, 0)));
+    EXPECT_TRUE(bad(op_gelu(b.s, X, Y, 1001)));
+    EXPECT_TRUE(bad(op_gelu(b.s, none, Y, 10)));
+    EXPECT_TRUE(bad(op_scale_cols(b.s, RowsShape{2, 501}, X, X, Y)));
+
+    EXPECT_EQ(op_gelu(b.s, X, Y, 1000), DevStatus::Ok) << b.ctx.error;
+    EXPECT_EQ(gemm(g, none, Y, T), DevStatus::Ok) << b.ctx.error;
+    b.run();
+    for (Buf* f : {&x, &y, &t}) buf_free(&b.ctx, f);
+    b.close();
 }
 
 #if BOLT_WITH_VULKAN

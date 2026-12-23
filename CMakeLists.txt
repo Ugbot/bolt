@@ -675,9 +675,11 @@ if(BOLT_BUILD_DEVICE)
     add_library(bolt_device STATIC
         src/compute/device/device.cpp
         src/compute/device/ops.cpp
-        src/compute/device/cpu_backend.cpp)
+        src/compute/device/nn_ops.cpp
+        src/compute/device/cpu_backend.cpp
+        src/compute/device/cpu_nn_ops.cpp)
     add_library(bolt::device ALIAS bolt_device)
-    target_link_libraries(bolt_device PUBLIC bolt::core)
+    target_link_libraries(bolt_device PUBLIC bolt::core bolt::nn)
     target_include_directories(bolt_device PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>)
