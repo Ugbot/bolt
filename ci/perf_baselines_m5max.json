@@ -1,0 +1,9 @@
+{
+  "bench_nn_gemm": {
+    "op:gemm-1w attn-scores-64x2688x64": 15.575,
+    "op:gemm-1w enc-conv-384x1344x1536": 18.233,
+    "op:gemm-1w linear-2688x512x512": 16.866,
+    "op:gemm-1w square-1024": 18.064,
+    "op:gemm-1w square-512": 16.929
+  }
+}

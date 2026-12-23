@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """perf_check.py — Bolt perf regression gate.
 
-Runs the four Bolt bench binaries (bench_bolt, bench_kernels, bench_tpch_lite,
-bench_1brc), parses `ns/op` and `ns/row` metrics out of their stdout, and
+Runs the Bolt bench binaries listed in BENCHES (bench_bolt, bench_kernels,
+bench_tpch_lite, bench_1brc, bench_nn_gemm), parses `ns/op` and `ns/row` metrics out of their stdout, and
 compares against baselines in `ci/perf_baselines.json`.
 
 Modes:
@@ -42,6 +42,7 @@ BENCHES: List[Tuple[str, List[str]]] = [
     ("bench_kernels",   []),
     ("bench_tpch_lite", ["--rows", "1000000"]),
     ("bench_1brc",      ["--rows", "10000000", "--stations", "413"]),
+    ("bench_nn_gemm",   ["--gate"]),
 ]
 
 # Matches lines like:
