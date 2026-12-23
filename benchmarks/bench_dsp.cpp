@@ -3,17 +3,24 @@
 // ns per transform for Bolt's own FFT (scalar path, NEON path when built for
 // AArch64) and Apple vDSP (when built with -DBOLT_DSP_WITH_VDSP=ON), complex
 // and real-input, sizes 256..8192. Plus biquad and SVF throughput in
-// samples/s (one channel, 512-sample blocks). Best-of-N timing, 1 thread.
+// samples/s (one channel, 512-sample blocks), the LR4 crossover, and the
+// vocal kernels (pYIN, TD-PSOLA, cepstral envelope; MAXX-63) in ns per sample
+// or per frame. Best-of-N timing, 1 thread.
 //
 // Usage: bench_dsp [reps]   (default 7 timed repeats per row)
 
 #include "bolt/bolt_port.h"
 #include "bolt/kernels/dsp/biquad.h"
+#include "bolt/kernels/dsp/cepstral_envelope.h"
+#include "bolt/kernels/dsp/crossover.h"
 #include "bolt/kernels/dsp/fft.h"
 #include "bolt/kernels/dsp/fft_vdsp.h"
+#include "bolt/kernels/dsp/psola.h"
+#include "bolt/kernels/dsp/pyin.h"
 #include "bolt/kernels/dsp/svf.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -145,6 +152,72 @@ void bench_filters() {
     std::printf("svf_mod     %7.2f ns/sample  %8.1f Msamples/s\n", sm / blk, 1e3 * blk / sm);
 }
 
+void bench_crossover() {
+    const uint32_t blk = 512u;
+    std::vector<float> x(blk), lo(blk), hi(blk);
+    fill(x, 5);
+    const Lr4Coefs c = lr4_coefs(300.0f, 48000.0f);
+    Lr4 s;
+    const double t = time_ns(20000u, [&] {
+        lr4_split_block(&s, c, x.data(), lo.data(), hi.data(), blk);
+        do_not_optimize(lo[0]);
+    });
+    std::printf("lr4 split   %7.2f ns/sample  %8.1f Msamples/s\n", t / blk, 1e3 * blk / t);
+}
+
+// One second of a 200 Hz pulse-like voice at 48 kHz.
+void bench_voice() {
+    const uint32_t n = 48000u;
+    std::vector<float> x(n), y(n), sum(n), noise(n);
+    fill(noise, 6);
+    float v = 0.0f;
+    for (uint32_t i = 0; i < n; ++i) {
+        v = 0.97f * v + (i % 240u == 0u ? 1.0f : 0.0f) + 0.002f * noise[i];
+        x[i] = 0.5f * v;
+    }
+    bolt::Arena arena;
+    PyinConfig cfg;
+    cfg.max_frames = 1u + n / cfg.hop;
+    PyinPlan* p = make_pyin_plan(&arena, cfg);
+    std::vector<float> f0(cfg.max_frames);
+    std::vector<PyinCandidate> cand(kPyinThresholds);
+    const double frame = time_ns(200u, [&] {
+        const uint32_t c = pyin_frame(p, x.data(), cand.data());
+        do_not_optimize(c);
+    });
+    const double tr = time_ns(1u, [&] {
+        pyin_track(p, x.data(), n, f0.data(), nullptr);
+        do_not_optimize(f0[0]);
+    });
+    std::printf("pyin        %7.2f us/frame (candidates), %7.2f us/frame (track)  %6.0fx realtime\n",
+                frame / 1e3, tr / 1e3 / cfg.max_frames, 1e9 / tr);
+    const PsolaF0 f{f0.data(), cfg.max_frames, cfg.hop, 48000.0};
+    std::vector<PsolaMark> marks(psola_max_marks(n, 48000.0, 1000.0f));
+    uint32_t m = 0u;
+    const double mk = time_ns(1u, [&] {
+        m = psola_mark(x.data(), n, f, marks.data(), static_cast<uint32_t>(marks.size()));
+        do_not_optimize(m);
+    });
+    PsolaParams pp;
+    pp.pitch_ratio = 1.25f;
+    const double sy = time_ns(1u, [&] {
+        psola_synth(x.data(), n, marks.data(), m, f, pp, y.data(), n, sum.data());
+        do_not_optimize(y[0]);
+    });
+    std::printf("psola       %7.2f ns/sample marks, %7.2f ns/sample synth  %6.0fx realtime together\n",
+                mk / n, sy / n, 1e9 / (mk + sy));
+    CepstralPlan* c = make_cepstral_plan(&arena, 2048u);
+    std::vector<float> re(1025), im(1025), mag(1025), env(1025);
+    rfft_forward(c->fft, x.data() + 4800, re.data(), im.data());
+    for (uint32_t b = 0; b < 1025u; ++b) mag[b] = std::sqrt(re[b] * re[b] + im[b] * im[b]);
+    uint32_t it = 0u;
+    const double ce = time_ns(50u, [&] {
+        it = cepstral_envelope(c, mag.data(), cepstral_order(c, 48000.0, 200.0), env.data());
+        do_not_optimize(env[0]);
+    });
+    std::printf("cepstral    %7.2f us/envelope, n_fft 2048, %u refinements\n", ce / 1e3, it);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -159,5 +232,7 @@ int main(int argc, char** argv) {
     for (uint32_t n = 256u; n <= 8192u; n *= 2u) bench_complex(n);
     for (uint32_t n = 256u; n <= 8192u; n *= 2u) bench_real(n);
     bench_filters();
+    bench_crossover();
+    bench_voice();
     return 0;
 }

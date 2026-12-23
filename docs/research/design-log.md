@@ -2656,3 +2656,20 @@ Why: ~100 GFLOP/s per P-core (~70% of NEON peak) and 0.6-0.9 TFLOP/s on the M5 M
 build, MSVC/x86 portable. What would flip it: a workload where slot striping leaves E-cores as the tail
 (measure per-core-class weights before adding claims), or an SME path on M4+ proving worth a separate
 opt-in. Numbers in `docs/research/2026-12-21-nn-cpu-kernels.md`.
+
+## 2026-12-23 / Vocal kernels: pYIN, TD-PSOLA, true envelope, LR4 (MAXX-63)
+
+`include/bolt/kernels/dsp/{pyin,psola,cepstral_envelope,crossover}.h`, one default per family. Numbers in
+`docs/research/2026-12-23-dsp-blocks-and-vocal-kernels.md`.
+
+- Pitch: pYIN with a full Viterbi over the signal. Alternatives: plain YIN (one threshold, octave errors on
+  weak fundamentals), a fixed-lag Viterbi. The users are offline derivations, so the exact decode wins; a
+  live tracker would flip it to a fixed lag (`pyin_frame` is already realtime-safe). The price is about
+  2 bytes per 10-cent bin per frame of back pointers.
+- Pitch shifting one voice: TD-PSOLA, which keeps formants without estimating them. The phase vocoder
+  (`stretch.h`) stays the default for mixes and chords, where there is no single period. Beyond about 7
+  semitones, or for unpitched voices, phase vocoder plus `cepstral_envelope` is the one to try.
+- Envelope: the iterated true envelope, not one cepstral smoothing (which runs through the middle of the
+  harmonics) and not LPC (pulled onto single harmonics at high f0).
+- Crossover: LR4 from two SVF sections per side, not biquads, so the cutoff can move while it runs. It costs
+  an allpass on every band that skips a split. A linear-phase FIR would avoid that at the price of latency.

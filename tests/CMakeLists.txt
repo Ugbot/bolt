@@ -481,6 +481,15 @@ target_link_libraries(test_bolt_dsp_stretch
 bolt_apply_hardening(test_bolt_dsp_stretch)
 add_test(NAME test_bolt_dsp_stretch COMMAND test_bolt_dsp_stretch)
 
+# Per-sample DSP blocks (MAXX-35, MAXX-63: SVF modes, LR4) and the vocal kernels (MAXX-63: pYIN,
+# TD-PSOLA, cepstral envelope). Header-only, like the rest of kernels/dsp.
+foreach(_dsp_test IN ITEMS test_bolt_dsp_blocks test_bolt_dsp_voice)
+    add_executable(${_dsp_test} ${_dsp_test}.cpp)
+    target_link_libraries(${_dsp_test} PRIVATE bolt::kernels GTest::gtest GTest::gtest_main)
+    bolt_apply_hardening(${_dsp_test})
+    add_test(NAME ${_dsp_test} COMMAND ${_dsp_test})
+endforeach()
+
 # MAXX-103/104/105: bolt::nn CPU kernels (GEMM, conv, norms, activations,
 # softmax, attention, positional embeddings) and the STFT (kernels/dsp/stft.h).
 # Every test checks against a double-precision reference computed in the test,

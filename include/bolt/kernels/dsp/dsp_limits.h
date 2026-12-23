@@ -86,5 +86,36 @@ inline constexpr uint32_t kStftMaxNfft = 1u << kRealFftMaxLog2;
 inline constexpr uint32_t kStftMaxLength = 1u << 30;
 inline constexpr uint32_t kStftMaxFrames = 1u << 24;
 
+// ---- pYIN (pyin.h, MAXX-63) --------------------------------------------------
+
+// Analysis frame: a real-FFT size, 256 .. 16384 samples.
+inline constexpr uint32_t kPyinMinFrame = 256u;
+inline constexpr uint32_t kPyinMaxFrame = 16384u;
+// Thresholds of the beta prior. Every candidate uses up at least one, so this
+// is also the candidate cap per frame.
+inline constexpr uint32_t kPyinThresholds = 100u;
+// Candidates kept per frame to refine the decoded pitch (most probable first).
+inline constexpr uint32_t kPyinKept = 8u;
+// Pitch grid: 10 cents per bin; 1024 bins is 8.5 octaves.
+inline constexpr float kPyinCentsPerBin = 10.0f;
+inline constexpr uint32_t kPyinMaxBins = 1024u;
+// Largest pitch move between frames, in bins (2.5 semitones), each way.
+inline constexpr uint32_t kPyinReach = 25u;
+inline constexpr uint32_t kPyinMaxFrames = 1u << 22;
+
+// ---- TD-PSOLA (psola.h, MAXX-63) ---------------------------------------------
+
+inline constexpr float kPsolaMinRatio = 0.25f;   // pitch, time and formant ratios
+inline constexpr float kPsolaMaxRatio = 4.0f;
+inline constexpr float kPsolaMinPeriod = 8.0f;   // samples between marks
+inline constexpr float kPsolaMaxPeriod = 8192.0f;
+inline constexpr uint32_t kPsolaMaxSamples = 1u << 30;
+
+// ---- cepstral envelope (cepstral_envelope.h, MAXX-63) --------------------------
+
+// True-envelope refinements (two real FFTs each) before giving up on the
+// tolerance.
+inline constexpr uint32_t kCepstralMaxIterations = 64u;
+
 }  // namespace dsp
 }  // namespace bolt
