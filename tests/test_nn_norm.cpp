@@ -46,7 +46,7 @@ TEST(NnNorm, GroupNormMatchesDoubleReference) {
         }
         double worst = 0.0;
         for (size_t i = 0; i < y.size(); ++i) worst = std::fmax(worst, std::fabs(y[i] - want[i]));
-        EXPECT_LT(worst, 2e-5) << cs.c << " " << cs.groups;  // outputs are O(1)
+        EXPECT_LT(worst, 1e-5) << cs.c << " " << cs.groups;  // outputs are O(1)
     }
 }
 
@@ -59,7 +59,7 @@ TEST(NnNorm, LayerNormMatchesDoubleReference) {
     for (uint32_t r = 0; r < rows; ++r) {
         std::vector<double> want;
         ref_norm(x.data() + r * ld, d, ga.data(), be.data(), 1, 1e-5, &want);
-        for (uint32_t i = 0; i < d; ++i) EXPECT_NEAR(y[r * ld + i], want[i], 2e-5);
+        for (uint32_t i = 0; i < d; ++i) EXPECT_NEAR(y[r * ld + i], want[i], 1e-5);
         for (uint32_t i = d; i < ld; ++i) EXPECT_EQ(y[r * ld + i], -7.0f);
     }
 }
