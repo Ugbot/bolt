@@ -57,8 +57,8 @@ inline float f0_at(const PsolaF0& t, double pos) noexcept {
     assert(t.frames > 0u && t.hop > 0u);
     const double f = pos / t.hop + 0.5;
     if (!(f > 0.0)) return t.f0[0];
-    const uint32_t i = static_cast<uint32_t>(f);
-    return t.f0[i < t.frames ? i : t.frames - 1u];
+    if (f >= t.frames) return t.f0[t.frames - 1u];
+    return t.f0[static_cast<uint32_t>(f)];
 }
 
 // Voiced period in samples at pos; 0 when unvoiced.
@@ -178,7 +178,8 @@ inline uint32_t psola_mark(const float* x, uint32_t n, const PsolaF0& track, Pso
 }
 
 inline uint32_t psola_output_length(uint32_t n, float time_ratio) noexcept {
-    assert(time_ratio > 0.0f);
+    assert(n <= kPsolaMaxSamples);
+    assert(time_ratio > 0.0f && time_ratio <= kPsolaMaxRatio);
     return static_cast<uint32_t>(static_cast<double>(n) * time_ratio + 0.5);
 }
 
@@ -217,21 +218,31 @@ inline double pitch_ratio_at(const PsolaParams& p, const PsolaF0& track, double 
     if (p.ratio_track == nullptr) return p.pitch_ratio;
     const PsolaF0 r{p.ratio_track, track.frames, track.hop, track.sample_rate};
     const float v = p.pitch_ratio * f0_at(r, pos);
+    if (std::isnan(v)) return p.pitch_ratio;  // a NaN step would never reach the end of the output
     return v < kPsolaMinRatio ? kPsolaMinRatio : (v > kPsolaMaxRatio ? kPsolaMaxRatio : v);
+}
+
+// Finite and strictly increasing: what psola_mark() writes, and what keeps the synthesis moving.
+inline bool marks_ok(const PsolaMark* m, uint32_t n) noexcept {
+    assert(m != nullptr && n >= 2u);
+    bool ok = std::isfinite(m[0].pos) && std::isfinite(m[n - 1u].pos);
+    for (uint32_t i = 1; i < n; ++i) ok = ok && m[i].pos > m[i - 1u].pos;
+    return ok;
 }
 
 }  // namespace psola_detail
 
 // Resynthesise n_out = psola_output_length(n, time_ratio) samples. `sum` is n_out floats of
-// scratch. False on bad ratios or fewer than two marks; `out` is then untouched.
+// scratch. False on bad ratios, fewer than two marks or marks that do not increase; `out` is then
+// untouched. A NaN in ratio_track counts as 1.
 inline bool psola_synth(const float* x, uint32_t n, const PsolaMark* marks, uint32_t n_marks,
                         const PsolaF0& track, const PsolaParams& p, float* out, uint32_t n_out,
                         float* sum) noexcept {
     assert(x != nullptr && marks != nullptr);
     assert(out != nullptr && sum != nullptr && out != x);
-    if (n_marks < 2u || track.frames == 0u || track.hop == 0u || !psola_detail::ratio_ok(p.time_ratio) ||
+    if (n > kPsolaMaxSamples || n_marks < 2u || track.frames == 0u || track.hop == 0u || !psola_detail::ratio_ok(p.time_ratio) ||
         !psola_detail::ratio_ok(p.pitch_ratio) || !psola_detail::ratio_ok(p.formant_ratio) ||
-        n_out != psola_output_length(n, p.time_ratio)) {
+        n_out != psola_output_length(n, p.time_ratio) || !psola_detail::marks_ok(marks, n_marks)) {
         return false;
     }
     for (uint32_t i = 0; i < n_out; ++i) out[i] = sum[i] = 0.0f;

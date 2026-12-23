@@ -383,7 +383,23 @@ TEST(DspPsola, LevelStaysPutAndBadArgumentsAreRefused) {
     EXPECT_FALSE(psola_synth(x.data(), 24000, two, 2, f, p, y.data(), 24000, sum.data()));
     p.pitch_ratio = 1.0f;
     EXPECT_FALSE(psola_synth(x.data(), 24000, two, 2, f, p, y.data(), 23999, sum.data()));
+    PsolaMark stuck[3] = {{0.0, 0}, {900.0, 0}, {900.0, 0}};
+    EXPECT_FALSE(psola_synth(x.data(), 24000, stuck, 3, f, p, y.data(), 24000, sum.data()));
+    stuck[2].pos = std::nan("");
+    EXPECT_FALSE(psola_synth(x.data(), 24000, stuck, 3, f, p, y.data(), 24000, sum.data()));
     EXPECT_EQ(y[0], 9.0f);
+}
+
+TEST(DspPsola, NanInTheRatioTrackCountsAsOne) {  // it used to loop for ever
+    const std::vector<float> x = vowel(24000, [](double) { return 200.0; });
+    const Track t = track(x);
+    std::vector<float> ratio(t.f0.size(), 1.0f);
+    PsolaParams p;
+    p.ratio_track = ratio.data();
+    const std::vector<float> want = psola(x, t, p).y;
+    for (size_t i = 30; i < 50; ++i) ratio[i] = std::nanf("");
+    const std::vector<float> got = psola(x, t, p).y;
+    EXPECT_EQ(std::memcmp(got.data(), want.data(), want.size() * sizeof(float)), 0);
 }
 
 TEST(DspVoiceRealtime, NothingAllocatesAfterMake) {

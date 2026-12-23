@@ -109,7 +109,7 @@ inline constexpr float kPsolaMinRatio = 0.25f;   // pitch, time and formant rati
 inline constexpr float kPsolaMaxRatio = 4.0f;
 inline constexpr float kPsolaMinPeriod = 8.0f;   // samples between marks
 inline constexpr float kPsolaMaxPeriod = 8192.0f;
-inline constexpr uint32_t kPsolaMaxSamples = 1u << 30;
+inline constexpr uint32_t kPsolaMaxSamples = (1u << 30) - 1u;  // times kPsolaMaxRatio fits uint32_t
 
 // ---- cepstral envelope (cepstral_envelope.h, MAXX-63) --------------------------
 
