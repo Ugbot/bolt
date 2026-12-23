@@ -83,8 +83,10 @@ inline const char* check_wrapped(const uint8_t* p, uint64_t n) {
     return check_checkpoint(reinterpret_cast<const uint8_t*>(z.data()), z.size());
 }
 
-// A .boltw image with its metadata CRC repaired, for the same reason.
-inline const char* check_weights(const uint8_t* p, uint64_t n) {
+// A .boltw image with its metadata CRC repaired, for the same reason, and
+// with `own_length` its file length too, so that lengths the writer never
+// makes reach the table checks.
+inline const char* check_weights_image(const uint8_t* p, uint64_t n, bool own_length) {
     uint8_t* copy = static_cast<uint8_t*>(bolt_aligned_alloc(64, (n + 64u) / 64u * 64u));
     if (copy == nullptr) return nullptr;
     std::memcpy(copy, p, n);
@@ -92,6 +94,7 @@ inline const char* check_weights(const uint8_t* p, uint64_t n) {
         WeightsHeader h;
         std::memcpy(&h, copy, sizeof(h));
         h.meta_crc32c = 0u;
+        if (own_length) h.file_bytes = n;
         std::memcpy(copy, &h, sizeof(h));
         if (h.data_off >= sizeof(h) && h.data_off <= n) h.meta_crc32c = crc32c(copy, h.data_off);
         std::memcpy(copy, &h, sizeof(h));
@@ -106,6 +109,11 @@ inline const char* check_weights(const uint8_t* p, uint64_t n) {
     }
     bolt_aligned_free(copy);
     return nullptr;
+}
+
+inline const char* check_weights(const uint8_t* p, uint64_t n) {
+    const char* bad = check_weights_image(p, n, false);
+    return bad != nullptr ? bad : check_weights_image(p, n, true);
 }
 
 inline const char* check_any(uint8_t mode, const uint8_t* p, uint64_t n) {

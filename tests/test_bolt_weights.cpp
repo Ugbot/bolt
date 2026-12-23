@@ -288,6 +288,22 @@ TEST(BoltWeights, SignedButInconsistentMetadataIsRefused) {
     EXPECT_TRUE(corrupt([](Image& i) { std::memset(i.config(0)->key, 'k', kWeightsKeyBytes); }));
 }
 
+// A signed file that ends right after its last tensor: every other field is
+// consistent, only the length is not whole pages. Must be refused, not assert.
+TEST(BoltWeights, LengthThatIsNotWholePagesIsRefused) {
+    const Model m;
+    Image im(image_of(m));
+    const WeightsTensorEntry* last = im.tensor(im.header()->tensor_count - 1u);
+    const uint64_t end = last->offset + last->nbytes, meta = im.header()->data_off;
+    ASSERT_NE(end % kWeightsTensorAlign, 0u);
+    for (uint64_t n : {end, end + 1u, im.n - 1u}) {
+        im.n = n;
+        im.header()->file_bytes = n;
+        im.sign(meta);
+        EXPECT_EQ(im.parse(), WeightsStatus::Corrupt) << n;
+    }
+}
+
 TEST(BoltWeights, VerifyFindsDamagedTensorBytesAndGaps) {
     const Model m;
     Image im(image_of(m));

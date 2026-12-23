@@ -67,6 +67,16 @@ void hex(const uint8_t digest[32], char out[65]) noexcept {
     for (int i = 0; i < 32; ++i) std::snprintf(out + 2 * i, 3, "%02x", digest[i]);
 }
 
+// The model name is printable ASCII but may hold '"' or '\\'.
+void json_escape(const char* s, char out[2u * kWeightsModelBytes]) noexcept {
+    size_t n = 0;
+    for (size_t i = 0; i < kWeightsModelBytes && s[i] != '\0'; ++i) {
+        if (s[i] == '"' || s[i] == '\\') out[n++] = '\\';
+        out[n++] = s[i];
+    }
+    out[n] = '\0';
+}
+
 int info(const char* path) noexcept {
     WeightsFile f;
     WeightsStatus st = weights_open(path, &f);
@@ -77,11 +87,12 @@ int info(const char* path) noexcept {
         return 1;
     }
     const WeightsHeader& h = *f.view.header;
-    char sha[65];
+    char sha[65], model[2u * kWeightsModelBytes];
     hex(h.source_sha256, sha);
+    json_escape(h.model, model);
     std::printf("{\"model\":\"%s\",\"licence\":\"%s\",\"source_sha256\":\"%s\",\"tensors\":%u,\"config\":%u,"
                 "\"file_bytes\":%" PRIu64 ",\"verified\":true}\n",
-                h.model, weights_licence_name(static_cast<WeightsLicence>(h.licence)), sha, h.tensor_count,
+                model, weights_licence_name(static_cast<WeightsLicence>(h.licence)), sha, h.tensor_count,
                 h.config_count, h.file_bytes);
     weights_close(&f);
     return 0;

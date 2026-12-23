@@ -116,6 +116,7 @@ WeightsStatus check_header(const WeightsHeader& h, uint64_t size) noexcept {
     if (h.config_off != sizeof(WeightsHeader) || h.tensor_off != tensor_off) return WeightsStatus::Corrupt;
     if (h.data_off != round_up(end, kWeightsPageBytes)) return WeightsStatus::Corrupt;
     if (h.file_bytes != size || h.data_off >= size) return WeightsStatus::Corrupt;
+    if (size % kWeightsPageBytes != 0u) return WeightsStatus::Corrupt;
     return WeightsStatus::Ok;
 }
 
@@ -134,7 +135,8 @@ WeightsStatus check_tables(const WeightsView& v) noexcept {
         if (bytes == 0u || t.nbytes != bytes) return WeightsStatus::Corrupt;
         if (t.offset != at || bytes > h.file_bytes - at) return WeightsStatus::Corrupt;
         at = round_up(at + bytes, kWeightsTensorAlign);
-        // file_bytes is a multiple of 16 KiB, so rounding never passes it.
+        // check_header: file_bytes is a multiple of 16 KiB, so rounding never
+        // passes it.
         assert(at <= h.file_bytes);
     }
     return round_up(at, kWeightsPageBytes) == h.file_bytes ? WeightsStatus::Ok : WeightsStatus::Corrupt;
