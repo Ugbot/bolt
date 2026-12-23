@@ -2,14 +2,16 @@
 
 ## What Is Bolt?
 
-Bolt is a zero-dependency, header-only columnar execution core. It aims to
-be an ultra-performant Arrow replacement that is tiny and easy to build on
-Windows/MSVC, Linux, and macOS with only the C++20 standard library.
-Headers are in `include/bolt/`.
+Bolt is a zero-dependency columnar execution core: header-only hot paths plus
+compiled static libraries. It aims to be an ultra-performant Arrow replacement
+that is tiny and easy to build on Windows/MSVC, Linux, and macOS with only the
+C++20 standard library. Headers are in `include/bolt/`.
 
-Scope: **execution + wire format**. Parquet, catalog, SQL, and query
-planning live in a separate lakehouse library (user-owned) that Bolt plugs
-into via Arrow C Data Interface + the Bolt wire format.
+Scope: execution, wire format, and the I/O around them, including
+`bolt::lakehouse` (Parquet, Iceberg, Delta, catalogs, object stores),
+`bolt::ingest`, `bolt::crypto`, `bolt::net` and `bolt::obs`. SQL and query
+planning do not belong here; they live in chukonu. To find a file, grep
+`docs/BOLT_PROJECT_MAP.md`.
 
 ## Rules (Non-Negotiable)
 
@@ -102,15 +104,6 @@ parallelism is Gestalt2 `docs/research/scale-tunability-audit-2026-10.md`.
   the default won and what workload would flip the choice. Future
   tuning starts from the log so we don't re-litigate decisions.
 
-## File Structure
-
-- `bolt_types.h` — Type enum, StringView, Schema, Arrow C Data ABI structs
-- `bolt_arena.h` — Bump allocator, ArenaGuard RAII, tl_arena thread-local
-- `bolt_channel.h` — SPSC/MPSC ring buffers, cache-line padded
-- `bolt_column.h` — BoltColumn (multi-format), ColumnStats, BoltBatch (COW), BitmapIndex
-- `bolt_branchless.h` — Filter/aggregate/hash/gather kernels, micro-adaptive dispatch, predicated partition
-- `bolt_scheduler.h` — TaskRing, TaskPool, WorkerConfig, PhaseBarrier
-
 ## Key Patterns
 
 ### Venus Tick-Tock COW (from our game engine)
@@ -163,13 +156,5 @@ the build is self-contained on Windows without vcpkg.
 
 ## Use the engineering knowledge base
 
-Before any spec, design, research, estimate or new ticket, ask the machine KB:
-`eng_kb.context` on the topic and each component it touches (MCP:
-`panel_submit_task` with `capabilities_required=["eng_kb"]`, then
-`panel_get_execution`; skill `eng-kb`). Cite what it returns (title, status,
-source) or say nothing exists. Decided/implemented records are constraints;
-going against one is an explicit, argued choice. Brief subagents the same way.
-After landing work or writing a design/research doc, commit it where the KB
-reads it (docs/research, docs/plans, docs/decisions, module CLAUDE.md) and
-trigger `eng_kb.ingest`. If the KB is disabled or unreachable, say so and fall
-back to the repo's docs and the tracker.
+Before a spec, design, estimate or ticket, ask `eng_kb.context` (skill `eng-kb`) and cite it. Decided records are constraints.
+After writing a doc, commit it and trigger `eng_kb.ingest`. KB down: say so and use the repo docs and the tracker.
