@@ -532,3 +532,11 @@ legacy `schema` in either JSON member order; mixed forms require a current
 member and duplicate modern arrays refuse. Five focused regressions plus
 metadata IO23/interop4 pass in the shared Clang build. See
 [qualification](research/2026-10-30-iceberg-v1-schema-history.md).
+
+`io/bolt_weights.h` (`bolt::weights`) reads and writes `.boltw`, the mapped model-weight file;
+`io/bolt_torch_zip.h` (`bolt::torch_zip`, offline) reads PyTorch checkpoints without executing them, for
+`tools/bolt_weights_convert`. [Format and limits](research/2026-12-23-boltw-weights.md).
+
+`compute/nn_ops.h` adds the neural-net ops to `bolt::compute` streams (CPU backend so far).
+[Device layer](research/2026-12-21-compute-device-layer.md). `models/separation/` (`bolt::models`) runs HTDemucs on
+them. [Graph, checks and open items](research/2026-12-23-htdemucs-forward.md).

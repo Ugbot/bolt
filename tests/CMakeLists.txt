@@ -1408,6 +1408,26 @@ if(TARGET bolt_torch_zip)
     endif()
 endif()
 
+# MAXX-107: HTDemucs on small random networks against a double-precision
+# reference. The published weights are research-only: their test needs both
+# BOLT_ALLOW_RESEARCH_WEIGHTS and BOLT_HTDEMUCS_TH.
+option(BOLT_ALLOW_RESEARCH_WEIGHTS "Register tests that run research-only model weights" OFF)
+if(TARGET bolt_models)
+    add_executable(test_htdemucs test_htdemucs.cpp)
+    target_link_libraries(test_htdemucs PRIVATE bolt::models GTest::gtest GTest::gtest_main)
+    bolt_apply_hardening(test_htdemucs)
+    add_test(NAME test_htdemucs COMMAND test_htdemucs)
+    set_tests_properties(test_htdemucs PROPERTIES TIMEOUT 300)
+    if(BOLT_ALLOW_RESEARCH_WEIGHTS AND BOLT_HTDEMUCS_TH AND TARGET bolt_weights_convert)
+        add_executable(test_htdemucs_weights test_htdemucs_weights.cpp)
+        target_link_libraries(test_htdemucs_weights PRIVATE bolt::models)
+        bolt_apply_hardening(test_htdemucs_weights)
+        add_test(NAME test_htdemucs_weights COMMAND test_htdemucs_weights ${CMAKE_CURRENT_BINARY_DIR}/htdemucs.boltw)
+        set_tests_properties(test_htdemucs_weights PROPERTIES LABELS research_weights
+                             FIXTURES_REQUIRED htdemucs_boltw TIMEOUT 1200)
+    endif()
+endif()
+
 # Vulkan device/queue/memory scaffolding — BLLM-46. Runs against whatever
 # real Vulkan device this machine has; self-skips (GTEST_SKIP, not a
 # failure) if bolt::vulkan::available() is false.

@@ -2680,3 +2680,10 @@ needs it: the model code knows its shapes).
 
 Why: a stream still allocates nothing, and a GPU backend can pick its own conv algorithm. What would flip it: op fusion
 or automatic buffer reuse across a graph, which need an IR.
+
+## 2026-12-23 / HTDemucs: hand-written graph function, arena sized by a dry run (MAXX-107)
+
+`src/models/separation/htdemucs.cpp`. Chosen: one C++ function per layer type that records ops, run once without a
+stream to size the arena. Alternatives: a serialised graph (ONNX-like) and interpreter (an importer and an op-set to
+maintain for one model); a fixed offset table (has to be kept in step with the graph by hand). What would flip it: a
+third or fourth model that shares little with this one.

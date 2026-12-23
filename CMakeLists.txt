@@ -727,6 +727,20 @@ if(BOLT_BUILD_DEVICE)
 endif()
 
 # ---------------------------------------------------------------------------
+# bolt::models -- networks on bolt::device, weights from .boltw (MAXX-107:
+# HTDemucs source separation).
+option(BOLT_BUILD_MODELS "Build bolt::models, neural networks on bolt::device" ${BOLT_IS_TOPLEVEL})
+if(BOLT_BUILD_MODELS AND TARGET bolt_device AND TARGET bolt_weights)
+    add_library(bolt_models STATIC
+        src/models/separation/htdemucs_config.cpp
+        src/models/separation/htdemucs.cpp
+        src/models/separation/separate.cpp)
+    add_library(bolt::models ALIAS bolt_models)
+    target_link_libraries(bolt_models PUBLIC bolt::device bolt::weights bolt::kernels)
+    bolt_apply_hardening(bolt_models)
+endif()
+
+# ---------------------------------------------------------------------------
 # bolt::rocm -- ROCm/HIP matmul+dequant kernel core behind bolt::compute's
 # reserved ROCm device slot (BLLM-78).
 #
@@ -1629,7 +1643,7 @@ install(DIRECTORY include/bolt
 set(_bolt_exportable
     bolt_core bolt_kernels bolt_join bolt_wire bolt_arrow bolt_interop bolt_thread bolt_datetime bolt_unicode bolt_obs bolt bolt_nn
     bolt_entropy bolt_ribbon bolt_net bolt_crypto bolt_lakehouse
-    bolt_io bolt_io_file bolt_weights bolt_torch_zip bolt_file_read bolt_parse bolt_reactor bolt_vulkan bolt_device bolt_ingest bolt_compute_idot
+    bolt_io bolt_io_file bolt_weights bolt_torch_zip bolt_file_read bolt_parse bolt_reactor bolt_vulkan bolt_device bolt_models bolt_ingest bolt_compute_idot
     bolt_ybolt)
 ## BLLM-99: bolt_rocm is an IMPORTED target (built via a direct clang++
 ## invocation, not enable_language(HIP) -- see that block's own comment) --
