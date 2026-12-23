@@ -3,6 +3,7 @@
 #include "bolt/models/separation/htdemucs_config.h"
 
 #include <cassert>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -44,12 +45,16 @@ struct Reader {
         else if (x < int64_t{lo} || x > int64_t{hi}) refuse(ModelStatus::Unsupported, key, "out of range");
         return ok ? static_cast<uint32_t>(x) : lo;
     }
-    float real(const char* key) noexcept {
+    // Finite and in float range, so a caller may narrow it.
+    double real(const char* key) noexcept {
         double x = 0.0;
         int64_t i = 0;
         if (io::weights_config_int(*v, key, &i)) x = static_cast<double>(i);
-        else if (!io::weights_config_float(*v, key, &x) || !std::isfinite(x)) refuse(ModelStatus::BadWeights, key, "missing or not a number");
-        return static_cast<float>(x);
+        else if (!io::weights_config_float(*v, key, &x) || !(std::fabs(x) <= double{FLT_MAX})) {
+            refuse(ModelStatus::BadWeights, key, "missing or not a number");
+            x = 0.0;
+        }
+        return x;
     }
     void flag(const char* key, bool want) noexcept {
         bool x = false;
@@ -73,7 +78,7 @@ void read_segment(Reader* r, HtdemucsConfig* c) noexcept {
     if (e != nullptr && e->type == static_cast<uint32_t>(io::WeightsConfigType::Fraction) && e->i[1] > 0) {
         samples = static_cast<double>(e->i[0]) * c->samplerate / static_cast<double>(e->i[1]);
     } else {
-        samples = std::floor(double{r->real("segment")} * c->samplerate);
+        samples = std::floor(r->real("segment") * c->samplerate);  // Python: int(segment * samplerate)
     }
     if (!(samples >= c->nfft && samples <= kHtdemucsMaxSegment)) return r->refuse(ModelStatus::Unsupported, "segment", "out of range");
     c->segment = static_cast<uint32_t>(samples);
@@ -149,18 +154,18 @@ bool htdemucs_config_parse(const io::WeightsView& view, HtdemucsConfig* out, Mod
     c.nfft = r.count("nfft", 64, kHtdemucsMaxNfft);
     c.hop = c.nfft / 4u;
     c.kernel = r.count("kernel_size", 2, 64);
-    c.stride = r.count("stride", 1, 32);
+    c.stride = r.count("stride", 2, 32);  // 1 would leave no padding (kernel / 4)
     c.dconv_depth = r.count("dconv_depth", 1, kHtdemucsMaxDconvDepth);
     c.dconv_comp = r.count("dconv_comp", 1, 64);
     c.bottom_channels = r.count("bottom_channels", 4, kHtdemucsMaxChannels);
     c.t_layers = r.count("t_layers", 1, kHtdemucsMaxTransformer);
     c.t_heads = r.count("t_heads", 1, 64);
     c.samplerate = r.count("samplerate", 1, 1u << 20);
-    c.freq_emb = r.real("freq_emb") * r.real("emb_scale");
-    c.max_period = r.real("t_max_period");
-    c.weight_pos_embed = r.real("t_weight_pos_embed");
-    const float hidden = r.real("t_hidden_scale") * static_cast<float>(c.bottom_channels);
-    if (!(hidden >= 1.0f && hidden <= 65536.0f)) r.refuse(ModelStatus::Unsupported, "t_hidden_scale", "out of range");
+    c.freq_emb = static_cast<float>(r.real("freq_emb")) * static_cast<float>(r.real("emb_scale"));
+    c.max_period = static_cast<float>(r.real("t_max_period"));
+    c.weight_pos_embed = static_cast<float>(r.real("t_weight_pos_embed"));
+    const double hidden = r.real("t_hidden_scale") * c.bottom_channels;  // Python: int(dim * hidden_scale)
+    if (!(hidden >= 1.0 && hidden <= 65536.0)) r.refuse(ModelStatus::Unsupported, "t_hidden_scale", "out of range");
     c.t_hidden = r.ok ? static_cast<uint32_t>(hidden) : 0u;
     if (!(c.max_period > 1.0f)) r.refuse(ModelStatus::Unsupported, "t_max_period", "out of range");
     if (r.ok) check_variant(&r, c);

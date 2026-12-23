@@ -276,6 +276,26 @@ TEST(HtdemucsLoad, EveryMissingOrMisshapenTensorIsRefused) {
     EXPECT_EQ(htdemucs_load("/nonexistent.boltw", &f.ctx, {}, &f.model, &f.err), ModelStatus::IoError);
 }
 
+// Without padding (kernel / 4 == 0) a layer does not keep bins / stride, so
+// the layout would not match the convolutions. Every tensor shape agrees here.
+TEST(HtdemucsLoad, StrideOneIsRefused) {
+    Spec s;
+    s.stride = 1, s.kernel = 2;
+    Fixture f;
+    EXPECT_EQ(f.load(make_params(s, 15), make_config(s)), ModelStatus::Unsupported);
+}
+
+// Demucs takes int(segment * samplerate) in double precision; 0.7f * 1000
+// is below 700.
+TEST(HtdemucsLoad, FloatSegmentIsNotNarrowed) {
+    const Spec s;
+    std::vector<WeightsConfigEntry> c = make_config(s);
+    for (WeightsConfigEntry& e : c) if (std::strcmp(e.key, "segment") == 0) e = entry("segment", WeightsConfigType::Float, 0, 0.7);
+    Fixture f;
+    ASSERT_EQ(f.load(make_params(s, 16), c), ModelStatus::Ok) << f.err.text;
+    EXPECT_EQ(htdemucs_config(f.model).segment, 700u);
+}
+
 TEST(HtdemucsLoad, OtherConfigurationsAreRefused) {
     const Spec s;
     const Params p = make_params(s, 14);
@@ -298,6 +318,7 @@ TEST(HtdemucsLoad, OtherConfigurationsAreRefused) {
     EXPECT_EQ(status("depth", set(4)), ModelStatus::Unsupported);
     EXPECT_EQ(status("depth", set(int64_t{1} << 40)), ModelStatus::Unsupported);
     EXPECT_EQ(status("t_heads", set(3)), ModelStatus::Unsupported);
+    EXPECT_EQ(status("freq_emb", [](WeightsConfigEntry& e) { e.f = 1e300; }), ModelStatus::BadWeights);
     EXPECT_EQ(status("segment", set(1)), ModelStatus::Unsupported);
     EXPECT_EQ(status("sources", set(9)), ModelStatus::BadWeights);
     EXPECT_EQ(status("channels", set(16)), ModelStatus::BadWeights);  // shapes disagree

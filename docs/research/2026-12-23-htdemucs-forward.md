@@ -13,7 +13,7 @@ Target `bolt::models` (`BOLT_BUILD_MODELS`, on when Bolt is top level): `models/
 - The configuration comes from the `.boltw` file. Variants with another graph (Wiener masking, band-split layers,
   norms in the encoder, sparse attention, ...) are refused, and so is a file with a tensor the graph does not read.
 - One device buffer holds everything that is not a weight matrix. Its layout comes from running the graph function
-  once without a stream, so sizing and execution cannot drift apart. A chunk allocates nothing (tested).
+  once without a stream, so sizing and execution cannot drift apart. A chunk makes no `operator new` call (tested).
 - Weight matrices are read in place from the mapped file as F16; vectors are widened once at load.
 - A frequency-branch DConv runs as 1x3 convolutions with per-row group norm, without Demucs' two permutes. The padded
   transposed convolution replaces Demucs' transpose-then-cut.
