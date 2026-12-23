@@ -27,6 +27,8 @@
 namespace bolt {
 namespace dsp {
 
+inline constexpr uint32_t kPairMaxBins = 1u << kPairFreqBits;
+
 struct PairHashConfig {
     uint32_t dt_min = 1u;      // target zone, frames after the anchor, inclusive
     uint32_t dt_max = 200u;
@@ -62,7 +64,7 @@ struct PairHashOps<IsaScalar> {
         uint32_t got = 0u;
         for (; j < n && got < want && t[j] - t1 <= c.dt_max; ++j) {
             const uint32_t df = f[j] > f1 ? f[j] - f1 : f1 - f[j];
-            if (t[j] - t1 >= c.dt_min && df <= c.df_max) idx[got++] = j;
+            if (t[j] - t1 >= c.dt_min && df <= c.df_max && f[j] < kPairMaxBins) idx[got++] = j;
         }
         return got;
     }
@@ -75,12 +77,15 @@ struct PairHashOps<IsaNeon> {
                          uint32_t f1, const PairHashConfig& c, uint32_t want, uint32_t* idx) noexcept {
         const uint32x4_t vt = vdupq_n_u32(t1), vf = vdupq_n_u32(f1), hi = vdupq_n_u32(c.dt_max);
         const uint32x4_t lo = vdupq_n_u32(c.dt_min), df = vdupq_n_u32(c.df_max);
+        const uint32x4_t bins = vdupq_n_u32(kPairMaxBins);
         uint32_t got = 0u;
         for (; j + 4u <= n && got < want; j += 4u) {
             const uint32x4_t dt = vsubq_u32(vld1q_u32(t + j), vt);
             const uint32x4_t in = vcleq_u32(dt, hi);
             uint32x4_t ok = vandq_u32(in, vcgeq_u32(dt, lo));
-            ok = vandq_u32(ok, vcleq_u32(vabdq_u32(vld1q_u32(f + j), vf), df));
+            const uint32x4_t fj = vld1q_u32(f + j);
+            ok = vandq_u32(ok, vcleq_u32(vabdq_u32(fj, vf), df));
+            ok = vandq_u32(ok, vcltq_u32(fj, bins));
             if (vmaxvq_u32(ok) != 0u) {
                 uint32_t lane[4];
                 vst1q_u32(lane, ok);
@@ -98,7 +103,7 @@ struct PairHashOps<IsaNeon> {
 // Pairs of the anchors [begin, end) among n peaks into out[0..cap). Returns the count, stopping when
 // `cap` is reached (cap = (end - begin) * fan_out always suffices), or 0 on a bad config. Streaming:
 // call it for anchors whose zone is complete, i.e. frame[n - 1] > frame[end - 1] + dt_max. Peaks at
-// bins past 1023 do not fit the hash and are skipped.
+// bins past 1023 do not fit the hash: they are skipped and do not count towards fan_out.
 template <class Isa = DefaultIsa>
 inline uint32_t pair_hash_emit(const uint32_t* frame, const uint32_t* bin, uint32_t n, uint32_t begin,
                                uint32_t end, const PairHashConfig& c, PairHash* out,
@@ -106,15 +111,14 @@ inline uint32_t pair_hash_emit(const uint32_t* frame, const uint32_t* bin, uint3
     assert((frame != nullptr && bin != nullptr) || n == 0u);
     assert(begin <= end && end <= n && (out != nullptr || cap == 0u));
     if (!pair_hash_config_ok(c)) return 0u;
-    constexpr uint32_t kBins = 1u << kPairFreqBits;
     uint32_t idx[kPairMaxFanOut];
     uint32_t count = 0u;
     for (uint32_t i = begin; i < end; ++i) {
         assert(i == 0u || frame[i] >= frame[i - 1u]);
-        if (bin[i] >= kBins) continue;
+        if (bin[i] >= kPairMaxBins) continue;
         const uint32_t got = PairHashOps<Isa>::scan(frame, bin, i + 1u, n, frame[i], bin[i], c, c.fan_out, idx);
         for (uint32_t k = 0; k < got; ++k) {
-            if (bin[idx[k]] >= kBins) continue;
+            assert(bin[idx[k]] < kPairMaxBins);
             if (count == cap) return count;
             out[count++] = PairHash{pair_hash_pack(bin[i], bin[idx[k]], frame[idx[k]] - frame[i]), frame[i]};
         }

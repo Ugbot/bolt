@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <tuple>
 #include <vector>
 
@@ -238,6 +239,21 @@ TEST(DspPeaks2d, CrowdedFrameKeepsTheStrongest) {
     EXPECT_GE(least, 68.0f);
 }
 
+TEST(DspPeaks2d, NonFiniteRowsDoNotEndDetection) {
+    Rng rng(15);
+    const uint32_t w = small_config().bin_hi - small_config().bin_lo;
+    std::vector<float> rows(size_t{3000} * w);
+    for (float& v : rows) v = -30.0f + 25.0f * rng.next();
+    const float inf = std::numeric_limits<float>::infinity();
+    rows[size_t{1000} * w + 5] = -inf;
+    rows[size_t{1100} * w + 60] = std::numeric_limits<float>::quiet_NaN();
+    rows[size_t{1200} * w + 100] = inf;
+    bolt::Arena arena;
+    const Peaks got = pick_db(make_peaks2d_plan(&arena, small_config()), rows);
+    const auto late = std::count_if(got.begin(), got.end(), [](const Peak2d& k) { return k.frame >= 2000; });
+    EXPECT_NEAR(static_cast<double>(late) / 1000.0, 0.5, 0.125);  // the target rate, in the last third
+}
+
 TEST(DspPeaks2d, LogPowerMatchesLibm) {
     Rng rng(5);
     std::vector<float> re(4099), im(4099), db(4099);
@@ -350,6 +366,17 @@ TEST(DspPairHash, StreamingInPiecesGivesTheSamePairs) {
     PairHashConfig bad;
     bad.dt_max = 4096;
     EXPECT_EQ(pair_hash_emit(c.t.data(), c.f.data(), n, 0, n, bad, few, 3), 0u);
+}
+
+TEST(DspPairHash, BinsThatDoNotFitDoNotUseUpTheFanOut) {
+    // Five unhashable targets come first, then two good ones.
+    const uint32_t t[8] = {0, 1, 1, 1, 1, 1, 2, 3}, f[8] = {1000, 1024, 1030, 1040, 1050, 1060, 990, 1010};
+    PairHash a[5], b[5];
+    ASSERT_EQ(pair_hash_emit<IsaScalar>(t, f, 8, 0, 1, PairHashConfig{}, a, 5), 2u);
+    EXPECT_EQ(a[0].hash, pair_hash_pack(1000, 990, 2));
+    EXPECT_EQ(a[1].hash, pair_hash_pack(1000, 1010, 3));
+    ASSERT_EQ(pair_hash_emit(t, f, 8, 0, 1, PairHashConfig{}, b, 5), 2u);
+    EXPECT_EQ(std::memcmp(a, b, 2 * sizeof(PairHash)), 0);
 }
 
 // Peaks -> pairs of a noisy, offset excerpt: matching hashes agree on one time offset.

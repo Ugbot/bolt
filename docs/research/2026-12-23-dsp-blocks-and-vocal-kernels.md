@@ -24,6 +24,9 @@ Written from the papers named in each header. Measured on synthetic vowels (thre
 - **Cepstral envelope**: within 3.2 dB of the synthesis formant curve at every harmonic up to 4 kHz.
 - **LR4**: -6.02 dB at the cutoff on both sides; 2- and 3-band sums flat within 0.01 dB.
 
+`psola_synth` refuses marks that do not increase, and reads a NaN in the ratio track as 1; before the review a
+NaN there made it loop for ever in a release build.
+
 Not measured: real voices, and nobody has listened to a PSOLA render yet.
 
 Speed, M5 Max, one thread, shared machine (load average about 35), `bench_dsp 9`:
@@ -57,6 +60,8 @@ Measured on synthetic signals by `tests/test_bolt_dsp_fingerprint.cpp`:
 - Peaks equal a brute-force neighbourhood search on rows full of ties, for time radius 1-11 and random
   frequency radius. 181 of 183 tone bursts found at 25 peaks/s. The density settles at 0.199-0.200 per frame
   for a target of 0.2, on white and on low-passed noise.
+- `peaks2d_push_db` clamps its input to [-200, 1000] dB, NaN to the floor. One -inf (a plain log of an empty
+  bin) used to make the band mean NaN and end detection in that band until a reset.
 - Pairs: an 8 s excerpt at half level with added noise gives 122 matching hashes, 120 of them on the right
   offset.
 - Quads: with time and frequency scaled by (1.08, 1.00), (0.92, 1.06) and (1.30, 0.94), 100%, 99% and 93% of
@@ -93,7 +98,9 @@ golden renders were not run against this branch. The bits depend on the C librar
 `log2`, as they did before.
 
 `Fdn8::init` takes memory from the caller (`Fdn8::floats(rate)` floats) in place of the original's private
-carver; the line lengths and order are the same.
+carver; the line lengths and order are the same. It also resets the network, so a second `init` at
+another sample rate does not keep the old line lengths (the review found it did). `lfo_shape_from` checks its
+range before the integer cast; every finite input that was in range gives the same shape.
 
 Measured by `tests/test_bolt_dsp_blocks.cpp`:
 

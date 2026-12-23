@@ -42,6 +42,7 @@ namespace dsp {
 
 // Log power of an empty bin, and the level of rows outside the signal.
 inline constexpr float kPeaksFloorDb = -200.0f;
+inline constexpr float kPeaksCeilingDb = 1000.0f;
 inline constexpr float kPeaksNoRow = -1e30f;
 
 struct Peaks2dConfig {
@@ -398,7 +399,7 @@ inline uint32_t emit(Peaks2dPlan* p, uint32_t t, Peak2d* out) noexcept {
 
 }  // namespace peaks_detail
 
-// Push one row of log power: db[0 .. bin_hi - bin_lo), bin bin_lo first. `out` holds
+// Push one row of log power: db[0 .. bin_hi - bin_lo), bin bin_lo first; any float is safe. `out` holds
 // kPeaksMaxPerFrame peaks; returns how many were found, all in frame (rows pushed so far) - 1 - T.
 template <class Isa = DefaultIsa>
 inline uint32_t peaks2d_push_db(Peaks2dPlan* p, const float* db, Peak2d* out) noexcept {
@@ -406,7 +407,12 @@ inline uint32_t peaks2d_push_db(Peaks2dPlan* p, const float* db, Peak2d* out) no
     assert(out != nullptr && p->pushed < UINT32_MAX);
     const uint32_t t = p->pushed++;
     float* lv = peaks_detail::row(p, p->level, t);
-    std::memcpy(lv, db, sizeof(float) * p->width);
+    // Into [-200, 1000] dB, NaN to the floor: one -inf (a plain log of an empty bin) or NaN would stay
+    // in the band mean for good and end all detection.
+    for (uint32_t i = 0; i < p->width; ++i) {
+        const float v = db[i] > kPeaksFloorDb ? db[i] : kPeaksFloorDb;
+        lv[i] = v < kPeaksCeilingDb ? v : kPeaksCeilingDb;
+    }
     peaks_detail::spread_row<Isa>(p, lv, peaks_detail::row(p, p->spread, t));
     peaks_detail::update_thresholds(p, lv, t == 0u);
     return peaks_detail::emit<Isa>(p, t, out);
