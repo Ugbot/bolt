@@ -82,13 +82,13 @@ bool run(Problem& p, const NnParallel* par) {
 TEST(NnAttention, SelfAttentionMatchesDoubleReference) {
     Problem p = make(200, 200, 64, 8, 1);  // 200 = 3 full query blocks + a ragged one
     ASSERT_TRUE(run(p, nullptr));
-    EXPECT_LT(check(p), 1e-4);
+    EXPECT_LT(check(p), 1e-5);
 }
 
 TEST(NnAttention, CrossAttentionMatchesDoubleReference) {
     Problem p = make(37, 150, 96, 4, 2);  // tq != tk
     ASSERT_TRUE(run(p, nullptr));
-    EXPECT_LT(check(p), 1e-4);
+    EXPECT_LT(check(p), 1e-5);
     Problem one = make(5, 1, 8, 1, 3);    // single key: out = v
     ASSERT_TRUE(run(one, nullptr));
     for (uint32_t i = 0; i < 5; ++i) {
@@ -99,7 +99,7 @@ TEST(NnAttention, CrossAttentionMatchesDoubleReference) {
 TEST(NnAttention, HtdemucsSizedHeadsMatchReference) {
     Problem p = make(130, 300, 512, 8, 4);
     ASSERT_TRUE(run(p, nullptr));
-    EXPECT_LT(check(p), 1e-4);
+    EXPECT_LT(check(p), 1e-5);
 }
 
 TEST(NnAttention, BitIdenticalForAnySlotCount) {

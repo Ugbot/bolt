@@ -2657,6 +2657,50 @@ build, MSVC/x86 portable. What would flip it: a workload where slot striping lea
 (measure per-core-class weights before adding claims), or an SME path on M4+ proving worth a separate
 opt-in. Numbers in `docs/research/2026-12-21-nn-cpu-kernels.md`.
 
+## 2026-12-23 / Vocal kernels: pYIN, TD-PSOLA, true envelope, LR4 (MAXX-63)
+
+`include/bolt/kernels/dsp/{pyin,psola,cepstral_envelope,crossover}.h`, one default per family. Numbers in
+`docs/research/2026-12-23-dsp-blocks-and-vocal-kernels.md`.
+
+- Pitch: pYIN with a full Viterbi over the signal. Alternatives: plain YIN (one threshold, octave errors on
+  weak fundamentals), a fixed-lag Viterbi. The users are offline derivations, so the exact decode wins; a
+  live tracker would flip it to a fixed lag (`pyin_frame` is already realtime-safe). The price is about
+  2 bytes per 10-cent bin per frame of back pointers.
+- Pitch shifting one voice: TD-PSOLA, which keeps formants without estimating them. The phase vocoder
+  (`stretch.h`) stays the default for mixes and chords, where there is no single period. Beyond about 7
+  semitones, or for unpitched voices, phase vocoder plus `cepstral_envelope` is the one to try.
+- Envelope: the iterated true envelope, not one cepstral smoothing (which runs through the middle of the
+  harmonics) and not LPC (pulled onto single harmonics at high f0).
+- Crossover: LR4 from two SVF sections per side, not biquads, so the cutoff can move while it runs. It costs
+  an allpass on every band that skips a split. A linear-phase FIR would avoid that at the price of latency.
+
+## 2026-12-23 / Fingerprint kernels: peaks2d, pair_hash, quad_hash (MAXX-81)
+
+`include/bolt/kernels/dsp/{peaks2d,pair_hash,quad_hash}.h`; numbers in
+`docs/research/2026-12-23-dsp-blocks-and-vocal-kernels.md`.
+
+- Max filter: frequency by window doubling (log2 passes, vectorises), time by a direct max over the 2T + 1
+  kept rows. A two-stack or van Herk filter would be O(1) in T; worth it only past T of about 16.
+- Threshold: band mean plus a margin steered to a target peak rate. A fixed margin gives a density that
+  follows the material; keeping the N strongest per second needs a buffer and adds latency.
+- `quad_hash` defaults to the scalar path even on AArch64, the first kernel here to do so: a box test runs
+  over a handful of candidates, and the hand-written NEON was 5-20% slower. A much larger candidate cap
+  (`kQuadMaxCandidates`, 64) could flip it.
+- The quad hash is four floats for a range search, not a quantised key: a quantised key loses the quads that
+  sit on a cell edge unless every query probes the neighbouring cells.
+
+## 2026-12-23 / Per-sample DSP blocks moved from music-maxxing (MAXX-35)
+
+`include/bolt/kernels/dsp/{delay_line,lfo,envelope,hilbert,oversample,pitch_shifter,fdn8}.h`; numbers in
+`docs/research/2026-12-23-dsp-blocks-and-vocal-kernels.md`.
+
+- Kept as small structs with inline methods, not plans plus free functions: they are ticked per sample inside
+  someone else's loop, and the source expressions had to stay as they were for the output bits to match.
+- Scalar only. The feedback in the Hilbert, FDN and allpass loops leaves little to vectorise in one channel;
+  the oversampler FIR could use NEON, but summing in another order changes the bits, so it needs a second,
+  opt-in path.
+- `Fdn8` takes caller memory (`floats()` / `init()`), like `DelayLine::attach`, so no arena is needed.
+
 ## 2026-12-23 / Weight files: own canonical .boltw, checkpoint parser kept out of the runtime (MAXX-102)
 
 `include/bolt/io/bolt_weights.h`, `bolt_torch_zip.h`. Chosen: a fixed-record binary file with sorted tables and one

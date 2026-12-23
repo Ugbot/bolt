@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <new>
 
 namespace bolt::ingest::parquet {
 namespace {
@@ -188,7 +189,9 @@ static ParquetSourceStatus read_meta_source(const ParquetByteSource* source,
     if (status != Status::Ok) return status;
     auto* staged = arena->allocate_array<PqMeta>(1);
     if (staged == nullptr) return Status::Capacity;
-    *staged = PqMeta{};
+    // Construct in place (MAXX-36): `*staged = PqMeta{}` builds the ~720 KB value as a stack
+    // temporary at -O0, past BOLT_FRAME_BUDGET_BYTES.
+    new (staged) PqMeta{};
     status = parquet_read_meta_slice(w->bytes, length, arena, staged);
     if (status != Status::Ok) return status;
     if constexpr (FlatStrict) {

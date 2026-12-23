@@ -6,7 +6,7 @@ CI tooling that isn't part of the main build. See
 ## `perf_check.py`
 
 Bolt perf regression gate. Runs `bench_bolt`, `bench_kernels`,
-`bench_tpch_lite`, `bench_1brc` and compares their `ns/op` and `ns/row`
+`bench_tpch_lite`, `bench_1brc`, `bench_nn_gemm --gate` and compares their `ns/op` and `ns/row`
 metrics against `perf_baselines.json`. Fails if any metric regresses by
 more than 5%.
 
@@ -37,4 +37,21 @@ Committed baselines for the perf gate. Shape:
 }
 ```
 
-Keys are `"<unit>:<bench-line-name>"`; values are ns per unit.
+## `perf_baselines_m5max.json`
+
+The same shape for an Apple M5 Max, where `bolt::nn` runs its NEON kernels (the
+Linux runner is x86 and runs the scalar ones, so the numbers do not transfer).
+CI does not read it; check a kernel change on that machine with
+
+```bash
+python3 ci/perf_check.py --build-dir <release build> \
+  --baselines ci/perf_baselines_m5max.json \
+  --skip bench_bolt --skip bench_kernels --skip bench_tpch_lite --skip bench_1brc
+```
+
+It holds `bench_nn_gemm --gate` only (MAXX-104): one worker, weight prepacked, ns
+per 1024 multiply-adds; best of 25, taken 2026-12-23 on a shared, heavily loaded
+machine (load average ~100), so re-record it on an idle one. The Linux file has no gemm entry yet, so the runner prints
+those metrics as `[new]` until someone records them there.
+
+Keys in both files are `"<unit>:<bench-line-name>"`; values are ns per unit.

@@ -43,15 +43,17 @@ Header-only, target `bolt::nn` (INTERFACE, links `bolt::core` + `bolt::kernels`)
 - GEMM, conv, conv-transpose: max |c - ref| / sum|a_ik b_kj| < 1e-5 over 10 GEMM shapes (edges, KC
   crossings, all transposes) and the Demucs conv shapes; f16-stored weights equal the f32 path on the
   rounded weights.
-- Attention: < 1e-4 relative to sum|p v| (layer level).
-- GroupNorm/LayerNorm: < 2e-5 absolute on O(1) outputs, with inputs offset by 100 to defeat a one-pass
-  variance.
+- Attention: < 1e-5 relative to sum|p v| (layer level). Measured worst 7.3e-7 (512-wide, 8 heads).
+- GroupNorm/LayerNorm: < 1e-5 absolute on O(1) outputs, with inputs offset by 100 to defeat a one-pass
+  variance. Measured worst 6.5e-6 (GroupNorm, offset inputs) and 2.7e-7 (LayerNorm).
 - exp_f32 rel < 3e-7; erf_f32 abs < 5e-7; GELU rel 1e-5 plus |x| * 5e-7 (the 1 + erf cancellation for
   x << 0 is the same in torch's float GELU).
 - STFT within 2e-5 of a direct double DFT at n_fft 4096 / hop 1024; istft matches a double OLA reference
-  on arbitrary (inconsistent) spectra; round trip is identity to 2e-6. `demucs_spec` matches a double
+  on arbitrary (inconsistent) spectra; round trip is identity to 1e-6 (measured worst 2.4e-7). `demucs_spec` matches a double
   re-statement of `pad1d` + `spectro` + crop, including the short-signal zero-extend rule;
   `demucs_ispec` equals `istft` with the padding spelled out, bit for bit.
+- The three "measured worst" figures are the maximum over four builds: arm64 -O3 and -O1, x86-64 -O2 and
+  x86-64 -O3 -mavx2 -mfma (the x86 ones under Rosetta 2), 2026-12-23. MSVC was not measured locally.
 - One torch detail worth knowing: a C2R inverse ignores the imaginary parts of the DC and Nyquist bins;
   Bolt's `rfft_inverse` does not, so `stft_inverse` clears them.
 - Also: Demucs' `_ispec(_spec(x))` is not an identity at the edges (two zeroed frames each side still
@@ -78,6 +80,8 @@ split, SME/AMX (Accelerate's path; would need its own decision), fp16 FMLA, a la
   O(mk + kn) and makes one micro-kernel serve every transpose and dtype.
 - f16 weights are widened at pack time, not in the micro-kernel: prepacked weights are f32 in memory
   (htdemucs: ~170 MB), the inner loop stays one instruction mix. An f16-in-kernel variant would halve
-  weight memory for per-call packing; not needed while weights are prepacked.
+  weight memory for per-call packing; not needed while weights are prepacked. MAXX-104 asked for an fp16
+  FMLA switch; it is dropped for this reason, not deferred: FMLA on f16 lanes would also break the 1e-5
+  bound (f16 has an 11-bit significand).
 - Attention keeps only QB = 64 query rows of scores per slot: workspace O(slots * 64 * tk) instead of
   O(tq * tk) per head.
