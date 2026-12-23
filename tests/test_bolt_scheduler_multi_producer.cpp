@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <thread>
 #include <vector>
 
@@ -179,3 +180,40 @@ TEST(BoltSchedulerMultiProducer, WaitAllWaitsForTheCallersOwnTasks) {
 }
 
 }  // namespace
+
+#if !defined(_WIN32)   // needs a per-thread CPU clock
+// A caller waiting on long tasks gives its core back (G2LAUNCH-314: every process of a cluster burned one).
+TEST(BoltSchedulerMultiProducer, WaitAllParks) {
+    bolt::Scheduler sched;
+    ASSERT_TRUE(sched.init(2));
+    sched.submit([](void*) noexcept { std::this_thread::sleep_for(std::chrono::milliseconds(300)); }, nullptr);
+    timespec a{}, b{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &a);
+    sched.wait_all();
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &b);
+    const long long cpu_us = (b.tv_sec - a.tv_sec) * 1000000ll + (b.tv_nsec - a.tv_nsec) / 1000;
+    EXPECT_LT(cpu_us, 30000);
+    sched.shutdown();
+}
+#endif
+
+// No wake is lost however the last task and the waiter's park interleave.
+TEST(BoltSchedulerMultiProducer, WaitAllNeverMissesTheLastTask) {
+    bolt::Scheduler sched;
+    ASSERT_TRUE(sched.init(2));
+    std::atomic<uint32_t> ran{0};
+    auto body = [&](uint32_t salt) {
+        for (uint32_t i = 0; i < 20000; ++i) {
+            for (uint32_t k = 0; k < 1u + (i + salt) % 3u; ++k)
+                sched.submit([](void* p) noexcept { static_cast<std::atomic<uint32_t>*>(p)->fetch_add(1); }, &ran);
+            sched.wait_all();
+        }
+    };
+    std::thread other(body, 1u);
+    body(0u);
+    other.join();
+    uint32_t want = 0;
+    for (uint32_t i = 0; i < 20000; ++i) want += 2u + i % 3u + (i + 1u) % 3u;
+    EXPECT_EQ(ran.load(), want);
+    sched.shutdown();
+}

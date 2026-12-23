@@ -27,7 +27,9 @@ namespace bolt::net {
 //                         null-terminated, ≤255 chars.
 // `ca_path`             — PEM file or hashed-dir of trust roots; empty
 //                         string ("") = fall back to OpenSSL's default
-//                         system trust store (`SSL_CTX_set_default_verify_paths`).
+//                         system trust store (`SSL_CTX_set_default_verify_paths`),
+//                         plus the RHEL / SUSE root bundle when that store has no
+//                         file and SSL_CERT_FILE / SSL_CERT_DIR are unset.
 // `client_cert_path` /
 // `client_key_path`     — mTLS client cert + private key (PEM). Both
 //                         empty = no client cert.

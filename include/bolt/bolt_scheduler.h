@@ -12,6 +12,8 @@
 #include "bolt/bolt_budget.h"
 #include "bolt/bolt_channel.h"
 #include "bolt/bolt_config.h"
+#include "bolt/bolt_event_count.h"
+#include "bolt/bolt_park.h"
 #include "bolt/bolt_port.h"
 #include "bolt/bolt_topology.h"
 #include "bolt/api/core/stacked_thread.h"
@@ -172,10 +174,12 @@ typedef void (*ColumnTaskFn)(const void* read_batch, void* write_batch,
                              uint32_t start, uint32_t end,
                              float delta_time, uint32_t thread_id) noexcept;
 
+namespace sched_group { struct Slot; }
+
 struct Task {
     TaskFn fn;
     void*  arg;
-    std::atomic<uint64_t>* group;   // submitter's completion count, or nullptr
+    sched_group::Slot* group;       // submitter's completion group, or nullptr
     QueryCtx* query;                // submitter's running query, or nullptr
 };
 
@@ -190,9 +194,37 @@ inline constexpr uint32_t kClaimProbes = 64;
 struct alignas(bolt::config::kCacheIsolationBytes) Slot {
     std::atomic<uint64_t> pending{0};
     std::atomic<uint32_t> owned{0};
+    EventCount            idle;   // wait_all parks here; notified when pending reaches 0
+
+    // One task of the group is done. The slot is static, so the notify may outlive the waiter it lets go.
+    void done() noexcept {
+        const uint64_t before = pending.fetch_sub(1, std::memory_order_release);
+        assert(before != 0);
+        if (before == 1) idle.notify_all();
+    }
+
+    // Until every task of the group is done, by the pool wait policy (busy, spin then park, park).
+    void wait() noexcept {
+        auto ready = [this]() noexcept { return pending.load(std::memory_order_acquire) == 0; };
+        if (ready()) return;
+        const park::WaitPolicy p = park::policy(park::WaitClass::kPool);
+        if (p.mode != park::WaitMode::kPark && park::spin_enter()) {
+            const uint64_t until = park::now_ns() + p.spin_ns;
+            bool hit = false;
+            for (uint32_t i = 1; !hit; ++i) {   // bounded: spin_ns, unless the policy is busy
+                BOLT_PAUSE();
+                hit = ready();
+                if (p.mode != park::WaitMode::kBusy && (i & 63u) == 0 && park::now_ns() >= until) break;
+            }
+            park::spin_leave();
+            if (hit) return;
+        }
+        idle.await(0, ready);
+        assert(ready());
+    }
 };
 
-inline Slot g_slots[kSlots];
+constinit inline Slot g_slots[kSlots];
 inline std::atomic<uint32_t> g_next{0};
 
 struct ThreadGroup {
@@ -222,11 +254,11 @@ struct ThreadGroup {
 
 inline thread_local ThreadGroup tl_group;
 
-inline std::atomic<uint64_t>* enter() noexcept {
+inline Slot* enter() noexcept {
     tl_group.submitted = true;
-    std::atomic<uint64_t>* c = &tl_group.get()->pending;
-    c->fetch_add(1, std::memory_order_relaxed);
-    return c;
+    Slot* s = tl_group.get();
+    s->pending.fetch_add(1, std::memory_order_relaxed);
+    return s;
 }
 }  // namespace sched_group
 
@@ -389,7 +421,7 @@ struct alignas(bolt::config::kCacheIsolationBytes) TaskRing {
     /// this returns false and submit_wait retries, keeping each call bounded.
     template <class Sim>
     BOLT_FORCE_INLINE bool submit_sim(TaskFn fn, void* arg,
-                                      std::atomic<uint64_t>* group = nullptr) noexcept {
+                                      sched_group::Slot* group = nullptr) noexcept {
         uint64_t seq = reserve.load(std::memory_order_relaxed);
         Sim::point(sched_point::kSubmitEnter);
 
@@ -423,13 +455,13 @@ struct alignas(bolt::config::kCacheIsolationBytes) TaskRing {
         return true;
     }
 
-    bool submit(TaskFn fn, void* arg, std::atomic<uint64_t>* group = nullptr) noexcept {
+    bool submit(TaskFn fn, void* arg, sched_group::Slot* group = nullptr) noexcept {
         return submit_sim<SchedSimNoop>(fn, arg, group);
     }
 
     /// Submit with backpressure wait (spins until space available).
     void submit_wait(TaskFn fn, void* arg, SpinPolicy policy,
-                     std::atomic<uint64_t>* group = nullptr) noexcept {
+                     sched_group::Slot* group = nullptr) noexcept {
         uint32_t spins = 0;
         while (!submit(fn, arg, group)) {
             spin_wait(policy, spins, kDefaultSpinCount);
@@ -495,7 +527,7 @@ struct alignas(bolt::config::kCacheIsolationBytes) TaskRing {
             QueryCtxScope query_scope(task.query);
             task.fn(task.arg);
         }
-        if (task.group != nullptr) task.group->fetch_sub(1, std::memory_order_release);
+        if (task.group != nullptr) task.group->done();
         // Release pairs with wait_all()'s acquire: the body's stores are
         // visible once the count covers it. Counts every claimed slot, raw
         // or trampolined, whoever executes it.
@@ -703,16 +735,13 @@ struct Scheduler {
     /// to complete, so concurrent borrowers neither satisfy nor stretch each
     /// other's barrier. A thread that has submitted nothing waits on the ring's
     /// executed count instead; `stats` are diagnostics only and never gate this.
+    /// The wait spins park_pool_spin_ns, then parks.
     void wait_all() noexcept {
         if (!sched_group::tl_group.submitted) {
             ring.wait_all(SpinPolicy::SpinYield);
             return;
         }
-        const std::atomic<uint64_t>& pending = sched_group::tl_group.get()->pending;
-        uint32_t spins = 0;
-        while (pending.load(std::memory_order_acquire) != 0) {
-            spin_wait(SpinPolicy::SpinYield, spins, kDefaultSpinCount);
-        }
+        sched_group::tl_group.get()->wait();
     }
 
     /// Get the arena for a specific worker thread.
