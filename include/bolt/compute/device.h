@@ -162,22 +162,46 @@ struct DeviceCaps {
     uint64_t max_binding_bytes = 0;
 };
 
-// One recorded op. OpKind values are append-only: new ops (gemm, conv,
-// norms, attention for the NN kernels) take the next numbers and add a
-// recorder in ops.h plus a table entry per backend that implements them.
+// One recorded op. OpKind values are append-only: new ops take the next
+// numbers and add a recorder (ops.h, nn_ops.h) plus a table entry per backend
+// that implements them. Fill..Mul exist on every backend; the NN ops
+// (nn_ops.h) on the CPU so far, and are Unsupported elsewhere.
 enum class OpKind : uint16_t {
     None = 0,
     Fill = 1,  // y[i] = value
     Axpy = 2,  // y[i] = fma(a, x[i], y[i])
     Add = 3,   // out[i] = a[i] + b[i]
     Mul = 4,   // out[i] = a[i] * b[i]
-    Count = 5,
+    // ---- NN ops, nn_ops.h ----
+    Gemm = 5,
+    Conv2d = 6,
+    ConvTranspose2d = 7,
+    GroupNorm = 8,
+    LayerNorm = 9,
+    Gelu = 10,
+    Sigmoid = 11,
+    Tanh = 12,
+    Glu = 13,
+    Scale = 14,
+    ScaleRows = 15,
+    ScaleCols = 16,
+    AddRows = 17,
+    Softmax = 18,
+    Attention = 19,
+    Copy = 20,
+    Permute = 21,
+    AddCols = 22,
+    Count = 23,
 };
 inline constexpr uint32_t kOpKindCount = static_cast<uint32_t>(OpKind::Count);
 
 struct BufArg {
     const Buf* buf = nullptr;
-    uint64_t offset = 0;  // in elements of the op's dtype
+    uint64_t offset = 0;       // in elements of `dtype`
+    DType dtype = DType::F32;
+    // Elements the op spans from `offset`; 0 = OpRecord::n. stream_record
+    // fills it for the NN ops, so a backend can bind exactly that range.
+    uint64_t elems = 0;
 };
 
 struct OpRecord {
@@ -186,7 +210,7 @@ struct OpRecord {
     uint8_t nbufs = 0;
     uint64_t n = 0;  // elements (elementwise) or the op's own work count
     BufArg bufs[kDeviceMaxOpBufs] = {};
-    int64_t i[kDeviceMaxOpInts] = {};
+    int64_t i[kDeviceMaxOpInts] = {};  // NN ops: the op's shape struct (nn_ops.h)
     float f[kDeviceMaxOpFloats] = {};
 };
 
@@ -218,6 +242,8 @@ struct DeviceOps {
     DevStatus (*stream_submit)(DeviceCtx*, Stream*) noexcept = nullptr;
     DevStatus (*stream_wait)(DeviceCtx*, Stream*) noexcept = nullptr;
     void (*close)(DeviceCtx*) noexcept = nullptr;
+    // Scratch floats a valid NN record needs on this device; null = none.
+    uint64_t (*scratch_floats)(const DeviceCtx*, const OpRecord*) noexcept = nullptr;
     OpFn op[kOpKindCount] = {};  // null = this backend has no such kernel
 };
 

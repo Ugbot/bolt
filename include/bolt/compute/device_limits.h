@@ -17,7 +17,7 @@ namespace compute {
 
 // Ops one stream can hold between stream_reset() calls. A stream of
 // htdemucs-sized layers needs a few hundred; 512 leaves headroom while
-// keeping a Stream at ~120 KiB (it lives on the heap, from stream_create).
+// keeping a Stream at ~160 KiB (it lives on the heap, from stream_create).
 inline constexpr uint32_t kDeviceMaxStreamOps = 512u;
 
 // Buffer arguments, integer parameters and float parameters one op record
@@ -69,6 +69,15 @@ inline constexpr uint64_t kDeviceWaitTimeoutNs = 120ull * 1000ull * 1000ull * 10
 // CPU backend: elements per scheduler morsel. Below 2x this an op runs
 // inline on the caller (and always with one worker: the 1-worker rule).
 inline constexpr uint32_t kDeviceCpuGrainElems = 1u << 16;
+
+// CPU backend: output positions (h * w) a forward conv handles per tile. Its
+// scratch is one tile of im2col columns, not the whole image; a multiple of
+// the GEMM's NC, so tiles split into whole GEMM blocks.
+inline constexpr uint32_t kDeviceCpuConvTile = 12288u;
+
+// CPU backend: multiply-adds below which a gemm / conv / attention op runs
+// inline on the caller; waking the workers costs more than it saves.
+inline constexpr uint64_t kDeviceCpuMinParallelMacs = 1ull << 19;
 
 }  // namespace compute
 }  // namespace bolt

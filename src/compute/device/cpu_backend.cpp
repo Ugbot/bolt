@@ -148,6 +148,7 @@ DevStatus cpu_backend_open(const DeviceOpenOptions* options, DeviceCtx* ctx) noe
     ctx->ops.op[static_cast<uint32_t>(OpKind::Axpy)] = &run_elementwise;
     ctx->ops.op[static_cast<uint32_t>(OpKind::Add)] = &run_elementwise;
     ctx->ops.op[static_cast<uint32_t>(OpKind::Mul)] = &run_elementwise;
+    cpu_nn_register(&ctx->ops);
     return DevStatus::Ok;
 }
 

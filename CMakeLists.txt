@@ -327,6 +327,21 @@ if(BOLT_BUILD_IO)
     bolt_apply_simd(bolt_io_file ${BOLT_SIMD_TIER})
     target_link_libraries(bolt INTERFACE bolt::io_file)
 
+    # bolt::weights — .boltw, the memory-mapped weight file models load at run
+    # time (MAXX-102). bolt::torch_zip — the offline side: a PyTorch
+    # checkpoint reader (STORED zip + restricted pickle, nothing executed) and
+    # its conversion to .boltw. Separate targets so a runtime that loads
+    # .boltw never links the checkpoint parser.
+    add_library(bolt_weights STATIC src/io/bolt_weights.cpp)
+    add_library(bolt::weights ALIAS bolt_weights)
+    target_link_libraries(bolt_weights PUBLIC bolt::core bolt::io bolt::file_read)
+    bolt_apply_hardening(bolt_weights)
+    add_library(bolt_torch_zip STATIC
+        src/io/bolt_torch_zip.cpp src/io/bolt_torch_pickle.cpp src/io/bolt_torch_convert.cpp)
+    add_library(bolt::torch_zip ALIAS bolt_torch_zip)
+    target_link_libraries(bolt_torch_zip PUBLIC bolt::weights bolt::kernels)
+    bolt_apply_hardening(bolt_torch_zip)
+
     add_executable(bench_obs EXCLUDE_FROM_ALL benchmarks/bench_obs.cpp)
     target_link_libraries(bench_obs PRIVATE bolt::obs)
     add_executable(bench_mapped_ring EXCLUDE_FROM_ALL benchmarks/bench_mapped_ring.cpp)
@@ -660,9 +675,11 @@ if(BOLT_BUILD_DEVICE)
     add_library(bolt_device STATIC
         src/compute/device/device.cpp
         src/compute/device/ops.cpp
-        src/compute/device/cpu_backend.cpp)
+        src/compute/device/nn_ops.cpp
+        src/compute/device/cpu_backend.cpp
+        src/compute/device/cpu_nn_ops.cpp)
     add_library(bolt::device ALIAS bolt_device)
-    target_link_libraries(bolt_device PUBLIC bolt::core)
+    target_link_libraries(bolt_device PUBLIC bolt::core bolt::nn)
     target_include_directories(bolt_device PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>)
@@ -707,6 +724,20 @@ if(BOLT_BUILD_DEVICE)
         BOLT_WITH_METAL=${_bolt_with_metal} BOLT_WITH_VULKAN=${_bolt_with_vulkan})
     bolt_apply_hardening(bolt_device)
     message(STATUS "bolt: device layer -- cpu=ON metal=${_bolt_with_metal} vulkan=${_bolt_with_vulkan}")
+endif()
+
+# ---------------------------------------------------------------------------
+# bolt::models -- networks on bolt::device, weights from .boltw (MAXX-107:
+# HTDemucs source separation).
+option(BOLT_BUILD_MODELS "Build bolt::models, neural networks on bolt::device" ${BOLT_IS_TOPLEVEL})
+if(BOLT_BUILD_MODELS AND TARGET bolt_device AND TARGET bolt_weights)
+    add_library(bolt_models STATIC
+        src/models/separation/htdemucs_config.cpp
+        src/models/separation/htdemucs.cpp
+        src/models/separation/separate.cpp)
+    add_library(bolt::models ALIAS bolt_models)
+    target_link_libraries(bolt_models PUBLIC bolt::device bolt::weights bolt::kernels)
+    bolt_apply_hardening(bolt_models)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -1227,6 +1258,13 @@ if(BOLT_BUILD_CRYPTO)
     target_link_libraries(bolt INTERFACE bolt::crypto)
 endif()
 
+# .th -> .boltw converter (MAXX-102); offline tool, needs sha256.
+if(BOLT_IS_TOPLEVEL AND TARGET bolt_torch_zip AND TARGET bolt_crypto)
+    add_executable(bolt_weights_convert tools/bolt_weights_convert.cpp)
+    target_link_libraries(bolt_weights_convert PRIVATE bolt::torch_zip bolt::crypto)
+    bolt_apply_hardening(bolt_weights_convert)
+endif()
+
 # ---------------------------------------------------------------------------
 # bolt::lakehouse — compiled static library (lakehouse W1 foundations):
 # ObjectStore (filesystem + S3-stub) + Catalog (filesystem). Depends on
@@ -1605,7 +1643,7 @@ install(DIRECTORY include/bolt
 set(_bolt_exportable
     bolt_core bolt_kernels bolt_join bolt_wire bolt_arrow bolt_interop bolt_thread bolt_datetime bolt_unicode bolt_obs bolt bolt_nn
     bolt_entropy bolt_ribbon bolt_net bolt_crypto bolt_lakehouse
-    bolt_io bolt_io_file bolt_file_read bolt_parse bolt_reactor bolt_vulkan bolt_device bolt_ingest bolt_compute_idot
+    bolt_io bolt_io_file bolt_weights bolt_torch_zip bolt_file_read bolt_parse bolt_reactor bolt_vulkan bolt_device bolt_models bolt_ingest bolt_compute_idot
     bolt_ybolt)
 ## BLLM-99: bolt_rocm is an IMPORTED target (built via a direct clang++
 ## invocation, not enable_language(HIP) -- see that block's own comment) --

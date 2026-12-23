@@ -2700,3 +2700,34 @@ opt-in. Numbers in `docs/research/2026-12-21-nn-cpu-kernels.md`.
   the oversampler FIR could use NEON, but summing in another order changes the bits, so it needs a second,
   opt-in path.
 - `Fdn8` takes caller memory (`floats()` / `init()`), like `DelayLine::attach`, so no arena is needed.
+
+## 2026-12-23 / Weight files: own canonical .boltw, checkpoint parser kept out of the runtime (MAXX-102)
+
+`include/bolt/io/bolt_weights.h`, `bolt_torch_zip.h`. Chosen: a fixed-record binary file with sorted tables and one
+legal encoding per model, 16 KiB-aligned data for no-copy Metal wrapping, a mandatory licence tag and the source
+sha256; a separate offline library reads PyTorch checkpoints with an allowlisted, non-executing pickle reader.
+Alternatives: safetensors (a JSON header on the load path, 8-byte alignment, no licence or provenance field, many
+encodings per model); a one-off Python/torch conversion (runs the checkpoint's code; owner rule: no PyTorch); parsing
+the checkpoint at run time (puts a hostile-input parser in the engine process).
+
+Why: the reader checks equality instead of plausibility, opening touches only metadata pages, and the runtime never
+links the pickle code. What would flip it: needing to exchange weights with other tools, which would add a
+safetensors importer beside `bolt_torch_zip`, not a second runtime format.
+
+## 2026-12-23 / NN ops record a POD shape; scratch is the caller's buffer (MAXX-106)
+
+`include/bolt/compute/nn_ops.h`, `src/compute/device/{nn_ops,cpu_nn_ops}.cpp`. Chosen: one op kind per layer type, its
+shape struct copied into `OpRecord::i`, all bounds and alias checks at record time, scratch passed as a buffer.
+Alternatives: scratch owned by the context (hidden allocation, and a size that depends on what was recorded before);
+finer ops such as im2col + gemm (fixes the CPU's strategy for the GPUs too); a graph IR with shape inference (nothing
+needs it: the model code knows its shapes).
+
+Why: a stream still allocates nothing, and a GPU backend can pick its own conv algorithm. What would flip it: op fusion
+or automatic buffer reuse across a graph, which need an IR.
+
+## 2026-12-23 / HTDemucs: hand-written graph function, arena sized by a dry run (MAXX-107)
+
+`src/models/separation/htdemucs.cpp`. Chosen: one C++ function per layer type that records ops, run once without a
+stream to size the arena. Alternatives: a serialised graph (ONNX-like) and interpreter (an importer and an op-set to
+maintain for one model); a fixed offset table (has to be kept in step with the graph by hand). What would flip it: a
+third or fourth model that shares little with this one.

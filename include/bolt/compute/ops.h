@@ -26,7 +26,10 @@
 // Aliasing: out may alias a or b exactly (same buffer and offset); partial
 // overlaps are refused.
 //
-// Adding an op (the NN kernels, MAXX-104/105): append an OpKind in
+// The NN ops (gemm, conv, norms, activations, attention, copy, permute) are
+// in nn_ops.h.
+//
+// Adding an op: append an OpKind in
 // device.h, add a recorder here built on stream_record(), and fill
 // DeviceOps::op[kind] in each backend that has a kernel for it. Backends
 // without one leave the slot null and the recorder returns Unsupported.

@@ -1391,6 +1391,53 @@ if(TARGET bolt_device)
     set_tests_properties(test_compute_device PROPERTIES TIMEOUT 300)
 endif()
 
+# MAXX-102: .boltw and the PyTorch checkpoint reader. test_bolt_torch_unpickle
+# also runs the fuzz target's checks on seeded mutations.
+if(TARGET bolt_torch_zip)
+    foreach(_bolt_wt IN ITEMS test_bolt_weights test_bolt_torch_unpickle)
+        add_executable(${_bolt_wt} ${_bolt_wt}.cpp)
+        target_link_libraries(${_bolt_wt} PRIVATE bolt::torch_zip GTest::gtest GTest::gtest_main)
+        bolt_apply_hardening(${_bolt_wt})
+        add_test(NAME ${_bolt_wt} COMMAND ${_bolt_wt})
+    endforeach()
+    if(TARGET bolt_device)
+        target_link_libraries(test_bolt_weights PRIVATE bolt::device)
+        target_compile_definitions(test_bolt_weights PRIVATE BOLT_TEST_WITH_DEVICE=1)
+    endif()
+    # The published htdemucs checkpoint (research-only weights, never in the
+    # repo). Registered only when its path is given, so no build skips it.
+    set(BOLT_HTDEMUCS_TH "" CACHE FILEPATH "Path of 955717e8-8726e21a.th for the research_weights tests")
+    if(BOLT_HTDEMUCS_TH AND TARGET bolt_weights_convert)
+        add_test(NAME bolt_weights_convert_htdemucs
+                 COMMAND bolt_weights_convert ${BOLT_HTDEMUCS_TH} ${CMAKE_CURRENT_BINARY_DIR}/htdemucs.boltw
+                         --model htdemucs --licence research_only
+                         --expect-sha256 8726e21a993978c7ba086d3872e7608d7d5bfca646ca4aca459ffda844faa8b4)
+        set_tests_properties(bolt_weights_convert_htdemucs PROPERTIES LABELS research_weights
+                             FIXTURES_SETUP htdemucs_boltw
+                             PASS_REGULAR_EXPRESSION "\"tensors\":533,\"config\":70,.*\"verified\":true")
+    endif()
+endif()
+
+# MAXX-107: HTDemucs on small random networks against a double-precision
+# reference. The published weights are research-only: their test needs both
+# BOLT_ALLOW_RESEARCH_WEIGHTS and BOLT_HTDEMUCS_TH.
+option(BOLT_ALLOW_RESEARCH_WEIGHTS "Register tests that run research-only model weights" OFF)
+if(TARGET bolt_models)
+    add_executable(test_htdemucs test_htdemucs.cpp)
+    target_link_libraries(test_htdemucs PRIVATE bolt::models GTest::gtest GTest::gtest_main)
+    bolt_apply_hardening(test_htdemucs)
+    add_test(NAME test_htdemucs COMMAND test_htdemucs)
+    set_tests_properties(test_htdemucs PROPERTIES TIMEOUT 300)
+    if(BOLT_ALLOW_RESEARCH_WEIGHTS AND BOLT_HTDEMUCS_TH AND TARGET bolt_weights_convert)
+        add_executable(test_htdemucs_weights test_htdemucs_weights.cpp)
+        target_link_libraries(test_htdemucs_weights PRIVATE bolt::models)
+        bolt_apply_hardening(test_htdemucs_weights)
+        add_test(NAME test_htdemucs_weights COMMAND test_htdemucs_weights ${CMAKE_CURRENT_BINARY_DIR}/htdemucs.boltw)
+        set_tests_properties(test_htdemucs_weights PROPERTIES LABELS research_weights
+                             FIXTURES_REQUIRED htdemucs_boltw TIMEOUT 1200)
+    endif()
+endif()
+
 # Vulkan device/queue/memory scaffolding — BLLM-46. Runs against whatever
 # real Vulkan device this machine has; self-skips (GTEST_SKIP, not a
 # failure) if bolt::vulkan::available() is false.
@@ -3228,6 +3275,24 @@ if(BOLT_BUILD_FUZZERS)
                          -rss_limit_mb=4096 ${_corpus} ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus/${_bolt_fz})
         set_tests_properties(${_t} PROPERTIES LABELS fuzz TIMEOUT 1800)
     endforeach()
+
+    # MAXX-102: the checkpoint and .boltw readers, instrumented the same way.
+    add_library(bolt_torch_fuzzlib STATIC ../src/io/bolt_torch_zip.cpp ../src/io/bolt_torch_pickle.cpp
+        ../src/io/bolt_weights.cpp ../src/io/bolt_file_io.cpp ../src/io/bolt_crc32c.cpp)
+    target_link_libraries(bolt_torch_fuzzlib PUBLIC bolt::core bolt::kernels)
+    bolt_apply_hardening(bolt_torch_fuzzlib)
+    target_compile_options(bolt_torch_fuzzlib PRIVATE -fsanitize=fuzzer-no-link ${_bolt_fuzz_san})
+    add_executable(fuzz_torch_zip fuzz/fuzz_torch_zip.cpp)
+    target_link_libraries(fuzz_torch_zip PRIVATE bolt_torch_fuzzlib)
+    bolt_apply_hardening(fuzz_torch_zip)
+    target_compile_options(fuzz_torch_zip PRIVATE -fsanitize=fuzzer ${_bolt_fuzz_san})
+    target_link_options(fuzz_torch_zip PRIVATE -fsanitize=fuzzer ${_bolt_fuzz_san})
+    file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/fuzz_corpus/torch_zip)
+    add_test(NAME fuzz_torch_zip
+             COMMAND fuzz_torch_zip -max_total_time=${BOLT_FUZZ_SECONDS} -seed=102 -max_len=65536 -timeout=30
+                     -rss_limit_mb=4096 ${CMAKE_CURRENT_BINARY_DIR}/fuzz_corpus/torch_zip
+                     ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus/torch_zip)
+    set_tests_properties(fuzz_torch_zip PROPERTIES LABELS fuzz TIMEOUT 1800)
 endif()
 
 # L1a loud sweep: one injection per cap that used to drop/clamp/overrun.
