@@ -322,6 +322,8 @@ TEST(SeparateLanes, IsSeparateWithChunksInFlight) {
     }
     EXPECT_EQ(separate_lanes(models.data(), 0, &pool, in, n, b, {}, &err), ModelStatus::InvalidArg);
     EXPECT_EQ(separate_lanes(models.data(), 2, nullptr, in, n, b, {}, &err), ModelStatus::InvalidArg);
+    models[1] = models[0];
+    EXPECT_EQ(separate_lanes(models.data(), 2, &pool, in, n, b, {}, &err), ModelStatus::InvalidArg);
     models[1] = nullptr;
     EXPECT_EQ(separate_lanes(models.data(), 2, &pool, in, n, b, {}, &err), ModelStatus::InvalidArg);
     pool.shutdown();

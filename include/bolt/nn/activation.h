@@ -11,8 +11,9 @@
 //             NaN in gives NaN out (so do tanh, sigmoid and softmax).
 //   exp2_f32  2^x for x <= 0 (or a hair above), as softmax needs: to
 //             [-1/2, 1/2] and a degree-6 polynomial (Cephes exp2f); max rel
-//             err ~2e-7 down to 2^-126, which anything lower gives too. NaN
-//             gives NaN.
+//             err ~2e-7 down to 2^-126, which anything lower gives too.
+//             Above 1 gives 2: a fused x * s - max can round that far up
+//             when the scores pass 2^24. NaN gives NaN.
 //   erf_f32   rational minimax x*P(x^2)/Q(x^2) on [-4, 4] (the XLA/Eigen
 //             float erf); abs err < 1e-7 (|erf| = 1 to float beyond 4).
 //   tanh_f32  Cephes tanhf: odd polynomial for |x| < 0.625, else via exp.
@@ -58,8 +59,8 @@ BOLT_FORCE_INLINE float exp_f32(float x) noexcept {
 }
 
 BOLT_FORCE_INLINE float exp2_f32(float x) noexcept {
-    assert(!(x > 1.0f));
-    const float xc = x >= -126.0f ? x : -126.0f;  // NaN too; handed back below
+    const float lo = x >= -126.0f ? x : -126.0f;  // NaN too; handed back below
+    const float xc = lo > 1.0f ? 1.0f : lo;
     const float n = std::floor(xc + 0.5f);
     const float r = xc - n;  // exact
     float p = 1.535336188319500e-4f;

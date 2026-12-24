@@ -43,6 +43,7 @@ TEST(NnActivation, Exp2MatchesLibm) {
     EXPECT_EQ(exp2_f32(0.0f), 1.0f);
     EXPECT_EQ(exp2_f32(-3.0f), 0.125f);
     EXPECT_EQ(exp2_f32(-INFINITY), std::ldexp(1.0f, -126));
+    EXPECT_EQ(exp2_f32(1e9f), 2.0f);
     EXPECT_TRUE(std::isnan(exp2_f32(NAN)));
 }
 

@@ -192,6 +192,9 @@ ModelStatus separate_lanes(Htdemucs* const* models, uint32_t lanes, Scheduler* p
         if (a.segment != b.segment || a.sources != b.sources || a.audio_channels != b.audio_channels) {
             return fail(err, ModelStatus::InvalidArg, "separate_lanes: the models differ");
         }
+        for (uint32_t k = 0; k < i; ++k) {  // a shared model would be two lanes in one arena
+            if (models[k] == models[i]) return fail(err, ModelStatus::InvalidArg, "separate_lanes: a model is given twice");
+        }
     }
     Job j{};
     const ModelStatus st = begin(models[0], mix, frames, out, options, &j, err);

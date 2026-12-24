@@ -52,6 +52,9 @@ The machine was never quiet, so these are measurements under load, not the speed
 from 45 to 118: 16.9 s best, 21.5 s median, 46.4 s worst; 6 of 20 at or under 20 s. CPU time was 85 to 112 s. A few of
 the runs shared the machine with this work's own builds and tests.
 
+At review, at load averages from 117 to 153, four more such runs took 29.5 to 53.6 s (106 to 113 CPU-s) and one with
+`separate` 59.5 s: none reached 20 s.
+
 | Stage | Audio | Wall | CPU | Load |
 |---|---|---|---|---|
 | Before | 30 s | 27.5 s | 54.2 s | 66 |

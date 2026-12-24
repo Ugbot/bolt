@@ -96,6 +96,15 @@ TEST(NnAttention, CrossAttentionMatchesDoubleReference) {
     }
 }
 
+// Scores far past 2^24, where rounding alone moves the exponent by many units:
+// the output is still a finite average of V.
+TEST(NnAttention, HugeScoresStayFinite) {
+    Problem p = make(40, 70, 64, 2, 7);
+    for (float& q : p.q) q *= 1e12f;
+    ASSERT_TRUE(run(p, nullptr));
+    for (float o : p.out) ASSERT_LE(std::fabs(o), 2.0001f);
+}
+
 TEST(NnAttention, HtdemucsSizedHeadsMatchReference) {
     Problem p = make(130, 300, 512, 8, 4);
     ASSERT_TRUE(run(p, nullptr));
