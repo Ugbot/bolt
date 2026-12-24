@@ -25,6 +25,7 @@
 
 #include "bolt/compute/device.h"
 #include "bolt/models/separation/htdemucs_config.h"
+#include "bolt/models/separation/htdemucs_limits.h"
 
 namespace bolt {
 namespace models {
@@ -32,12 +33,15 @@ namespace models {
 struct HtdemucsLoadOptions {
     bool allow_research_weights = false;
     bool verify_weights = false;  // check every tensor's CRC (reads the whole file)
+    // 0: two on a GPU, so that the host's STFTs overlap its work, one on the
+    // CPU. At most kHtdemucsMaxLanes; each has its own activations in the arena.
+    uint32_t lanes = 0;
 };
 
 struct Htdemucs;
 
-// `ctx` must outlive the model. Only a device with every NN op can run it:
-// today the CPU (MAXX-108 / MAXX-109 add the GPUs).
+// `ctx` must outlive the model. Only a device with every NN op can run it
+// (device_supports); ModelStatus::Unsupported otherwise.
 ModelStatus htdemucs_load(const char* path, compute::DeviceCtx* ctx, const HtdemucsLoadOptions& options, Htdemucs** out,
                           ModelError* err) noexcept;
 void htdemucs_destroy(Htdemucs* model) noexcept;
@@ -48,9 +52,17 @@ uint64_t htdemucs_arena_bytes(const Htdemucs* model) noexcept;
 // The chunk buffers, inside the arena: fill input (planar
 // [audio_channels][segment]), call htdemucs_forward, read output (planar
 // [sources][audio_channels][segment]). The input is left unchanged.
-float* htdemucs_input(Htdemucs* model) noexcept;
-const float* htdemucs_output(const Htdemucs* model) noexcept;
+uint32_t htdemucs_lanes(const Htdemucs* model) noexcept;
+float* htdemucs_input(Htdemucs* model, uint32_t lane = 0) noexcept;
+const float* htdemucs_output(const Htdemucs* model, uint32_t lane = 0) noexcept;
 ModelStatus htdemucs_forward(Htdemucs* model, ModelError* err) noexcept;
+
+// The same in two halves, on any lane: begin transforms the input and
+// submits the network, end waits for it and writes the output. After begin,
+// leave the lane's buffers alone until its end; other lanes are free. If
+// either fails the lane is idle again.
+ModelStatus htdemucs_begin(Htdemucs* model, uint32_t lane, ModelError* err) noexcept;
+ModelStatus htdemucs_end(Htdemucs* model, uint32_t lane, ModelError* err) noexcept;
 
 }  // namespace models
 }  // namespace bolt

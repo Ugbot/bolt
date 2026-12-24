@@ -2731,3 +2731,32 @@ or automatic buffer reuse across a graph, which need an IR.
 stream to size the arena. Alternatives: a serialised graph (ONNX-like) and interpreter (an importer and an op-set to
 maintain for one model); a fixed offset table (has to be kept in step with the graph by hand). What would flip it: a
 third or fourth model that shares little with this one.
+
+## 2026-12-24 / Metal NN kernels: 16x32 SIMD-group tiles, not 32x32 and not matmul2d (MAXX-108)
+
+`src/compute/metal/nn_ops.metal`, `src/compute/device/gpu_nn_plan.cpp`. A 2688x2048x512 F32 gemm on an M5 Max, best of
+12 to 60 runs while other processes used the GPU:
+
+- 32x32 tile, 16 matrix accumulators: 5.9 ms. The same loop with a 16x32 tile (8 accumulators): 0.53 ms; 16x16: 0.44 ms.
+  The larger tile appears to spill registers. Kept 16x32.
+- `matmul2d` from Metal Performance Primitives (the M5's neural accelerators): 0.37 ms at 64x64 on 4 SIMD-groups. About
+  the speed of our kernel in F32, and it needs Metal 4 and a second code path for older GPUs. Not used. What would flip
+  it: F16 activations, where the accelerators should gain more.
+- `simdgroup_load`'s transpose flag at run time instead of as a template argument: 0.60 against 0.39 ms.
+- F16 weights gathered 8 rows at a time: 1.3 ms; widened 32x32 at a time in threadgroup memory: 0.55 ms. MSL has no
+  half to float SIMD-group matrix conversion.
+- Attention with 64 keys per softmax block instead of 32: no faster. Queries kept in threadgroup memory and keys loaded
+  untransposed: 3.2 against 3.6 ms per 2688x2688 layer. Not kept: a second path for heads wider than 64.
+
+HTDemucs keeps two chunks in flight on a GPU (`HtdemucsLoadOptions::lanes`), each with its own activations in the one
+arena, because the host's STFTs otherwise leave the GPU idle. Alternatives: two models on two threads (a `DeviceCtx`
+serves one thread at a time); STFT kernels on the GPU (a new op kind, and more work than the overlap needs).
+
+## 2026-12-24 / Vulkan NN kernels: guaranteed limits only, tiles through shared memory (MAXX-109)
+
+`shaders/nn/`. Chosen: SPIR-V 1.0 with no extension, 128 invocations and at most 16 KiB of shared memory, one plan
+(`gpu_nn_plan`) for both GPU backends. Alternatives: `VK_KHR_cooperative_matrix` and subgroup arithmetic (optional, and
+subgroup sizes differ between drivers, which would tie the summation order to the driver); 16-bit storage for F16
+weights (optional; `unpackHalf2x16` does it); GLSL generated from the MSL (the two languages' matrix code has nothing
+in common). What would flip it: measurements on a native driver that show the tiles are too slow, which would add a
+cooperative-matrix variant beside them.

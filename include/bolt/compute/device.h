@@ -165,7 +165,7 @@ struct DeviceCaps {
 // One recorded op. OpKind values are append-only: new ops take the next
 // numbers and add a recorder (ops.h, nn_ops.h) plus a table entry per backend
 // that implements them. Fill..Mul exist on every backend; the NN ops
-// (nn_ops.h) on the CPU so far, and are Unsupported elsewhere.
+// (nn_ops.h) on the CPU, Vulkan, and Metal from Apple family 7 on.
 enum class OpKind : uint16_t {
     None = 0,
     Fill = 1,  // y[i] = value
@@ -248,7 +248,9 @@ struct DeviceOps {
 };
 
 struct DeviceOpenOptions {
-    Scheduler* scheduler = nullptr;  // CPU backend: run ops on it (optional)
+    // Optional. The CPU backend runs ops on it; a GPU backend only keeps it in
+    // DeviceCtx::scheduler for the caller's host-side work (e.g. an STFT).
+    Scheduler* scheduler = nullptr;
     bool prefer_low_power = false;   // Metal: pick a low-power GPU when several exist
     // Longest stream_wait / staging wait before Timeout; 0 = kDeviceWaitTimeoutNs.
     uint64_t wait_timeout_ns = 0;

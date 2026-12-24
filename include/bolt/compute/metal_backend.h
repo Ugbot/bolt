@@ -1,9 +1,10 @@
 // bolt/compute/metal_backend.h — the Metal backend of the bolt::compute
-// device layer (MAXX-108 groundwork, MAXX-106 layer). Compiled only when
+// device layer (MAXX-106 layer, MAXX-108 NN ops). Compiled only when
 // BOLT_WITH_METAL=1 (CMake BOLT_BUILD_METAL, Apple only); callers go
 // through device.h and never include this directly.
 //
-// No Objective-C here: the implementation (src/compute/metal/bolt_metal.mm)
+// No Objective-C here: the implementation (src/compute/metal/bolt_metal.mm,
+// metal_nn_ops.mm)
 // holds the id<MTLDevice>, queue and pipeline states behind DeviceCtx::impl
 // and Buf::handle (bridged id<MTLBuffer>). Kernels are Metal Shading
 // Language source embedded in the library and compiled once at open with

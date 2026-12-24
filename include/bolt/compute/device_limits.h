@@ -55,6 +55,10 @@ inline constexpr uint32_t kDeviceMaxKernels = 64u;
 inline constexpr uint32_t kDeviceGroupThreads = 256u;
 inline constexpr uint32_t kDeviceMaxGroupsX = 65535u;
 
+// Kind A: GroupNorm chunks one normalised unit is summed in on a GPU; a longer
+// unit gets longer chunks. The chunk sizes decide the result's bits.
+inline constexpr uint32_t kGpuNormMaxChunks = 1024u;
+
 // Bytes of push constants / setBytes parameters one dispatch passes. Vulkan
 // guarantees 128.
 inline constexpr uint32_t kDeviceMaxParamBytes = 128u;

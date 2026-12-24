@@ -6,7 +6,12 @@
 // a wrongly wired network cannot do by accident: the four stems add up to
 // the mix, a bass line lands in "bass" and a drum loop in "drums". It also
 // checks that the bits do not depend on the worker count, and prints times.
+// Every compiled GPU backend with a device then runs the same mix twice: at
+// least 60 dB SNR against the CPU on every stem, drums and bass SDR within
+// 0.1 dB of the CPU's, and the same bits twice
+// (MAXX-108, MAXX-109).
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -64,14 +69,18 @@ struct Separation {
     uint64_t arena = 0;
 };
 
-bool run(const char* path, uint32_t workers, const std::vector<float>& mix, Separation* r) {
+bool run(const char* path, bolt::Device device, uint32_t workers, const std::vector<float>& mix, Separation* r) {
     using clock = std::chrono::steady_clock;
     bolt::Scheduler sched;
     if (!sched.init(workers)) return false;
     bolt::compute::DeviceOpenOptions o;
     o.scheduler = &sched;
     bolt::compute::DeviceCtx ctx;
-    if (device_open(bolt::Device::CPU, &o, &ctx) != bolt::compute::DevStatus::Ok) return false;
+    if (device_open(device, &o, &ctx) != bolt::compute::DevStatus::Ok) {
+        std::printf("device_open: %s\n", ctx.error);
+        sched.shutdown();
+        return false;
+    }
     HtdemucsLoadOptions lo;
     lo.allow_research_weights = true;
     Htdemucs* m = nullptr;
@@ -101,6 +110,54 @@ double snr(const std::vector<float>& want, const float* got) {
     return 10 * std::log10(s / e);
 }
 
+// Lowest SNR of any stem of `got` against `want`.
+double worst_stem(const Separation& want, const Separation& got) {
+    double worst = 1e9;
+    for (uint32_t s = 0; s < 4; ++s) {
+        double sig = 0, err = 0;
+        for (uint64_t i = 2ull * s * kFrames; i < 2ull * (s + 1) * kFrames; ++i) {
+            const double d = double{got.out[i]} - want.out[i];
+            sig += double{want.out[i]} * want.out[i], err += d * d;
+        }
+        worst = std::min(worst, 10 * std::log10(sig / err));
+    }
+    return worst;
+}
+
+bool has_nn(bolt::Device device) {
+    bolt::compute::DeviceCtx ctx;
+    if (device_open(device, nullptr, &ctx) != bolt::compute::DevStatus::Ok) return true;  // run() reports why
+    const bool nn = device_supports(&ctx, bolt::compute::OpKind::Gemm);
+    device_close(&ctx);
+    return nn;
+}
+
+bool check_gpus(const char* path, const std::vector<float>& mix, const std::vector<float>& drums, const std::vector<float>& bass, const Separation& cpu) {
+    using namespace bolt::compute;
+    DeviceInfo infos[kDeviceMaxProbe];
+    const uint32_t n = device_probe(infos, kDeviceMaxProbe);
+    bool ok = true;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (infos[i].device == bolt::Device::CPU || !infos[i].compiled || !infos[i].available || !has_nn(infos[i].device)) continue;
+        Separation a, b;
+        if (!run(path, infos[i].device, 12, mix, &a) || !run(path, infos[i].device, 12, mix, &b)) {
+            ok = false;
+            continue;
+        }
+        const double db = worst_stem(cpu, a);
+        const bool same = std::memcmp(a.out.data(), b.out.data(), a.out.size() * 4) == 0;
+        std::printf("%s (%s): worst stem %.1f dB against the CPU; same bits on repeat: %s; 12 s of audio in %.2f s, %.2f s; arena %.0f MiB\n",
+                    infos[i].device == bolt::Device::Metal ? "Metal" : "Vulkan", infos[i].name, db, same ? "yes" : "no", a.run_s, b.run_s,
+                    static_cast<double>(a.arena) / 1048576.0);
+        const uint64_t bass_at = 2ull * kFrames;
+        const double dd = snr(drums, a.out.data()) - snr(drums, cpu.out.data());
+        const double db_bass = snr(bass, a.out.data() + bass_at) - snr(bass, cpu.out.data() + bass_at);
+        std::printf("  SDR against the CPU's: drums %+.5f dB, bass %+.5f dB\n", dd, db_bass);
+        ok = ok && db >= 60.0 && same && std::fabs(dd) <= 0.1 && std::fabs(db_bass) <= 0.1;
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -109,12 +166,13 @@ int main(int argc, char** argv) {
     std::vector<float> mix(kFrames), sum(kFrames);
     for (uint32_t i = 0; i < kFrames; ++i) mix[i] = drums[i] + bass[i];
     Separation a, b;
-    if (!run(argv[1], 12, mix, &a) || !run(argv[1], 5, mix, &b)) return 1;
+    if (!run(argv[1], bolt::Device::CPU, 12, mix, &a) || !run(argv[1], bolt::Device::CPU, 5, mix, &b)) return 1;
     for (uint32_t p = 0; p < 8; p += 2) for (uint32_t i = 0; i < kFrames; ++i) sum[i] += a.out[uint64_t{p} * kFrames + i];
     const double total = snr(mix, sum.data()), d = snr(drums, a.out.data()), l = snr(bass, a.out.data() + 2ull * kFrames);
     const bool same = std::memcmp(a.out.data(), b.out.data(), a.out.size() * 4) == 0;
     std::printf("stems sum to the mix: %.1f dB; drums %.1f dB; bass %.1f dB; same bits at 12 and 5 workers: %s\n", total, d, l, same ? "yes" : "no");
     std::printf("arena %.0f MiB; load %.2f s; 12 s of audio in %.2f s (12 workers), %.2f s (5 workers)\n",
                 static_cast<double>(a.arena) / 1048576.0, a.load_s, a.run_s, b.run_s);
-    return total > 20.0 && d > 10.0 && l > 10.0 && same ? 0 : 1;
+    const bool gpus = check_gpus(argv[1], mix, drums, bass, a);
+    return total > 20.0 && d > 10.0 && l > 10.0 && same && gpus ? 0 : 1;
 }

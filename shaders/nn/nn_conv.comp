@@ -1,0 +1,86 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// nn_conv.comp — bolt::compute Conv2d and ConvTranspose2d (MAXX-109).
+//
+// One gemm per output row and tap: W [cout][cin] times the input columns the
+// row reads, taken from x in place. A transposed conv's columns of one residue
+// mod the stride (a phase) read consecutive input columns.
+
+#include "nn_common.glsl"
+#include "nn_tile.glsl"
+#include "nn_conv_params.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer BufX { float x[]; };
+layout(std430, set = 0, binding = 2) readonly buffer BufBias { float bias[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer BufY { float y[]; };
+layout(std430, set = 0, binding = 4) readonly buffer BufPacked { float packed_w[]; };
+
+// Input position that output o0 + j * ostep reads through tap k:
+// base + j * step, or nothing (step 0).
+void conv_reads(bool transposed, int o0, int k, int stride, int pad, int dil, out int base, out int step) {
+    base = o0 * stride + k * dil - pad;
+    step = stride;
+    if (!transposed) return;
+    const int num = o0 + pad - k * dil;
+    const int rem = num >= 0 ? num % stride : (stride - 1 - (-num - 1) % stride);
+    base = (num - rem) / stride;
+    step = rem == 0 ? 1 : 0;
+}
+
+float load_x(uint line, uint ci, int base, int step, uint j, uint cols) {
+    const int iw = base + int(j) * step;
+    if (ci >= p.gi || j >= cols || iw < 0 || iw >= int(p.w)) return 0.0;
+    return x[line + ci * p.h * p.w + uint(iw)];
+}
+
+void gather(uint weights, uint line, uint c0, int base, int step, uint cols) {
+    const uint l = gl_LocalInvocationIndex, gip = (p.gi + 7u) / 8u * 8u, gop = (p.go + 7u) / 8u * 8u;
+    barrier();
+    for (uint e = l; e < 512u; e += kLanes) {
+        const uint ci = c0 + e % 32u, row = e / 32u;
+        s_a[e] = ci < p.gi && weights % (gop * gip) / gip + row < p.go ? packed_w[p.off[4] + weights + row * gip + ci] : 0.0;
+    }
+    for (uint e = l; e < 256u; e += kLanes) {
+        const uint ci = c0 + e / 8u, j = e % 8u * 4u;
+        s_b[e] = vec4(load_x(line, ci, base, step, j, cols), load_x(line, ci, base, step, j + 1u, cols),
+                      load_x(line, ci, base, step, j + 2u, cols), load_x(line, ci, base, step, j + 3u, cols));
+    }
+    barrier();
+}
+
+void main() {
+    const bool transposed = (p.flags & kTransposed) != 0u;
+    const uint l = gl_LocalInvocationIndex, gip = (p.gi + 7u) / 8u * 8u, gop = (p.go + 7u) / 8u * 8u;
+    const uint ctiles = (p.go + 15u) / 16u, ostep = transposed ? p.sw : 1u;
+    for (uint t = gl_WorkGroupID.x; t < p.tiles; t += gl_NumWorkGroups.x) {
+        uint r = t;
+        const uint q0 = r % p.qtiles * 32u; r /= p.qtiles;
+        const uint phase = r % p.phases; r /= p.phases;
+        const uint oh = r % p.ho; r /= p.ho;
+        const uint co0 = r % ctiles * 16u; r /= ctiles;
+        const uint g = r % p.groups, item = r / p.groups, ow0 = q0 * ostep + phase;
+        if (ow0 >= p.wo) continue;
+        const uint cols = min(32u, (p.wo - ow0 + ostep - 1u) / ostep);
+        const uint xg = p.off[0] + (item * p.groups + g) * p.gi * p.h * p.w;
+        tile_acc = vec4(0.0);
+        for (uint tap = 0u; tap < p.kh * p.kw; ++tap) {
+            int hb, hs, wb, ws;
+            conv_reads(transposed, int(oh), int(tap / p.kw), int(p.sh), int(p.ph), int(p.dh), hb, hs);
+            conv_reads(transposed, transposed ? int(ow0) : int(q0), int(tap % p.kw), int(p.sw), int(p.pw), int(p.dw), wb, ws);
+            if (hs == 0 || hb < 0 || hb >= int(p.h)) continue;
+            if (ws == 0 || wb >= int(p.w) || wb + int(cols - 1u) * ws < 0) continue;
+            const uint weights = (g * p.kh * p.kw + tap) * (gop * gip) + co0 * gip;
+            for (uint c0 = 0u; c0 < p.gi; c0 += 32u) {
+                gather(weights, xg + uint(hb) * p.w, c0, wb, ws, cols);
+                tile_multiply(min(32u, p.gi - c0));
+            }
+        }
+        const uint row = co0 + l / 8u, ch = g * p.go + row;
+        const float bs = (p.flags & kBias) != 0u && row < p.go ? bias[p.off[2] + ch] : 0.0;
+        const uint to = p.off[3] + ((item * p.groups * p.go + ch) * p.ho + oh) * p.wo + ow0;
+        for (uint q = 0u; q < 4u; ++q) {
+            const uint j = l % 8u * 4u + q;
+            if (row < p.go && j < cols) y[to + j * ostep] = tile_acc[q] + bs;
+        }
+    }
+}

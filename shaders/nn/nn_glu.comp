@@ -1,0 +1,20 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// nn_glu.comp — bolt::compute Glu: y = a * sigmoid(b) (MAXX-109).
+
+#define NN_FLAT
+#include "nn_common.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer BufA { float a[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufB { float b[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint off[6];
+    uint n;
+} p;
+
+void main() {
+    const uint grid = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint i = gl_GlobalInvocationID.x; i < p.n; i += grid) y[p.off[2] + i] = a[p.off[0] + i] * sigmoid_f32(b[p.off[1] + i]);
+}

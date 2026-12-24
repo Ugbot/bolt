@@ -1,0 +1,28 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// nn_permute.comp — bolt::compute Permute of four axes (MAXX-109).
+
+#define NN_FLAT
+#include "nn_common.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer BufX { float x[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint off[6];
+    uint n;
+    uint dims[4];    // of the output
+    uint stride[4];  // of the input, by output axis
+} p;
+
+void main() {
+    const uint grid = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint i = gl_GlobalInvocationID.x; i < p.n; i += grid) {
+        uint r = i, from = 0u;
+        for (int a = 3; a >= 0; --a) {
+            from += r % p.dims[a] * p.stride[a];
+            r /= p.dims[a];
+        }
+        y[p.off[1] + i] = x[p.off[0] + from];
+    }
+}

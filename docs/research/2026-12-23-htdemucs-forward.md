@@ -41,7 +41,7 @@ The reference shares the STFT with the library, so an STFT error would not show 
 - **20 s per 4-minute track: not met on the CPU as measured.** 12 s of audio (3 chunks) took 14.3 s and 15.8 s with 12
   workers, on a machine with a load average above 110 on 18 cores and with asserts on. That is not a clean benchmark.
   Total cost was about 11 CPU-seconds per chunk, about 440 for the 41 chunks of a 4-minute track, so the CPU would
-  need more than 18 perfectly scaled cores. The target rests on the Metal ops (MAXX-108).
+  need more than 18 perfectly scaled cores. The target rests on the Metal ops (MAXX-108; `2026-12-24-nn-ops-gpu.md`).
 - GEMM dominates the profile; weight packing is the next item. Packing weights once at load would remove most of it
   for about 170 MB.
 

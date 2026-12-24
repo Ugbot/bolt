@@ -1,0 +1,59 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// nn_gemm.comp — bolt::compute Gemm (MAXX-109); C = op(A) op(B) + bias.
+
+#include "nn_common.glsl"
+#include "nn_tile.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer BufA { uint a[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufB { uint b[]; };
+layout(std430, set = 0, binding = 2) readonly buffer BufBias { float bias[]; };
+layout(std430, set = 0, binding = 3) buffer BufC { float c[]; };
+
+layout(push_constant) uniform Params {
+    uint off[6];
+    uint tiles, flags, m, n, k, batch;
+    uint lda, ldb, ldc;
+    uint stride_a, stride_b, stride_c, stride_bias;
+} p;
+
+float load_a(uint base, uint i, uint k) {
+    if (i >= p.m || k >= p.k) return 0.0;
+    const uint at = base + ((p.flags & kTransA) != 0u ? k * p.lda + i : i * p.lda + k);
+    return load_f32(a, at, (p.flags & kHalfA) != 0u);
+}
+
+float load_b(uint base, uint k, uint j) {
+    if (k >= p.k || j >= p.n) return 0.0;
+    const uint at = base + ((p.flags & kTransB) != 0u ? j * p.ldb + k : k * p.ldb + j);
+    return load_f32(b, at, (p.flags & kHalfB) != 0u);
+}
+
+void main() {
+    const uint l = gl_LocalInvocationIndex, mt = (p.m + 15u) / 16u, nt = (p.n + 31u) / 32u;
+    for (uint t = gl_WorkGroupID.x; t < p.tiles; t += gl_NumWorkGroups.x) {
+        const uint item = t / (mt * nt), at = t % (mt * nt), i0 = at / nt * 16u, j0 = at % nt * 32u;
+        const uint base_a = p.off[0] + item * p.stride_a, base_b = p.off[1] + item * p.stride_b;
+        tile_acc = vec4(0.0);
+        for (uint k0 = 0u; k0 < p.k; k0 += 32u) {
+            barrier();
+            for (uint e = l; e < 512u; e += kLanes) s_a[e] = load_a(base_a, i0 + e / 32u, k0 + e % 32u);
+            for (uint e = l; e < 256u; e += kLanes) {
+                const uint k = k0 + e / 8u, j = j0 + e % 8u * 4u;
+                s_b[e] = vec4(load_b(base_b, k, j), load_b(base_b, k, j + 1u), load_b(base_b, k, j + 2u), load_b(base_b, k, j + 3u));
+            }
+            barrier();
+            tile_multiply(min(32u, p.k - k0));
+        }
+        const uint i = i0 + l / 8u, bias_at = p.off[2] + item * p.stride_bias;
+        for (uint q = 0u; q < 4u; ++q) {
+            const uint j = j0 + l % 8u * 4u + q;
+            if (i >= p.m || j >= p.n) continue;
+            const uint to = p.off[3] + item * p.stride_c + i * p.ldc + j;
+            float v = tile_acc[q];
+            if ((p.flags & kBias) != 0u) v += bias[bias_at + ((p.flags & kBiasPerRow) != 0u ? i : j)];
+            if ((p.flags & kAccumulate) != 0u) v += c[to];
+            c[to] = v;
+        }
+    }
+}
