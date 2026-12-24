@@ -1436,8 +1436,9 @@ if(TARGET bolt_models)
     add_test(NAME test_htdemucs COMMAND test_htdemucs)
     set_tests_properties(test_htdemucs PROPERTIES TIMEOUT 300)
     # Parity with demucs.cpp on fixtures kept outside the repository
-    # (tools/htdemucs_oracle). Always registered; skips, with the reason, when
-    # the weights or the fixtures are missing.
+    # (tools/htdemucs_oracle). Always built; run only where research
+    # weights are allowed, as test_htdemucs_weights: anywhere else it could only
+    # skip. There it skips, with the reason, without the weights or fixtures.
     set(BOLT_RESEARCH_FIXTURES_DIR "" CACHE PATH "Directory holding stems/ for the HTDemucs oracle tests")
     if(TARGET bolt_crypto)
         add_executable(test_htdemucs_oracle test_htdemucs_oracle.cpp)
@@ -1448,11 +1449,13 @@ if(TARGET bolt_models)
             $<$<BOOL:${BOLT_ALLOW_RESEARCH_WEIGHTS}>:BOLT_ALLOW_RESEARCH_WEIGHTS=1>
             $<$<BOOL:${BOLT_HTDEMUCS_TH}>:BOLT_TEST_HTDEMUCS_BOLTW="${CMAKE_CURRENT_BINARY_DIR}/htdemucs.boltw">)
         bolt_apply_hardening(test_htdemucs_oracle)
-        add_test(NAME test_htdemucs_oracle COMMAND test_htdemucs_oracle)
-        set_tests_properties(test_htdemucs_oracle PROPERTIES LABELS research_weights TIMEOUT 1200
-                             SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]")
-        if(BOLT_HTDEMUCS_TH AND TARGET bolt_weights_convert)
-            set_tests_properties(test_htdemucs_oracle PROPERTIES FIXTURES_REQUIRED htdemucs_boltw)
+        if(BOLT_ALLOW_RESEARCH_WEIGHTS)
+            add_test(NAME test_htdemucs_oracle COMMAND test_htdemucs_oracle)
+            set_tests_properties(test_htdemucs_oracle PROPERTIES LABELS research_weights TIMEOUT 1200
+                                 SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]")
+            if(BOLT_HTDEMUCS_TH AND TARGET bolt_weights_convert)
+                set_tests_properties(test_htdemucs_oracle PROPERTIES FIXTURES_REQUIRED htdemucs_boltw)
+            endif()
         endif()
     endif()
     if(BOLT_ALLOW_RESEARCH_WEIGHTS AND BOLT_HTDEMUCS_TH AND TARGET bolt_weights_convert)
