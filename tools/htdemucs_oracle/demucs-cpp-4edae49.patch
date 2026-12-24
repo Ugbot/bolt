@@ -1,0 +1,83 @@
+diff --git a/src/layers.cpp b/src/layers.cpp
+index c13d023..c441c65 100644
+--- a/src/layers.cpp
++++ b/src/layers.cpp
+@@ -32,7 +32,7 @@ Eigen::Tensor3dXf demucscpp::group_norm(const Eigen::Tensor3dXf &x,
+                         Eigen::array<int, 3>{1, group_size, width});
+             Eigen::Tensor<float, 0> mean_tensor = slice.mean();
+             float mean = mean_tensor(0);
+-            float var = demucscpp::calculate_variance(slice, mean);
++            float var = demucscpp::norm_variance(slice, mean);
+ 
+             for (int c = start; c < end; ++c)
+             {
+@@ -67,7 +67,7 @@ demucscpp::group_norm_fused_gelu(const Eigen::Tensor3dXf &x,
+         Eigen::Tensor2dXf slice = x.chip<0>(i);
+         Eigen::Tensor<float, 0> mean_tensor = slice.mean();
+         float mean = mean_tensor(0);
+-        float var = demucscpp::calculate_variance(slice, mean);
++        float var = demucscpp::norm_variance(slice, mean);
+ 
+         for (int c = 0; c < channels; ++c)
+         {
+@@ -136,7 +136,7 @@ Eigen::Tensor3dXf demucscpp::layer_norm(const Eigen::Tensor3dXf &x,
+             Eigen::Tensor1dXf slice = x.chip(i, 0).chip(c, 0);
+             Eigen::Tensor<float, 0> mean_tensor = slice.mean();
+             float mean = mean_tensor(0);
+-            float var = demucscpp::calculate_variance(slice, mean);
++            float var = demucscpp::norm_variance(slice, mean);
+ 
+             for (int w = 0; w < width; ++w)
+             {
+diff --git a/src/layers.hpp b/src/layers.hpp
+index 47725c8..095ac20 100644
+--- a/src/layers.hpp
++++ b/src/layers.hpp
+@@ -93,6 +93,16 @@ inline float calculate_variance(const Eigen::Tensor1dXf &tensor, float mean)
+     float variance = sum_squares(0) / (tensor.size() - 1);
+     return variance;
+ }
++
++// Oracle patch: torch's GroupNorm and LayerNorm use the biased estimator
++// (torch.var(input, correction=0)); demucs.cpp divides by n - 1.
++extern bool oracle_biased_norms;
++template <class T> inline float norm_variance(const T &tensor, float mean)
++{
++    const float v = calculate_variance(tensor, mean);
++    const double n = static_cast<double>(tensor.size());
++    return oracle_biased_norms ? static_cast<float>(v * ((n - 1.0) / n)) : v;
++}
+ } // namespace demucscpp
+ 
+ namespace demucscpp_v3
+diff --git a/src/model_inference.cpp b/src/model_inference.cpp
+index abffdab..a18e1d6 100644
+--- a/src/model_inference.cpp
++++ b/src/model_inference.cpp
+@@ -19,6 +19,9 @@
+ #include <vector>
+ 
+ // Function to do reflection padding
++// Oracle patch: F.pad(mode="reflect") leaves the edge sample out
++// (x[1], x[2], ...); demucs.cpp repeats it (x[0], x[1], ...).
++namespace demucscpp { bool oracle_torch_reflect = true; bool oracle_biased_norms = true; }
+ static void reflect_padding(Eigen::MatrixXf &padded_mix,
+                             const Eigen::MatrixXf &mix, int left_padding,
+                             int right_padding)
+@@ -34,14 +37,14 @@ static void reflect_padding(Eigen::MatrixXf &padded_mix,
+     // Reflect padding on the left
+     for (int i = 0; i < left_padding; ++i)
+     {
+-        padded_mix.block(0, left_padding - 1 - i, 2, 1) = mix.block(0, i, 2, 1);
++        padded_mix.block(0, left_padding - 1 - i, 2, 1) = mix.block(0, i + (demucscpp::oracle_torch_reflect ? 1 : 0), 2, 1);
+     }
+ 
+     // Reflect padding on the right
+     for (int i = 0; i < right_padding; ++i)
+     {
+         padded_mix.block(0, N + left_padding + i, 2, 1) =
+-            mix.block(0, N - 1 - i, 2, 1);
++            mix.block(0, N - 1 - i - (demucscpp::oracle_torch_reflect ? 1 : 0), 2, 1);
+     }
+ }
+ 
