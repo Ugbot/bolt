@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "bolt/bolt_port.h"
 #include "bolt/nn/nn_limits.h"
 #include "bolt/nn/nn_parallel.h"
 
@@ -109,6 +110,7 @@ inline void apply_rows(const Rows& r, uint32_t begin, uint32_t end, const Stats&
         const float be = r.beta != nullptr ? r.beta[c] : 0.0f;
         const float* xr = r.x + c * r.stride;
         float* yr = r.y + c * r.stride;
+        BOLT_LOOP_IN_PLACE
         for (uint64_t i = 0; i < r.length; ++i) yr[i] = (xr[i] - st.mean) * st.rstd * ga + be;
     }
 }
@@ -145,6 +147,7 @@ inline void layer_norm(const float* x, uint64_t ldx, float* y, uint64_t ldy, uin
         const float* xr = x + r * ldx;
         float* yr = y + r * ldy;
         const norm_detail::Stats st = norm_detail::stats_of(norm_detail::sum_run(xr, d), d, eps);
+        BOLT_LOOP_IN_PLACE
         for (uint32_t i = 0; i < d; ++i) {
             const float ga = gamma != nullptr ? gamma[i] : 1.0f;
             const float be = beta != nullptr ? beta[i] : 0.0f;

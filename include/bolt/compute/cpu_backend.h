@@ -30,10 +30,12 @@ inline void cpu_axpy_f32(float a, const float* BOLT_RESTRICT x, float* BOLT_REST
 
 // out may equal a or b (exact aliasing), so no restrict here.
 inline void cpu_add_f32(const float* a, const float* b, float* out, uint64_t n) noexcept {
+    BOLT_LOOP_IN_PLACE
     for (uint64_t i = 0; i < n; ++i) out[i] = a[i] + b[i];
 }
 
 inline void cpu_mul_f32(const float* a, const float* b, float* out, uint64_t n) noexcept {
+    BOLT_LOOP_IN_PLACE
     for (uint64_t i = 0; i < n; ++i) out[i] = a[i] * b[i];
 }
 

@@ -220,6 +220,7 @@ template <float (*F)(float) noexcept>
 void map_range(const OpRecord* op, uint64_t begin, uint64_t end) noexcept {
     const float* x = f32(op, 0);
     float* y = f32(op, 1);
+    BOLT_LOOP_IN_PLACE
     for (uint64_t i = begin; i < end; ++i) y[i] = F(x[i]);
 }
 
@@ -227,6 +228,7 @@ void scale_range(const OpRecord* op, uint64_t begin, uint64_t end) noexcept {
     const float* x = f32(op, 0);
     float* y = f32(op, 1);
     const float a = op->f[0];
+    BOLT_LOOP_IN_PLACE
     for (uint64_t i = begin; i < end; ++i) y[i] = x[i] * a;
 }
 
@@ -253,14 +255,18 @@ void rows_range(const OpRecord* op, uint64_t begin, uint64_t end) noexcept {
         float* y = f32(op, 2) + r * cols;
         if (op->kind == OpKind::ScaleRows) {
             const float a = v[r];
+            BOLT_LOOP_IN_PLACE
             for (uint64_t c = 0; c < cols; ++c) y[c] = x[c] * a;
         } else if (op->kind == OpKind::AddRows) {
             const float a = v[r];
+            BOLT_LOOP_IN_PLACE
             for (uint64_t c = 0; c < cols; ++c) y[c] = x[c] + a;
         } else if (op->kind == OpKind::AddCols) {
+            BOLT_LOOP_IN_PLACE
             for (uint64_t c = 0; c < cols; ++c) y[c] = x[c] + v[c];
         } else {
             assert(op->kind == OpKind::ScaleCols);
+            BOLT_LOOP_IN_PLACE
             for (uint64_t c = 0; c < cols; ++c) y[c] = x[c] * v[c];
         }
     }
