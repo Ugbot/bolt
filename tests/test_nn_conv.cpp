@@ -5,6 +5,7 @@
 // padding, output_padding, prepacked and f16 weights, and slot invariance.
 
 #include "bolt/nn/conv.h"
+#include "bolt/nn/conv_blocked.h"
 #include "nn_test_util.h"
 
 #include <gtest/gtest.h>
@@ -116,6 +117,14 @@ void check_forward(const ConvShape& s, uint64_t seed, const NnParallel* par = nu
     std::vector<float> ws2(conv_workspace_floats(s, true));
     ASSERT_TRUE(conv2d(s, x.data(), MatView{}, pw.data(), bias.data(), y2.data(), ws2.data(), ws2.size(), par));
     EXPECT_EQ(std::memcmp(y.data(), y2.data(), y.size() * sizeof(float)), 0);
+    // The blocked version (conv_blocked.h): same bits, for any slot count.
+    for (uint32_t slots : {1u, 3u}) {
+        const NnParallel some = nn_test::reverse_par(slots);
+        std::vector<float> ws3(conv_blocked_workspace_floats(s, slots)), y3(y.size());
+        ASSERT_TRUE(conv2d_blocked(s, x.data(), mat_f32(w.data(), 0), bias.data(), y3.data(), ws3.data(), ws3.size(), &some));
+        EXPECT_EQ(std::memcmp(y.data(), y3.data(), y.size() * sizeof(float)), 0) << slots;
+        EXPECT_FALSE(conv2d_blocked(s, x.data(), mat_f32(w.data(), 0), bias.data(), y3.data(), ws3.data(), ws3.size() - 1u, &some));
+    }
 }
 
 TEST(NnConv, Conv1dDemucsShapes) {
@@ -132,6 +141,8 @@ TEST(NnConv, Conv2dDemucsShapes) {
     check_forward(shape2d(6, 10, 17, 13, 3, 3, 1, 1, 1, 1, 1), 12);   // 3x3 same
     check_forward(shape2d(8, 8, 15, 11, 3, 2, 2, 3, 1, 0, 2), 13);    // grouped, strided
     check_forward(shape2d(20, 30, 7, 9, 1, 1, 1, 1, 0, 0, 1), 14);    // pointwise 2-D
+    check_forward(shape2d(40, 50, 9, 61, 3, 3, 1, 1, 1, 1, 1), 15);   // taps past one KC slice, two NC blocks
+    check_forward(shape2d(2, 3, 5, 4, 7, 9, 2, 5, 3, 4, 1), 16);      // kernel wider than the image
 }
 
 void check_transpose(const ConvShape& s, uint64_t seed, const NnParallel* par = nullptr) {

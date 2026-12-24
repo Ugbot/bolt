@@ -503,6 +503,13 @@ foreach(_nn_test IN ITEMS test_nn_gemm test_nn_conv test_nn_norm test_nn_activat
     add_test(NAME ${_nn_test} COMMAND ${_nn_test})
 endforeach()
 
+# The kernels every machine has: on one with SME2 the tests above run that.
+add_executable(test_nn_no_sme2 test_nn_gemm.cpp test_nn_conv.cpp test_nn_attention.cpp)
+target_compile_definitions(test_nn_no_sme2 PRIVATE BOLT_NN_HAS_SME2=0)
+target_link_libraries(test_nn_no_sme2 PRIVATE bolt::nn GTest::gtest GTest::gtest_main)
+bolt_apply_hardening(test_nn_no_sme2)
+add_test(NAME test_nn_no_sme2 COMMAND test_nn_no_sme2)
+
 # NaN through exp_f32 / tanh / sigmoid / softmax. A float -> int cast of NaN
 # is UB; where the compiler can trap on it without a sanitiser runtime, this
 # target is built with that check so a regression aborts in every build type.

@@ -17,10 +17,8 @@ namespace nn {
 namespace gemm_detail {
 
 inline float load_any(const MatView& v, uint64_t r, uint64_t c) noexcept {
-    if (v.dtype == DType::F32) return v.trans ? load<DType::F32, true>(v.data, v.ld, r, c)
-                                              : load<DType::F32, false>(v.data, v.ld, r, c);
-    return v.trans ? load<DType::F16, true>(v.data, v.ld, r, c)
-                   : load<DType::F16, false>(v.data, v.ld, r, c);
+    const uint64_t at = v.trans ? c * v.ld + r : r * v.ld + c;
+    return v.dtype == DType::F32 ? static_cast<const float*>(v.data)[at] : half_to_float(static_cast<const uint16_t*>(v.data)[at]);
 }
 
 }  // namespace gemm_detail

@@ -15,9 +15,10 @@ namespace nn {
 // ---- GEMM register / cache tiles (gemm.h) -----------------------------------
 //
 // Micro-tile MR x NR = 8 x 12: 24 NEON accumulators + 2 A + 3 B registers
-// (29 of 32). The scalar path uses the same packed layout and tile, so the
-// reduction order of every C element is identical on every ISA path (only
-// FMA contraction differs between paths).
+// (29 of 32). The scalar path uses the same packed layout and tile. SME2 has
+// its own (gemm_ukernel_sme2.h). KC is the same for all, so the reduction
+// order of every C element is identical on every path (only FMA contraction
+// differs between paths).
 inline constexpr uint32_t kGemmMr = 8u;
 inline constexpr uint32_t kGemmNr = 12u;
 // Cache block: KC deep slices of an MC x NC C tile. MC x KC of packed A
@@ -33,9 +34,7 @@ static_assert(kGemmNc % kGemmNr == 0u, "NC must hold whole B panels");
 inline constexpr uint32_t kNnMaxDim = 1u << 26;
 inline constexpr uint32_t kNnMaxBatch = 1u << 16;
 
-// Parallel slots one kernel call fans out to. Work is striped over slots by
-// task index (task t runs on slot t % slots), never claimed dynamically, so
-// results are bit-identical for any slot count.
+// Parallel slots one kernel call fans out to (nn_parallel.h).
 inline constexpr uint32_t kNnMaxSlots = 256u;
 
 // ---- conv.h ----------------------------------------------------------------
@@ -45,11 +44,18 @@ inline constexpr uint32_t kConvMaxGroups = 4096u;
 
 // ---- norm.h ----------------------------------------------------------------
 inline constexpr uint32_t kNormMaxGroups = 4096u;
+// A group's channel rows are summed in this many parts, whether one thread
+// does them or several; up to kNormSplitGroups groups are split that way.
+inline constexpr uint32_t kNormParts = 32u;
+inline constexpr uint32_t kNormSplitGroups = 8u;
 
 // ---- attention.h -----------------------------------------------------------
 inline constexpr uint32_t kAttnMaxHeads = 256u;
 // Query rows per attention task: one task scores QB rows against every key.
-inline constexpr uint32_t kAttnQBlock = 64u;
+// The widest GEMM panel, so its scores need no repacking there; the narrower
+// kernels take whole panels out of it.
+inline constexpr uint32_t kAttnQBlock = 32u;
+static_assert(kAttnQBlock % kGemmMr == 0u, "QB must hold whole A panels");
 
 // ---- posenc.h --------------------------------------------------------------
 inline constexpr uint32_t kPosEncMaxDim = 1u << 16;

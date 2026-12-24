@@ -100,4 +100,21 @@ TEST(NnNorm, InPlaceAndParallelAreBitIdentical) {
     }
 }
 
+// One or two large groups are split over threads by channel.
+TEST(NnNorm, SplitGroupsAreBitIdentical) {
+    const uint32_t c = 70;
+    const uint64_t len = 333;
+    const auto x = rand_vec(c * len, 21), ga = rand_vec(c, 22), be = rand_vec(c, 23);
+    for (uint32_t groups : {1u, 2u, 35u}) {
+        std::vector<float> base(x.size());
+        group_norm(x.data(), base.data(), c, len, groups, ga.data(), be.data(), 1e-5f);
+        for (uint32_t slots : {1u, 2u, 40u}) {
+            const NnParallel par = nn_test::reverse_par(slots);
+            std::vector<float> y = x;
+            group_norm_parallel(y.data(), y.data(), 1, c, len, groups, ga.data(), be.data(), 1e-5f, &par);
+            EXPECT_EQ(std::memcmp(y.data(), base.data(), y.size() * sizeof(float)), 0) << groups << " " << slots;
+        }
+    }
+}
+
 }  // namespace

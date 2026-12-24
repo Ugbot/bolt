@@ -1,18 +1,28 @@
 // bench_htdemucs.cpp — HTDemucs source separation end to end (MAXX-107).
 //
-//   bench_htdemucs <htdemucs.boltw> [seconds=240] [workers=all cores] [reps=1]
+//   bench_htdemucs <htdemucs.boltw> [seconds=240] [workers=all cores] [reps=1] [foreground]
+//
+// "foreground" runs every thread at macOS's user-initiated QoS, as an app
+// would for work its user waits for; without it a busy machine gives the
+// process an equal share with everything else.
 //
 // Separates a synthetic stereo track and prints, per repetition, wall and CPU
-// time and the load average; then where the time went, by op kind. The
+// time, the load average and a hash of the stems; then where the time went, by op kind. The
 // research-only weights stay outside the repository, so CI does not run it.
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <thread>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
 
 #include "bolt/bolt_scheduler.h"
 #include "bolt/models/separation/separate.h"
@@ -56,6 +66,40 @@ std::vector<float> track(uint32_t frames) {
     return v;
 }
 
+// Every worker raises itself: each of the tasks waits until all have started,
+// so no worker can take two.
+void raise_threads(bolt::Scheduler* sched) {
+#if defined(__APPLE__)
+    struct Gate {
+        std::atomic<uint32_t> in{0};
+        uint32_t all;
+    } gate;
+    gate.all = sched->thread_count();
+    const auto raise = [](void* p, uint32_t, uint32_t, uint32_t) noexcept {
+        Gate* g = static_cast<Gate*>(p);
+        (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+        g->in.fetch_add(1);
+        while (g->in.load() < g->all) std::this_thread::yield();
+    };
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    if (gate.all > 1u) sched->submit_range(+raise, &gate, gate.all, 1u);
+    sched->wait_all();
+#else
+    (void)sched;
+#endif
+}
+
+// FNV-1a over the bits: equal hashes, equal stems.
+uint64_t hash_of(const std::vector<float>& v) {
+    uint64_t h = 14695981039346656037ull;
+    for (float f : v) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &f, sizeof(bits));
+        h = (h ^ bits) * 1099511628211ull;
+    }
+    return h;
+}
+
 double load_average() {
 #if defined(_WIN32)
     return -1.0;
@@ -69,7 +113,7 @@ double load_average() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) return std::printf("usage: bench_htdemucs <htdemucs.boltw> [seconds] [workers] [reps]\n"), 2;
+    if (argc < 2) return std::printf("usage: bench_htdemucs <htdemucs.boltw> [seconds] [workers] [reps] [foreground]\n"), 2;
     const uint32_t seconds = argc > 2 ? static_cast<uint32_t>(std::atoi(argv[2])) : 240u, frames = seconds * 44100u;
     const uint32_t workers = argc > 3 ? static_cast<uint32_t>(std::atoi(argv[3])) : std::thread::hardware_concurrency();
     const int reps = argc > 4 ? std::atoi(argv[4]) : 1;
@@ -78,6 +122,7 @@ int main(int argc, char** argv) {
     o.scheduler = &sched;
     DeviceCtx ctx;
     if (frames == 0u || !sched.init(workers) || device_open(bolt::Device::CPU, &o, &ctx) != DevStatus::Ok) return 1;
+    if (argc > 5) raise_threads(&sched);
     for (uint32_t k = 0; k < kOpKindCount; ++k) {
         g_op[k] = ctx.ops.op[k];
         if (g_op[k] != nullptr) ctx.ops.op[k] = &timed;
@@ -100,7 +145,7 @@ int main(int argc, char** argv) {
         const std::clock_t c = std::clock();
         if (separate(m, in, frames, planes, {}, &err) != ModelStatus::Ok) return std::printf("%s\n", err.text), 1;
         const double wall = now_s() - t, cpu = static_cast<double>(std::clock() - c) / CLOCKS_PER_SEC;
-        std::printf("htdemucs %u s of audio: %.2f s wall, %.1f s CPU, load average %.1f; %.2f s per 4 minutes\n", seconds, wall, cpu, load, wall * 240.0 / seconds);
+        std::printf("htdemucs %u s of audio: %.2f s wall, %.1f s CPU, load average %.1f; %.2f s per 4 minutes; stems %016llx\n", seconds, wall, cpu, load, wall * 240.0 / seconds, static_cast<unsigned long long>(hash_of(out)));
         wall_all += wall;
     }
     double ops = 0;

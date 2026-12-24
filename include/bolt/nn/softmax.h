@@ -90,14 +90,12 @@ struct RowsJob {
     uint32_t tasks;
 };
 
-inline void rows_slot(void* ctx, uint32_t slot, uint32_t num_slots) noexcept {
-    const RowsJob* j = static_cast<const RowsJob*>(ctx);
-    assert(j != nullptr && slot < num_slots);
-    for (uint32_t t = slot; t < j->tasks; t += num_slots) {
-        const uint32_t r0 = t * j->block;
-        const uint32_t r1 = j->rows - r0 < j->block ? j->rows : r0 + j->block;
-        softmax_rows(j->x + r0 * j->ldx, j->ldx, j->y + r0 * j->ldy, j->ldy, r1 - r0, j->n, j->s);
-    }
+inline void rows_task(const void* job, uint64_t t, uint32_t) noexcept {
+    const RowsJob* j = static_cast<const RowsJob*>(job);
+    assert(j != nullptr && t < j->tasks);
+    const uint32_t r0 = static_cast<uint32_t>(t) * j->block;
+    const uint32_t r1 = j->rows - r0 < j->block ? j->rows : r0 + j->block;
+    softmax_rows(j->x + r0 * j->ldx, j->ldx, j->y + r0 * j->ldy, j->ldy, r1 - r0, j->n, j->s);
 }
 
 }  // namespace softmax_detail
@@ -110,7 +108,7 @@ inline void softmax_rows_parallel(const float* x, uint64_t ldx, float* y, uint64
     if (rows == 0u) return;
     softmax_detail::RowsJob j{x, ldx, y, ldy, rows, n, s, 16u, 0u};
     j.tasks = (rows + j.block - 1u) / j.block;
-    nn_run(par, &softmax_detail::rows_slot, &j, nn_slots_for(par, j.tasks));
+    nn_for(par, j.tasks, &softmax_detail::rows_task, &j);
 }
 
 }  // namespace nn

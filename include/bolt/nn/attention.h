@@ -9,24 +9,30 @@
 // row strides (so q/k/v can be column slices of one fused QKV projection).
 //
 // Shape of a call:
-//   1. pack every head's K^T and V as GEMM B panels (one task per head).
-//   2. tasks = heads x ceil(tq / QB): each scores QB query rows against all
-//      keys into its slot's scratch (QB x tk), softmaxes the rows, and
-//      multiplies by the packed V straight into out.
+//   1. pack every head's K as GEMM A panels and V as B panels (one task per
+//      panel).
+//   2. tasks = heads x ceil(tq / QB): each scores every key against QB query
+//      rows, S^T = K_h q^T, softmaxes S^T over the keys, and multiplies the
+//      transpose by the packed V straight into out.
+// S^T is [tk][QB], which is how the kernel wants the left operand of the
+// second product, so with a kernel of that width nothing is transposed or
+// packed again, and max and sum over the keys run on whole vectors of
+// queries. 1 / sum is applied to the output row, not to every weight.
 // The scores never exist for more than QB rows per slot, so the workspace is
 // O(slots * QB * tk), not O(tq * tk). Every output row is produced by one
 // task alone, so results are bit-identical for any slot count.
 
 #pragma once
 
+#include "bolt/nn/activation.h"
 #include "bolt/nn/gemm.h"
 #include "bolt/nn/nn_limits.h"
 #include "bolt/nn/nn_parallel.h"
-#include "bolt/nn/softmax.h"
 
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace bolt {
 namespace nn {
@@ -49,13 +55,12 @@ namespace attn_detail {
 inline uint32_t head_dim(const AttnArgs& a) noexcept { return a.dim / a.heads; }
 inline uint32_t qblocks(const AttnArgs& a) noexcept { return (a.tq + kAttnQBlock - 1u) / kAttnQBlock; }
 
-inline uint64_t packed_k_floats(const AttnArgs& a) noexcept { return gemm_packed_b_floats(head_dim(a), a.tk); }
+inline uint64_t packed_k_floats(const AttnArgs& a) noexcept { return gemm_packed_a_floats(a.tk, head_dim(a)); }
 inline uint64_t packed_v_floats(const AttnArgs& a) noexcept { return gemm_packed_b_floats(a.tk, head_dim(a)); }
 
-// Per slot: packed Q block, scores (QB x tk), packed P (QB x tk).
+// Per slot: packed queries, scores (tk x QB), and room to repack the scores.
 inline uint64_t slot_floats(const AttnArgs& a) noexcept {
-    return gemm_packed_a_floats(kAttnQBlock, head_dim(a)) + static_cast<uint64_t>(kAttnQBlock) * a.tk +
-           gemm_packed_a_floats(kAttnQBlock, a.tk);
+    return gemm_packed_b_floats(head_dim(a), kAttnQBlock) + 2u * static_cast<uint64_t>(kAttnQBlock) * a.tk;
 }
 
 }  // namespace attn_detail
@@ -80,7 +85,8 @@ namespace attn_detail {
 
 struct Job {
     const AttnArgs* a;
-    float* pk;      // heads x packed K^T
+    const GemmKernel* kern;
+    float* pk;      // heads x packed K
     float* pv;      // heads x packed V
     float* slots;   // per-slot scratch
     float scale;
@@ -88,50 +94,89 @@ struct Job {
     uint64_t tasks;
 };
 
-inline void pack_slot(void* ctx, uint32_t slot, uint32_t num_slots) noexcept {
-    const Job* j = static_cast<const Job*>(ctx);
-    assert(j != nullptr && slot < num_slots);
+// One panel of K_h or of V_h.
+inline void pack_task(const void* job, uint64_t t, uint32_t) noexcept {
+    const Job* j = static_cast<const Job*>(job);
     const AttnArgs& a = *j->a;
-    for (uint32_t t = slot; t < 2u * a.heads; t += num_slots) {
-        const uint32_t h = t / 2u;
-        if (t % 2u == 0u) {  // B = K_h^T: dh x tk, stored as K rows
-            const MatView kv = mat_f32(a.k + static_cast<uint64_t>(h) * j->dh, a.ldk, true);
-            gemm_pack_b(kv, j->dh, a.tk, j->pk + h * packed_k_floats(a), nullptr);
-        } else {  // B = V_h: tk x dh
-            const MatView vv = mat_f32(a.v + static_cast<uint64_t>(h) * j->dh, a.ldv, false);
-            gemm_pack_b(vv, a.tk, j->dh, j->pv + h * packed_v_floats(a), nullptr);
-        }
+    const uint32_t mr = j->kern->mr, nr = j->kern->nr;
+    const uint32_t k_panels = (a.tk + mr - 1u) / mr, v_panels = (j->dh + nr - 1u) / nr;
+    assert(t < static_cast<uint64_t>(a.heads) * (k_panels + v_panels));
+    const uint32_t h = static_cast<uint32_t>(t / (k_panels + v_panels)), p = static_cast<uint32_t>(t % (k_panels + v_panels));
+    const uint64_t col = static_cast<uint64_t>(h) * j->dh;
+    if (p < k_panels) {  // A = K_h: tk x dh
+        float* out = j->pk + h * packed_k_floats(a) + static_cast<uint64_t>(p) * mr * j->dh;
+        gemm_detail::pack_panel<float>(mat_f32(a.k + col, a.ldk), true, a.tk, j->dh, p * mr, mr, out);
+    } else {  // B = V_h: tk x dh
+        float* out = j->pv + h * packed_v_floats(a) + static_cast<uint64_t>(p - k_panels) * nr * a.tk;
+        gemm_detail::pack_panel<float>(mat_f32(a.v + col, a.ldv), false, j->dh, a.tk, (p - k_panels) * nr, nr, out);
     }
 }
 
-// Query rows [q0, q0 + n) of head h.
+// x[k][lane] = exp(s * x[k][lane] - max_k) and inv[lane] = 1 / sum_k, for
+// kAttnQBlock lanes. Sums are taken over kAttnQBlock keys, then over those.
+inline void softmax_lanes(float* BOLT_RESTRICT x, uint32_t tk, float s, float* BOLT_RESTRICT inv) noexcept {
+    assert(x != nullptr && inv != nullptr && tk > 0u);
+    float mx[kAttnQBlock], total[kAttnQBlock];
+    for (uint32_t l = 0; l < kAttnQBlock; ++l) mx[l] = -INFINITY, total[l] = 0.0f;
+    for (uint32_t k = 0; k < tk; ++k) {
+        const float* r = x + static_cast<uint64_t>(k) * kAttnQBlock;
+        for (uint32_t l = 0; l < kAttnQBlock; ++l) mx[l] = mx[l] > r[l] * s ? mx[l] : r[l] * s;
+    }
+    for (uint32_t k0 = 0; k0 < tk; k0 += kAttnQBlock) {
+        const uint32_t k1 = tk - k0 < kAttnQBlock ? tk : k0 + kAttnQBlock;
+        float sum[kAttnQBlock] = {};
+        for (uint32_t k = k0; k < k1; ++k) {
+            float* r = x + static_cast<uint64_t>(k) * kAttnQBlock;
+            for (uint32_t l = 0; l < kAttnQBlock; ++l) {
+                r[l] = exp_f32(r[l] * s - mx[l]);
+                sum[l] += r[l];
+            }
+        }
+        for (uint32_t l = 0; l < kAttnQBlock; ++l) total[l] += sum[l];
+    }
+    for (uint32_t l = 0; l < kAttnQBlock; ++l) inv[l] = 1.0f / total[l];
+}
+
+// Query rows [q0, q0 + n) of head h. Lanes past n are zero queries: their
+// weights are computed and not used.
 inline void block(const Job* j, float* scratch, uint32_t h, uint32_t q0, uint32_t n) noexcept {
     const AttnArgs& a = *j->a;
     assert(n >= 1u && n <= kAttnQBlock);
-    float* pq = scratch;
-    float* s = pq + gemm_packed_a_floats(kAttnQBlock, j->dh);
-    float* pp = s + static_cast<uint64_t>(kAttnQBlock) * a.tk;
-    const MatView qv = mat_f32(a.q + static_cast<uint64_t>(q0) * a.ldq + static_cast<uint64_t>(h) * j->dh, a.ldq);
-    gemm_pack_a(qv, n, j->dh, pq, nullptr);
-    gemm_packed_serial(pq, j->pk + h * packed_k_floats(a), n, a.tk, j->dh, s, a.tk, false);
-    softmax_rows(s, a.tk, s, a.tk, n, a.tk, j->scale);
-    gemm_pack_a(mat_f32(s, a.tk), n, a.tk, pp, nullptr);
-    float* o = a.out + static_cast<uint64_t>(q0) * a.ldo + static_cast<uint64_t>(h) * j->dh;
-    gemm_packed_serial(pp, j->pv + h * packed_v_floats(a), n, j->dh, a.tk, o, a.ldo, false);
+    const uint32_t mr = j->kern->mr, nr = j->kern->nr;
+    const uint64_t col = static_cast<uint64_t>(h) * j->dh;
+    float* s = scratch + gemm_packed_b_floats(j->dh, kAttnQBlock);
+    const MatView qv = mat_f32(a.q + static_cast<uint64_t>(q0) * a.ldq + col, a.ldq, true);  // B = q^T: dh x n
+    for (uint32_t p = 0; p < kAttnQBlock; p += nr) {
+        float* out = scratch + static_cast<uint64_t>(p) * j->dh;
+        if (p < n) gemm_detail::pack_panel<float>(qv, false, n, j->dh, p, nr, out);
+        else std::memset(out, 0, sizeof(float) * nr * j->dh);
+    }
+    gemm_detail::tile(*j->kern, j->pk + h * packed_k_floats(a), scratch, j->dh, s, kAttnQBlock, 0u, a.tk, 0u, kAttnQBlock, false);
+    float inv[kAttnQBlock];
+    softmax_lanes(s, a.tk, j->scale, inv);
+    const float* pp = s;
+    if (mr != kAttnQBlock) {
+        float* out = s + static_cast<uint64_t>(kAttnQBlock) * a.tk;
+        const MatView sv = mat_f32(s, kAttnQBlock, true);  // A = S: QB x tk
+        for (uint32_t p = 0; p < n; p += mr) gemm_detail::pack_panel<float>(sv, true, kAttnQBlock, a.tk, p, mr, out + static_cast<uint64_t>(p) * a.tk);
+        pp = out;
+    }
+    float* o = a.out + static_cast<uint64_t>(q0) * a.ldo + col;
+    gemm_detail::tile(*j->kern, pp, j->pv + h * packed_v_floats(a), a.tk, o, a.ldo, 0u, n, 0u, j->dh, false);
+    for (uint32_t r = 0; r < n; ++r) {
+        for (uint32_t c = 0; c < j->dh; ++c) o[r * a.ldo + c] *= inv[r];
+    }
 }
 
-inline void compute_slot(void* ctx, uint32_t slot, uint32_t num_slots) noexcept {
-    const Job* j = static_cast<const Job*>(ctx);
-    assert(j != nullptr && slot < num_slots);
+inline void compute_task(const void* job, uint64_t t, uint32_t slot) noexcept {
+    const Job* j = static_cast<const Job*>(job);
     const AttnArgs& a = *j->a;
+    assert(t < j->tasks);
     const uint32_t qb = qblocks(a);
-    float* scratch = j->slots + static_cast<uint64_t>(slot) * slot_floats(a);
-    for (uint64_t t = slot; t < j->tasks; t += num_slots) {
-        const uint32_t h = static_cast<uint32_t>(t / qb);
-        const uint32_t q0 = static_cast<uint32_t>(t % qb) * kAttnQBlock;
-        const uint32_t n = a.tq - q0 < kAttnQBlock ? a.tq - q0 : kAttnQBlock;
-        block(j, scratch, h, q0, n);
-    }
+    const uint32_t h = static_cast<uint32_t>(t / qb);
+    const uint32_t q0 = static_cast<uint32_t>(t % qb) * kAttnQBlock;
+    const uint32_t n = a.tq - q0 < kAttnQBlock ? a.tq - q0 : kAttnQBlock;
+    block(j, j->slots + static_cast<uint64_t>(slot) * slot_floats(a), h, q0, n);
 }
 
 }  // namespace attn_detail
@@ -147,14 +192,16 @@ inline bool attention(const AttnArgs& a, float* workspace, uint64_t workspace_fl
     if (workspace_floats < attention_workspace_floats(a, slots)) return false;
     attn_detail::Job j{};
     j.a = &a;
+    j.kern = &gemm_default_kernel();
     j.dh = attn_detail::head_dim(a);
     j.scale = a.scale != 0.0f ? a.scale : static_cast<float>(1.0 / std::sqrt(static_cast<double>(j.dh)));
     j.pk = workspace;
     j.pv = j.pk + static_cast<uint64_t>(a.heads) * attn_detail::packed_k_floats(a);
     j.slots = j.pv + static_cast<uint64_t>(a.heads) * attn_detail::packed_v_floats(a);
     j.tasks = tasks;
-    nn_run(par, &attn_detail::pack_slot, &j, nn_slots_for(par, 2u * a.heads));
-    nn_run(par, &attn_detail::compute_slot, &j, slots);
+    const uint64_t panels = (a.tk + j.kern->mr - 1u) / j.kern->mr + (j.dh + j.kern->nr - 1u) / j.kern->nr;
+    nn_for(par, a.heads * panels, &attn_detail::pack_task, &j);
+    nn_for(par, tasks, &attn_detail::compute_task, &j, slots);
     return true;
 }
 

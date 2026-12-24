@@ -136,7 +136,7 @@ int main(int argc, char** argv) {
     const int reps = argc > 2 ? std::atoi(argv[2]) : 5;
     if (max_workers == 0u) max_workers = 1u;
     std::printf("bolt::nn gemm  isa=%s  tile=%ux%u  kc=%u mc=%u nc=%u  max_workers=%u\n",
-                DefaultIsa::kName, kGemmMr, kGemmNr, kGemmKc, kGemmMc, kGemmNc, max_workers);
+                gemm_default_kernel().name, gemm_default_kernel().mr, gemm_default_kernel().nr, kGemmKc, kGemmMc, kGemmNc, max_workers);
     bench_naive();
     for (const Shape& s : kShapes) {
         for (uint32_t w = 1u; w <= max_workers; w *= 2u) bench_shape(s, w, reps);
