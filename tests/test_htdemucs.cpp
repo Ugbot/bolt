@@ -6,26 +6,12 @@
 
 #include <gtest/gtest.h>
 
-#include <atomic>
 #include <cstdlib>
 #include <filesystem>
-#include <new>
 
+#include "alloc_counter.h"
 #include "bolt/bolt_scheduler.h"
 #include "htdemucs_test_util.h"
-
-static std::atomic<uint64_t> g_new_calls{0};
-void* operator new(std::size_t n) {
-    g_new_calls.fetch_add(1, std::memory_order_relaxed);
-    void* p = std::malloc(n == 0 ? 1 : n);
-    if (p == nullptr) std::abort();
-    return p;
-}
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
-void* operator new[](std::size_t n) { return ::operator new(n); }
-void operator delete[](void* p) noexcept { ::operator delete(p); }
-void operator delete[](void* p, std::size_t) noexcept { ::operator delete(p); }
 
 namespace {
 
@@ -121,6 +107,33 @@ TEST(Htdemucs, SameBitsOnRepeatAndAtAnyWorkerCount) {
         if (first.empty()) first = a;
         EXPECT_EQ(std::memcmp(a.data(), first.data(), a.size() * 4), 0) << workers;
     }
+}
+
+struct Taps {
+    std::vector<std::string> names;
+    std::vector<float> last;
+};
+void on_tap(void* user, const char* name, const float* data, uint64_t n) noexcept {
+    Taps* t = static_cast<Taps*>(user);
+    t->names.push_back(name);
+    t->last.assign(data, data + n);
+}
+
+TEST(Htdemucs, TapSeesEveryLayerAndChangesNothing) {
+    const Spec s;  // depth 2
+    Fixture f;
+    ASSERT_EQ(f.load(make_params(s, 4), make_config(s)), ModelStatus::Ok) << f.err.text;
+    const std::vector<float> mix = noise(size_t{2} * s.segment(), 2), plain = f.forward(mix);
+    Taps t;
+    htdemucs_set_tap(f.model, &on_tap, &t);
+    EXPECT_EQ(f.forward(mix), plain);
+    const std::vector<std::string> want = {"x", "tx", "enc0", "tenc0", "enc1", "tenc1", "cross", "tcross", "dec0", "tdec0", "dec1", "tdec1"};
+    EXPECT_EQ(t.names, want);
+    EXPECT_EQ(t.last.size(), plain.size());  // tdec<last> is the time branch's output
+    htdemucs_set_tap(f.model, nullptr, nullptr);
+    t.names.clear();
+    EXPECT_EQ(f.forward(mix), plain);
+    EXPECT_TRUE(t.names.empty());
 }
 
 TEST(Htdemucs, SilenceIsFinite) {
@@ -221,6 +234,30 @@ TEST(Separate, ReportsProgressCancelsAndRefusesBadArguments) {
     EXPECT_EQ(separate(nullptr, in, n, out, {}, &f.err), ModelStatus::InvalidArg);
 }
 
+TEST(AllocCounter, SeesEveryKindOfAllocation) {
+    alloc_counter_start();
+    const uint64_t start = alloc_calls();
+    int* volatile plain = new int(1);
+    const uint64_t after_new = alloc_calls();
+    struct alignas(256) Wide { char c[256]; };
+    Wide* volatile wide = new Wide;
+    const uint64_t after_aligned = alloc_calls();
+    void* volatile raw = std::malloc(64);
+    const uint64_t after_malloc = alloc_calls();
+    void* volatile port = bolt_aligned_alloc(64, 4096);
+    const uint64_t after_port = alloc_calls();
+    alloc_counter_stop();
+    delete plain;
+    delete wide;
+    std::free(raw);
+    bolt_aligned_free(port);
+    EXPECT_GT(after_new, start);
+    EXPECT_GT(after_aligned, after_new);
+    if (!alloc_counter_sees_malloc()) return;  // operator new only on this platform
+    EXPECT_GT(after_malloc, after_aligned);
+    EXPECT_GT(after_port, after_malloc);
+}
+
 TEST(Separate, AllocatesNothingPerChunk) {
     const Spec s;
     Fixture f(3);
@@ -230,9 +267,11 @@ TEST(Separate, AllocatesNothingPerChunk) {
     const float* in[2] = {mix.data(), mix.data() + n};
     float* out[6];
     for (size_t p = 0; p < 6; ++p) out[p] = y.data() + p * n;
-    const uint64_t before = g_new_calls.load();
+    alloc_counter_start();
+    const uint64_t before = alloc_calls();
     const ModelStatus st = separate(f.model, in, n, out, {}, &f.err);
-    const uint64_t after = g_new_calls.load();
+    const uint64_t after = alloc_calls();
+    alloc_counter_stop();
     EXPECT_EQ(st, ModelStatus::Ok);
     EXPECT_EQ(after, before);
 }

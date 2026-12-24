@@ -1428,6 +1428,26 @@ if(TARGET bolt_models)
     bolt_apply_hardening(test_htdemucs)
     add_test(NAME test_htdemucs COMMAND test_htdemucs)
     set_tests_properties(test_htdemucs PROPERTIES TIMEOUT 300)
+    # Parity with demucs.cpp on fixtures kept outside the repository
+    # (tools/htdemucs_oracle). Always registered; skips, with the reason, when
+    # the weights or the fixtures are missing.
+    set(BOLT_RESEARCH_FIXTURES_DIR "" CACHE PATH "Directory holding stems/ for the HTDemucs oracle tests")
+    if(TARGET bolt_crypto)
+        add_executable(test_htdemucs_oracle test_htdemucs_oracle.cpp)
+        target_link_libraries(test_htdemucs_oracle PRIVATE bolt::models bolt::crypto GTest::gtest GTest::gtest_main)
+        target_compile_definitions(test_htdemucs_oracle PRIVATE
+            BOLT_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
+            BOLT_TEST_RESEARCH_FIXTURES_DIR="${BOLT_RESEARCH_FIXTURES_DIR}"
+            $<$<BOOL:${BOLT_ALLOW_RESEARCH_WEIGHTS}>:BOLT_ALLOW_RESEARCH_WEIGHTS=1>
+            $<$<BOOL:${BOLT_HTDEMUCS_TH}>:BOLT_TEST_HTDEMUCS_BOLTW="${CMAKE_CURRENT_BINARY_DIR}/htdemucs.boltw">)
+        bolt_apply_hardening(test_htdemucs_oracle)
+        add_test(NAME test_htdemucs_oracle COMMAND test_htdemucs_oracle)
+        set_tests_properties(test_htdemucs_oracle PROPERTIES LABELS research_weights TIMEOUT 1200
+                             SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]")
+        if(BOLT_HTDEMUCS_TH AND TARGET bolt_weights_convert)
+            set_tests_properties(test_htdemucs_oracle PROPERTIES FIXTURES_REQUIRED htdemucs_boltw)
+        endif()
+    endif()
     if(BOLT_ALLOW_RESEARCH_WEIGHTS AND BOLT_HTDEMUCS_TH AND TARGET bolt_weights_convert)
         add_executable(test_htdemucs_weights test_htdemucs_weights.cpp)
         target_link_libraries(test_htdemucs_weights PRIVATE bolt::models)
