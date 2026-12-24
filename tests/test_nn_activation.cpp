@@ -32,6 +32,20 @@ TEST(NnActivation, ExpMatchesLibm) {
     EXPECT_EQ(exp_f32(-INFINITY), 0.0f);
 }
 
+TEST(NnActivation, Exp2MatchesLibm) {
+    double worst = 0.0;
+    for (int i = -1260000; i <= 1; ++i) {
+        const float x = static_cast<float>(i) * 1e-4f;
+        const double want = std::exp2(static_cast<double>(x));
+        worst = std::fmax(worst, std::fabs(exp2_f32(x) - want) / want);
+    }
+    EXPECT_LT(worst, 3e-7);
+    EXPECT_EQ(exp2_f32(0.0f), 1.0f);
+    EXPECT_EQ(exp2_f32(-3.0f), 0.125f);
+    EXPECT_EQ(exp2_f32(-INFINITY), std::ldexp(1.0f, -126));
+    EXPECT_TRUE(std::isnan(exp2_f32(NAN)));
+}
+
 TEST(NnActivation, ErfTanhSigmoidMatchLibm) {
     double we = 0.0, wt = 0.0, ws = 0.0;
     for (int i = -100000; i <= 100000; ++i) {

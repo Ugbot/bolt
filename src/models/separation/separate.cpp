@@ -2,9 +2,12 @@
 
 #include "bolt/models/separation/separate.h"
 
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstring>
+
+#include "bolt/bolt_scheduler.h"
 
 namespace bolt {
 namespace models {
@@ -12,7 +15,6 @@ namespace models {
 namespace {
 
 struct Job {
-    Htdemucs* model;
     const float* const* mix;
     float* const* out;
     uint64_t frames, stride;
@@ -36,15 +38,19 @@ void track_stats(Job* j) noexcept {
     j->dev = static_cast<float>(std::sqrt(sq / n1) + 1e-8);
 }
 
+uint64_t chunk_length(const Job& j, uint64_t offset) noexcept {
+    return j.frames - offset < j.segment ? j.frames - offset : j.segment;
+}
+
 // Samples of the track before the chunk at `offset` inside its segment.
 uint32_t lead_of(const Job& j, uint64_t length) noexcept {
     assert(length >= 1u && length <= j.segment);
     return (j.segment - static_cast<uint32_t>(length)) / 2u;
 }
 
-void fill_input(const Job& j, uint64_t offset, uint64_t length) noexcept {
+void fill_input(const Job& j, Htdemucs* model, uint64_t offset, uint64_t length) noexcept {
     const int64_t start = static_cast<int64_t>(offset) - lead_of(j, length);
-    float* in = htdemucs_input(j.model);
+    float* in = htdemucs_input(model);
     for (uint32_t c = 0; c < j.channels; ++c) {
         for (uint32_t i = 0; i < j.segment; ++i) {
             const int64_t at = start + i;
@@ -61,10 +67,10 @@ float weight_at(uint32_t segment, uint64_t i) noexcept {
     return static_cast<float>(i < half ? i + 1u : segment - i) / static_cast<float>(peak);
 }
 
-void overlap_add(const Job& j, uint64_t offset, uint64_t length) noexcept {
+void overlap_add(const Job& j, const Htdemucs* model, uint64_t offset, uint64_t length) noexcept {
     const uint32_t lead = lead_of(j, length);
     for (uint32_t p = 0; p < j.planes; ++p) {
-        const float* y = htdemucs_output(j.model) + uint64_t{p} * j.segment + lead;
+        const float* y = htdemucs_output(model) + uint64_t{p} * j.segment + lead;
         float* o = j.out[p] + offset;
         for (uint64_t i = 0; i < length; ++i) o[i] += weight_at(j.segment, i) * y[i];
     }
@@ -90,33 +96,111 @@ ModelStatus fail(ModelError* err, ModelStatus status, const char* text) noexcept
     return status;
 }
 
-}  // namespace
+// The chunk at `offset`: its forward pass, in the model's own memory.
+ModelStatus run_chunk(const Job& j, Htdemucs* model, uint64_t offset, ModelError* err) noexcept {
+    assert(offset < j.frames);
+    fill_input(j, model, offset, chunk_length(j, offset));
+    return htdemucs_forward(model, err);
+}
 
-ModelStatus separate(Htdemucs* model, const float* const* mix, uint64_t frames, float* const* out,
-                     const SeparateOptions& options, ModelError* err) noexcept {
+// Adds a finished chunk to the output. Chunks must come in track order.
+ModelStatus commit_chunk(const Job& j, const Htdemucs* model, uint64_t offset, const SeparateOptions& options, ModelError* err) noexcept {
+    assert(offset < j.frames);
+    overlap_add(j, model, offset, chunk_length(j, offset));
+    const uint64_t done = offset + j.stride < j.frames ? offset + j.stride : j.frames;
+    finish(j, offset, done);  // no later chunk reaches these
+    if (options.progress != nullptr && !options.progress(options.user, done, j.frames)) {
+        return fail(err, ModelStatus::Cancelled, "separate: cancelled");
+    }
+    return ModelStatus::Ok;
+}
+
+// Checks the arguments, measures the track and clears the output.
+ModelStatus begin(Htdemucs* model, const float* const* mix, uint64_t frames, float* const* out, const SeparateOptions& options, Job* j,
+                  ModelError* err) noexcept {
     if (model == nullptr || mix == nullptr || out == nullptr || frames == 0u || frames > (1ull << 40)) {
         return fail(err, ModelStatus::InvalidArg, "separate: bad argument");
     }
     if (!(options.overlap >= 0.0f && options.overlap < 1.0f)) return fail(err, ModelStatus::InvalidArg, "separate: overlap must be in [0, 1)");
     const HtdemucsConfig& c = htdemucs_config(model);
-    Job j{model, mix, out, frames, 0, c.audio_channels, c.sources * c.audio_channels, c.segment, 0.0f, 1.0f};
-    j.stride = static_cast<uint64_t>((1.0 - double{options.overlap}) * c.segment);
-    if (j.stride == 0u) return fail(err, ModelStatus::InvalidArg, "separate: overlap is too close to 1");
-    if (options.normalize) track_stats(&j);
-    for (uint32_t p = 0; p < j.planes; ++p) std::memset(out[p], 0, static_cast<size_t>(frames * sizeof(float)));
-    for (uint64_t offset = 0; offset < frames; offset += j.stride) {
-        const uint64_t length = frames - offset < j.segment ? frames - offset : j.segment;
-        fill_input(j, offset, length);
-        const ModelStatus st = htdemucs_forward(model, err);
-        if (st != ModelStatus::Ok) return st;
-        overlap_add(j, offset, length);
-        const uint64_t done = offset + j.stride < frames ? offset + j.stride : frames;
-        finish(j, offset, done);  // no later chunk reaches these
-        if (options.progress != nullptr && !options.progress(options.user, done, frames)) {
-            return fail(err, ModelStatus::Cancelled, "separate: cancelled");
+    *j = Job{mix, out, frames, 0, c.audio_channels, c.sources * c.audio_channels, c.segment, 0.0f, 1.0f};
+    j->stride = static_cast<uint64_t>((1.0 - double{options.overlap}) * c.segment);
+    if (j->stride == 0u) return fail(err, ModelStatus::InvalidArg, "separate: overlap is too close to 1");
+    if (options.normalize) track_stats(j);
+    for (uint32_t p = 0; p < j->planes; ++p) std::memset(out[p], 0, static_cast<size_t>(frames * sizeof(float)));
+    return ModelStatus::Ok;
+}
+
+// Chunks shared out over models. `turn` is the next chunk to commit; a lane
+// waits for it only behind lanes that are already running theirs.
+struct Lanes {
+    const Job* j;
+    Htdemucs* const* models;
+    const SeparateOptions* options;
+    ModelError* err;
+    uint64_t chunks;
+    std::atomic<uint64_t> next{0};
+    std::atomic<uint64_t> turn{0};
+    std::atomic<bool> stop{false};
+    ModelStatus status = ModelStatus::Ok;  // written by the lane whose turn it is
+};
+
+void lane_task(void* user, uint32_t begin, uint32_t end, uint32_t) noexcept {
+    Lanes& l = *static_cast<Lanes*>(user);
+    assert(end == begin + 1u);
+    (void)end;
+    Htdemucs* model = l.models[begin];
+    for (uint64_t k = l.next.fetch_add(1u); k < l.chunks; k = l.next.fetch_add(1u)) {
+        const uint64_t offset = k * l.j->stride;
+        ModelError why;
+        ModelStatus st = l.stop.load() ? ModelStatus::Cancelled : run_chunk(*l.j, model, offset, &why);
+        for (uint64_t t = l.turn.load(std::memory_order_acquire); t != k; t = l.turn.load(std::memory_order_acquire)) {
+            l.turn.wait(t, std::memory_order_acquire);
+        }
+        if (!l.stop.load()) {
+            if (st == ModelStatus::Ok) st = commit_chunk(*l.j, model, offset, *l.options, &why);
+            if (st != ModelStatus::Ok) {
+                l.status = st;
+                if (l.err != nullptr) *l.err = why;
+                l.stop.store(true);
+            }
+        }
+        l.turn.store(k + 1u, std::memory_order_release);
+        l.turn.notify_all();
+    }
+}
+
+}  // namespace
+
+ModelStatus separate(Htdemucs* model, const float* const* mix, uint64_t frames, float* const* out,
+                     const SeparateOptions& options, ModelError* err) noexcept {
+    Job j{};
+    ModelStatus st = begin(model, mix, frames, out, options, &j, err);
+    for (uint64_t offset = 0; st == ModelStatus::Ok && offset < frames; offset += j.stride) {
+        st = run_chunk(j, model, offset, err);
+        if (st == ModelStatus::Ok) st = commit_chunk(j, model, offset, options, err);
+    }
+    return st;
+}
+
+ModelStatus separate_lanes(Htdemucs* const* models, uint32_t lanes, Scheduler* pool, const float* const* mix, uint64_t frames,
+                           float* const* out, const SeparateOptions& options, ModelError* err) noexcept {
+    if (models == nullptr || pool == nullptr || lanes == 0u) return fail(err, ModelStatus::InvalidArg, "separate_lanes: bad argument");
+    for (uint32_t i = 0; i < lanes; ++i) {
+        if (models[i] == nullptr) return fail(err, ModelStatus::InvalidArg, "separate_lanes: a model is null");
+        const HtdemucsConfig &a = htdemucs_config(models[0]), &b = htdemucs_config(models[i]);
+        if (a.segment != b.segment || a.sources != b.sources || a.audio_channels != b.audio_channels) {
+            return fail(err, ModelStatus::InvalidArg, "separate_lanes: the models differ");
         }
     }
-    return ModelStatus::Ok;
+    Job j{};
+    const ModelStatus st = begin(models[0], mix, frames, out, options, &j, err);
+    if (st != ModelStatus::Ok) return st;
+    Lanes l{&j, models, &options, err, (frames + j.stride - 1u) / j.stride};
+    pool->submit_range(&lane_task, &l, lanes < l.chunks ? lanes : static_cast<uint32_t>(l.chunks), 1u);
+    pool->wait_all();
+    assert(l.turn.load() == l.chunks);
+    return l.status;
 }
 
 }  // namespace models

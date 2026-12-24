@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <new>
+#include <thread>
 
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
@@ -74,6 +75,24 @@ inline void alloc_counter_stop() noexcept {}
 constexpr bool alloc_counter_sees_malloc() noexcept { return false; }
 #define BOLT_TEST_COUNT_NEW() ((void)g_alloc_calls.fetch_add(1, std::memory_order_relaxed))
 #endif
+
+// Threads allocate their thread_locals once, when they start or first submit.
+// Returns when the caller and all `workers` threads of a bolt::Scheduler are
+// past that, so that a count started now sees only the work's own calls.
+template <class Scheduler>
+inline void alloc_counter_settle(Scheduler* sched, uint32_t workers) {
+    struct Gate {
+        std::atomic<uint32_t> in{0};
+        uint32_t all;
+    } gate;
+    gate.all = workers;
+    sched->submit_range([](void* p, uint32_t, uint32_t, uint32_t) noexcept {
+        Gate* g = static_cast<Gate*>(p);
+        g->in.fetch_add(1u);
+        while (g->in.load() < g->all) std::this_thread::yield();
+    }, &gate, workers, 1u);
+    sched->wait_all();
+}
 
 inline void* alloc_counter_aligned(std::size_t n, std::size_t align) {
     BOLT_TEST_COUNT_NEW();

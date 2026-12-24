@@ -1,16 +1,13 @@
 // bench_htdemucs.cpp — HTDemucs source separation end to end (MAXX-107).
 //
-//   bench_htdemucs <htdemucs.boltw> [seconds=240] [workers=all cores] [reps=1] [foreground]
+//   bench_htdemucs <htdemucs.boltw> [seconds=240] [workers=all cores] [reps=1] [lanes=0]
 //
-// "foreground" runs every thread at macOS's user-initiated QoS, as an app
-// would for work its user waits for; without it a busy machine gives the
-// process an equal share with everything else.
+// With lanes, separate_lanes runs that many chunks at once, each on one worker.
 //
 // Separates a synthetic stereo track and prints, per repetition, wall and CPU
 // time, the load average and a hash of the stems; then where the time went, by op kind. The
 // research-only weights stay outside the repository, so CI does not run it.
 
-#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -19,10 +16,6 @@
 #include <ctime>
 #include <thread>
 #include <vector>
-
-#if defined(__APPLE__)
-#include <pthread/qos.h>
-#endif
 
 #include "bolt/bolt_scheduler.h"
 #include "bolt/models/separation/separate.h"
@@ -38,7 +31,7 @@ const char* const kOpNames[kOpKindCount] = {"none", "fill", "axpy", "add", "mul"
 
 OpFn g_op[kOpKindCount];
 double g_seconds[kOpKindCount], g_cpu[kOpKindCount];
-uint64_t g_calls[kOpKindCount];
+uint64_t g_calls[kOpKindCount], g_elems[kOpKindCount];
 
 DevStatus timed(DeviceCtx* ctx, void* enc, const OpRecord* op) noexcept {
     const uint32_t k = static_cast<uint32_t>(op->kind);
@@ -48,6 +41,7 @@ DevStatus timed(DeviceCtx* ctx, void* enc, const OpRecord* op) noexcept {
     g_seconds[k] += now_s() - t;
     g_cpu[k] += static_cast<double>(std::clock() - c) / CLOCKS_PER_SEC;
     g_calls[k]++;
+    g_elems[k] += op->n;
     return st;
 }
 
@@ -64,29 +58,6 @@ std::vector<float> track(uint32_t frames) {
         v[frames + i] = static_cast<float>(0.4 * drums + 0.2 * bass + 0.04 * pad);
     }
     return v;
-}
-
-// Every worker raises itself: each of the tasks waits until all have started,
-// so no worker can take two.
-void raise_threads(bolt::Scheduler* sched) {
-#if defined(__APPLE__)
-    struct Gate {
-        std::atomic<uint32_t> in{0};
-        uint32_t all;
-    } gate;
-    gate.all = sched->thread_count();
-    const auto raise = [](void* p, uint32_t, uint32_t, uint32_t) noexcept {
-        Gate* g = static_cast<Gate*>(p);
-        (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
-        g->in.fetch_add(1);
-        while (g->in.load() < g->all) std::this_thread::yield();
-    };
-    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
-    if (gate.all > 1u) sched->submit_range(+raise, &gate, gate.all, 1u);
-    sched->wait_all();
-#else
-    (void)sched;
-#endif
 }
 
 // FNV-1a over the bits: equal hashes, equal stems.
@@ -112,50 +83,73 @@ double load_average() {
 
 }  // namespace
 
+struct Lane {
+    DeviceCtx ctx;
+    Htdemucs* model = nullptr;
+};
+
+// One model on `sched`, or `lanes` models each on one thread.
+bool load_models(const char* path, bolt::Scheduler* sched, std::vector<Lane>* lanes, ModelError* err) {
+    HtdemucsLoadOptions lo;
+    lo.allow_research_weights = true;
+    for (Lane& l : *lanes) {
+        DeviceOpenOptions o;
+        o.scheduler = sched;
+        if (device_open(bolt::Device::CPU, &o, &l.ctx) != DevStatus::Ok) return false;
+        for (uint32_t k = 0; sched != nullptr && k < kOpKindCount; ++k) {
+            g_op[k] = l.ctx.ops.op[k];
+            if (g_op[k] != nullptr) l.ctx.ops.op[k] = &timed;
+        }
+        if (htdemucs_load(path, &l.ctx, lo, &l.model, err) != ModelStatus::Ok) return false;
+    }
+    return true;
+}
+
+void print_ops(double wall_all) {
+    double ops = 0;
+    for (uint32_t k = 0; k < kOpKindCount; ++k) ops += g_seconds[k];
+    for (uint32_t k = 0; k < kOpKindCount; ++k) {
+        if (g_calls[k] != 0u) std::printf("  %-11s %8llu calls %8.3f s %5.1f%%  %8.3f CPU-s  %6.2f G outputs\n", kOpNames[k], static_cast<unsigned long long>(g_calls[k]), g_seconds[k], 100 * g_seconds[k] / wall_all, g_cpu[k], static_cast<double>(g_elems[k]) * 1e-9);
+    }
+    std::printf("  %-11s %14s %8.3f s %5.1f%%\n", "host side", "", wall_all - ops, 100 * (wall_all - ops) / wall_all);
+}
+
 int main(int argc, char** argv) {
-    if (argc < 2) return std::printf("usage: bench_htdemucs <htdemucs.boltw> [seconds] [workers] [reps] [foreground]\n"), 2;
+    if (argc < 2) return std::printf("usage: bench_htdemucs <htdemucs.boltw> [seconds] [workers] [reps] [lanes]\n"), 2;
     const uint32_t seconds = argc > 2 ? static_cast<uint32_t>(std::atoi(argv[2])) : 240u, frames = seconds * 44100u;
     const uint32_t workers = argc > 3 ? static_cast<uint32_t>(std::atoi(argv[3])) : std::thread::hardware_concurrency();
     const int reps = argc > 4 ? std::atoi(argv[4]) : 1;
+    const uint32_t lanes = argc > 5 ? static_cast<uint32_t>(std::atoi(argv[5])) : 0u;
     bolt::Scheduler sched;
-    DeviceOpenOptions o;
-    o.scheduler = &sched;
-    DeviceCtx ctx;
-    if (frames == 0u || !sched.init(workers) || device_open(bolt::Device::CPU, &o, &ctx) != DevStatus::Ok) return 1;
-    if (argc > 5) raise_threads(&sched);
-    for (uint32_t k = 0; k < kOpKindCount; ++k) {
-        g_op[k] = ctx.ops.op[k];
-        if (g_op[k] != nullptr) ctx.ops.op[k] = &timed;
-    }
-    HtdemucsLoadOptions lo;
-    lo.allow_research_weights = true;
-    Htdemucs* m = nullptr;
+    if (frames == 0u || !sched.init(workers)) return 1;
+    std::vector<Lane> models(lanes == 0u ? 1u : lanes);
     ModelError err;
     const double t0 = now_s();
-    if (htdemucs_load(argv[1], &ctx, lo, &m, &err) != ModelStatus::Ok) return std::printf("%s\n", err.text), 1;
-    std::printf("load %.2f s, arena %.0f MiB, %u workers\n", now_s() - t0, static_cast<double>(htdemucs_arena_bytes(m)) / 1048576.0, workers);
+    if (!load_models(argv[1], lanes == 0u ? &sched : nullptr, &models, &err)) return std::printf("%s\n", err.text), 1;
+    std::printf("load %.2f s, arena %zu x %.0f MiB, %u workers, %u lanes\n", now_s() - t0, models.size(),
+                static_cast<double>(htdemucs_arena_bytes(models[0].model)) / 1048576.0, workers, lanes);
     const std::vector<float> mix = track(frames);
     std::vector<float> out(8ull * frames);
     const float* in[2] = {mix.data(), mix.data() + frames};
     float* planes[8];
     for (uint32_t p = 0; p < 8; ++p) planes[p] = out.data() + uint64_t{p} * frames;
+    std::vector<Htdemucs*> each;
+    for (const Lane& l : models) each.push_back(l.model);
     double wall_all = 0;
     for (int r = 0; r < reps; ++r) {
         const double load = load_average(), t = now_s();
         const std::clock_t c = std::clock();
-        if (separate(m, in, frames, planes, {}, &err) != ModelStatus::Ok) return std::printf("%s\n", err.text), 1;
+        const ModelStatus st = lanes == 0u ? separate(each[0], in, frames, planes, {}, &err) : separate_lanes(each.data(), lanes, &sched, in, frames, planes, {}, &err);
+        if (st != ModelStatus::Ok) return std::printf("%s\n", err.text), 1;
         const double wall = now_s() - t, cpu = static_cast<double>(std::clock() - c) / CLOCKS_PER_SEC;
         std::printf("htdemucs %u s of audio: %.2f s wall, %.1f s CPU, load average %.1f; %.2f s per 4 minutes; stems %016llx\n", seconds, wall, cpu, load, wall * 240.0 / seconds, static_cast<unsigned long long>(hash_of(out)));
         wall_all += wall;
     }
-    double ops = 0;
-    for (uint32_t k = 0; k < kOpKindCount; ++k) ops += g_seconds[k];
-    for (uint32_t k = 0; k < kOpKindCount; ++k) {
-        if (g_calls[k] != 0u) std::printf("  %-11s %8llu calls %8.3f s %5.1f%%  %8.3f CPU-s\n", kOpNames[k], static_cast<unsigned long long>(g_calls[k]), g_seconds[k], 100 * g_seconds[k] / wall_all, g_cpu[k]);
+    if (lanes == 0u) print_ops(wall_all);
+    for (Lane& l : models) {
+        htdemucs_destroy(l.model);
+        device_close(&l.ctx);
     }
-    std::printf("  %-11s %14s %8.3f s %5.1f%%\n", "host side", "", wall_all - ops, 100 * (wall_all - ops) / wall_all);
-    htdemucs_destroy(m);
-    device_close(&ctx);
     sched.shutdown();
     return 0;
 }

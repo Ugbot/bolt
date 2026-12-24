@@ -38,8 +38,9 @@ struct Fixture {
     ModelError err;
 
     explicit Fixture(uint32_t workers = 0) {
+        static int serial = 0;  // two fixtures of one test map different files
         const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-        path = (std::filesystem::temp_directory_path() / (std::string("bolt_htdemucs_") + info->name() + "_" + std::to_string(workers) + ".boltw")).string();
+        path = (std::filesystem::temp_directory_path() / (std::string("bolt_htdemucs_") + info->name() + "_" + std::to_string(serial++) + ".boltw")).string();
         DeviceOpenOptions o;
         if (workers != 0) {
             scheduled = sched.init(workers);
@@ -267,6 +268,7 @@ TEST(Separate, AllocatesNothingPerChunk) {
     const float* in[2] = {mix.data(), mix.data() + n};
     float* out[6];
     for (size_t p = 0; p < 6; ++p) out[p] = y.data() + p * n;
+    alloc_counter_settle(&f.sched, 3);
     alloc_counter_start();
     const uint64_t before = alloc_calls();
     const ModelStatus st = separate(f.model, in, n, out, {}, &f.err);
@@ -274,6 +276,55 @@ TEST(Separate, AllocatesNothingPerChunk) {
     alloc_counter_stop();
     EXPECT_EQ(st, ModelStatus::Ok);
     EXPECT_EQ(after, before);
+}
+
+// Several chunks at once: the bits of separate(), progress in track order,
+// cancelling, and no allocation.
+TEST(SeparateLanes, IsSeparateWithChunksInFlight) {
+    const Spec s;
+    const uint64_t n = 9000;  // twelve chunks
+    const std::vector<float> mix = noise(2 * n, 13);
+    const float* in[2] = {mix.data(), mix.data() + n};
+    std::vector<float> want(6 * n), got(6 * n);
+    float *a[6], *b[6];
+    for (size_t p = 0; p < 6; ++p) a[p] = want.data() + p * n, b[p] = got.data() + p * n;
+    std::array<Fixture, 5> f;
+    std::array<Htdemucs*, 5> models{};
+    for (size_t i = 0; i < f.size(); ++i) {
+        ASSERT_EQ(f[i].load(make_params(s, 14), make_config(s)), ModelStatus::Ok) << f[i].err.text;
+        models[i] = f[i].model;
+    }
+    ASSERT_EQ(separate(f[0].model, in, n, a, {}, &f[0].err), ModelStatus::Ok);
+    bolt::Scheduler pool;
+    ASSERT_TRUE(pool.init(5));
+    alloc_counter_settle(&pool, 5);
+    ModelError err;
+    for (uint32_t lanes : {1u, 2u, 5u}) {
+        Progress p;
+        SeparateOptions o;
+        o.progress = &on_progress;
+        o.user = &p;
+        std::fill(got.begin(), got.end(), -1.0f);
+        alloc_counter_start();
+        const uint64_t before = alloc_calls();
+        const ModelStatus st = separate_lanes(models.data(), lanes, &pool, in, n, b, o, &err);
+        const uint64_t after = alloc_calls();
+        alloc_counter_stop();
+        EXPECT_EQ(st, ModelStatus::Ok) << err.text;
+        EXPECT_EQ(after, before) << lanes;
+        EXPECT_EQ(p.calls, 12u);
+        EXPECT_EQ(p.last, n);
+        EXPECT_EQ(std::memcmp(got.data(), want.data(), want.size() * sizeof(float)), 0) << lanes;
+        p = Progress{};
+        p.stop_after = 3;
+        EXPECT_EQ(separate_lanes(models.data(), lanes, &pool, in, n, b, o, &err), ModelStatus::Cancelled);
+        EXPECT_EQ(p.calls, 3u);
+    }
+    EXPECT_EQ(separate_lanes(models.data(), 0, &pool, in, n, b, {}, &err), ModelStatus::InvalidArg);
+    EXPECT_EQ(separate_lanes(models.data(), 2, nullptr, in, n, b, {}, &err), ModelStatus::InvalidArg);
+    models[1] = nullptr;
+    EXPECT_EQ(separate_lanes(models.data(), 2, &pool, in, n, b, {}, &err), ModelStatus::InvalidArg);
+    pool.shutdown();
 }
 
 // ---- load refusals ------------------------------------------------------------

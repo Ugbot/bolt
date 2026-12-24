@@ -248,6 +248,18 @@ TEST(HtdemucsOracle, RepeatsAreBitIdenticalAtAnyWorkerCount) {
     ASSERT_NE(other.m, nullptr) << other.err.text;
     ASSERT_EQ(other.run(mix, &again), ModelStatus::Ok) << other.err.text;
     EXPECT_EQ(std::memcmp(first.data(), again.data(), first.size() * 4u), 0);
+    // Both chunks at once, each on one thread.
+    Model a(1), b(1);
+    ASSERT_NE(a.m, nullptr) << a.err.text;
+    ASSERT_NE(b.m, nullptr) << b.err.text;
+    Htdemucs* const lanes[2] = {a.m, b.m};
+    const size_t n = mix.size() / 2;
+    const float* in[2] = {mix.data(), mix.data() + n};
+    float* planes[8];
+    for (size_t p = 0; p < 8; ++p) planes[p] = again.data() + p * n;
+    std::fill(again.begin(), again.end(), 0.0f);
+    ASSERT_EQ(separate_lanes(lanes, 2, &other.sched, in, n, planes, {}, &a.err), ModelStatus::Ok) << a.err.text;
+    EXPECT_EQ(std::memcmp(first.data(), again.data(), first.size() * 4u), 0);
 }
 
 TEST(HtdemucsOracle, AllocatesNothingPerChunk) {
@@ -257,6 +269,7 @@ TEST(HtdemucsOracle, AllocatesNothingPerChunk) {
     const std::vector<float> mix = fixture("house/mix.f32");  // two chunks
     ASSERT_FALSE(mix.empty());
     std::vector<float> got(4 * mix.size());
+    alloc_counter_settle(&model.sched, workers());
     alloc_counter_start();
     const uint64_t before = alloc_calls();
     const ModelStatus st = model.run(mix, &got);

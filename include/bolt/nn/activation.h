@@ -9,6 +9,10 @@
 //   exp_f32   Cephes expf range reduction + degree-6 polynomial;
 //             max rel err ~2e-7 on [-87.3, 88.3]; 0 below, +inf above,
 //             NaN in gives NaN out (so do tanh, sigmoid and softmax).
+//   exp2_f32  2^x for x <= 0 (or a hair above), as softmax needs: to
+//             [-1/2, 1/2] and a degree-6 polynomial (Cephes exp2f); max rel
+//             err ~2e-7 down to 2^-126, which anything lower gives too. NaN
+//             gives NaN.
 //   erf_f32   rational minimax x*P(x^2)/Q(x^2) on [-4, 4] (the XLA/Eigen
 //             float erf); abs err < 1e-7 (|erf| = 1 to float beyond 4).
 //   tanh_f32  Cephes tanhf: odd polynomial for |x| < 0.625, else via exp.
@@ -51,6 +55,24 @@ BOLT_FORCE_INLINE float exp_f32(float x) noexcept {
     std::memcpy(&scale, &e, sizeof(scale));
     const float y = p * scale;
     return x > hi ? INFINITY : (x >= lo ? y : (x < lo ? 0.0f : x));
+}
+
+BOLT_FORCE_INLINE float exp2_f32(float x) noexcept {
+    assert(!(x > 1.0f));
+    const float xc = x >= -126.0f ? x : -126.0f;  // NaN too; handed back below
+    const float n = std::floor(xc + 0.5f);
+    const float r = xc - n;  // exact
+    float p = 1.535336188319500e-4f;
+    p = p * r + 1.339887440266574e-3f;
+    p = p * r + 9.618437357674640e-3f;
+    p = p * r + 5.550332471162809e-2f;
+    p = p * r + 2.402264791363012e-1f;
+    p = p * r + 6.931472028550421e-1f;
+    p = p * r + 1.0f;
+    const int32_t e = (static_cast<int32_t>(n) + 127) << 23;
+    float scale = 0.0f;
+    std::memcpy(&scale, &e, sizeof(scale));
+    return x == x ? p * scale : x;
 }
 
 BOLT_FORCE_INLINE float erf_f32(float x) noexcept {

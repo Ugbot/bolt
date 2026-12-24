@@ -113,14 +113,19 @@ inline void pack_task(const void* job, uint64_t t, uint32_t) noexcept {
 }
 
 // x[k][lane] = exp(s * x[k][lane] - max_k) and inv[lane] = 1 / sum_k, for
-// kAttnQBlock lanes. Sums are taken over kAttnQBlock keys, then over those.
+// kAttnQBlock lanes, as powers of two. Sums are taken over kAttnQBlock keys,
+// then over those.
 inline void softmax_lanes(float* BOLT_RESTRICT x, uint32_t tk, float s, float* BOLT_RESTRICT inv) noexcept {
     assert(x != nullptr && inv != nullptr && tk > 0u);
+    const float s2 = s * 1.44269504088896341f;  // log2(e)
     float mx[kAttnQBlock], total[kAttnQBlock];
     for (uint32_t l = 0; l < kAttnQBlock; ++l) mx[l] = -INFINITY, total[l] = 0.0f;
     for (uint32_t k = 0; k < tk; ++k) {
         const float* r = x + static_cast<uint64_t>(k) * kAttnQBlock;
-        for (uint32_t l = 0; l < kAttnQBlock; ++l) mx[l] = mx[l] > r[l] * s ? mx[l] : r[l] * s;
+        for (uint32_t l = 0; l < kAttnQBlock; ++l) {
+            const float v = r[l] * s2;
+            mx[l] = mx[l] > v ? mx[l] : v;
+        }
     }
     for (uint32_t k0 = 0; k0 < tk; k0 += kAttnQBlock) {
         const uint32_t k1 = tk - k0 < kAttnQBlock ? tk : k0 + kAttnQBlock;
@@ -128,7 +133,7 @@ inline void softmax_lanes(float* BOLT_RESTRICT x, uint32_t tk, float s, float* B
         for (uint32_t k = k0; k < k1; ++k) {
             float* r = x + static_cast<uint64_t>(k) * kAttnQBlock;
             for (uint32_t l = 0; l < kAttnQBlock; ++l) {
-                r[l] = exp_f32(r[l] * s - mx[l]);
+                r[l] = exp2_f32(r[l] * s2 - mx[l]);
                 sum[l] += r[l];
             }
         }
