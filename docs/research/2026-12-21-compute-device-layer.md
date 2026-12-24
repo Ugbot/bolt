@@ -129,8 +129,8 @@ Linux and Windows GPUs.
 
 `nn_ops.h` adds 18 kinds: Gemm, Conv2d, ConvTranspose2d, GroupNorm, LayerNorm, Gelu, Sigmoid, Tanh, Glu, Scale,
 ScaleRows, ScaleCols, AddRows, AddCols, Softmax, Attention, Copy, Permute. The CPU backend implements all of them on
-`bolt::nn` (`cpu_nn_ops.cpp`); Metal and Vulkan leave the slots null, so recording one there returns `Unsupported`
-until MAXX-108 / MAXX-109. (`eng_kb` was down, HTTP 502, when this was written.)
+`bolt::nn` (`cpu_nn_ops.cpp`), Metal too since MAXX-108 (`2026-12-24-nn-ops-gpu.md`); Vulkan leaves the slots null, so recording
+one there returns `Unsupported` until MAXX-109. (`eng_kb` was down, HTTP 502, when this was written.)
 
 - `OpRecord::i` holds the op's POD shape struct (96 bytes at most, checked at compile time); `nn_shape<T>()` reads it.
 - `BufArg` gained `dtype` (weights and Copy sources may be F16) and `elems`, the exact range the op touches.
@@ -168,7 +168,7 @@ GPU throughput claim is made here; MAXX-108/109 add `bench_*` for the real kerne
 
 ## Not done here
 
-- NN ops on the GPUs: MAXX-108 (Metal) and MAXX-109 (Vulkan).
+- NN ops on Vulkan: MAXX-109. Metal has them: `2026-12-24-nn-ops-gpu.md`.
 - F16 outputs and activations; only weights and Copy sources are F16.
 - A low-priority Metal queue: Metal has no queue priority API; the submitting thread's QoS applies.
 - Wiring Metal/Vulkan into the old `bolt_compute.h` GEMV table: unchanged, as the ticket asks.

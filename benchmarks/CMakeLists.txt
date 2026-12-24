@@ -387,3 +387,12 @@ foreach(_bolt_ub IN ITEMS bench_unicode_props bench_unicode_segment bench_unicod
     bolt_apply_hardening(${_bolt_ub})
     bolt_apply_bench_tuning(${_bolt_ub})
 endforeach()
+
+# MAXX-108: a whole track through HTDemucs on Metal, Vulkan or the CPU; needs
+# the .boltw weights on its command line.
+if(TARGET bolt_models)
+    add_executable(bench_htdemucs_gpu bench_htdemucs_gpu.cpp)
+    target_link_libraries(bench_htdemucs_gpu PRIVATE bolt::models)
+    bolt_apply_hardening(bench_htdemucs_gpu)
+    bolt_apply_bench_tuning(bench_htdemucs_gpu)
+endif()

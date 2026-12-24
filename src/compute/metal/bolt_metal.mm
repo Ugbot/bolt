@@ -1,5 +1,5 @@
 // bolt_metal.mm — the Metal backend of the bolt::compute device layer
-// (MAXX-106 layer, MAXX-108 groundwork). See bolt/compute/metal_backend.h.
+// (MAXX-106 layer, MAXX-108). NN ops: metal_nn_ops.mm. See bolt/compute/metal_backend.h.
 //
 // Objective-C++ with ARC. Metal objects cross into the POD structs as
 // retained void* (CFBridgingRetain) and come back out with
@@ -21,23 +21,14 @@
 
 #include "bolt/bolt_port.h"
 #include "bolt/metal_kernels/device_basic_msl.h"
+#include "metal_internal.h"
 
 namespace bolt {
 namespace compute {
 
 namespace {
 
-// Kernel ids; the pipeline cache is indexed by these.
-enum MetalKernel : uint32_t {
-    kMkFill = 0,
-    kMkAxpy = 1,
-    kMkAdd = 2,
-    kMkMul = 3,
-    kMkCount = 4,
-};
-static_assert(kMkCount <= kDeviceMaxKernels, "Metal kernel table");
-
-const char* const kMetalKernelNames[kMkCount] = {
+const char* const kMetalKernelNames[kMkBasicCount] = {
     "bolt_dev_fill_f32",
     "bolt_dev_axpy_f32",
     "bolt_dev_add_f32",
@@ -58,23 +49,12 @@ static_assert(sizeof(MetalParams) <= kDeviceMaxParamBytes, "MetalParams size");
 
 constexpr uint32_t kMetalParamsIndex = 4;
 
-struct MetalImpl {
-    void* device = nullptr;   // id<MTLDevice>
-    void* queue = nullptr;    // id<MTLCommandQueue>
-    void* staging = nullptr;  // id<MTLBuffer>, shared, kDeviceStagingBytes
-    void* pipelines[kDeviceMaxKernels] = {};  // id<MTLComputePipelineState>
-    uint32_t group_threads[kDeviceMaxKernels] = {};
-};
-
 struct MetalStream {
     void* cb = nullptr;         // id<MTLCommandBuffer> in flight, or null
     void* semaphore = nullptr;  // dispatch_semaphore_t, signalled on completion
 };
 
-MetalImpl* impl_of(DeviceCtx* ctx) noexcept {
-    assert(ctx != nullptr && ctx->impl != nullptr);
-    return static_cast<MetalImpl*>(ctx->impl);
-}
+MetalImpl* impl_of(DeviceCtx* ctx) noexcept { return metal_impl(ctx); }
 
 id<MTLDevice> device_of(DeviceCtx* ctx) noexcept { return (__bridge id<MTLDevice>)impl_of(ctx)->device; }
 
@@ -110,31 +90,42 @@ MTLCompileOptions* safe_compile_options() noexcept {
     return opts;
 }
 
-DevStatus build_pipelines(DeviceCtx* ctx, MetalImpl* impl) noexcept {
+}  // namespace
+
+DevStatus metal_build_library(DeviceCtx* ctx, MetalImpl* impl, const char* source, const char* const* names,
+                              uint32_t first, uint32_t count) noexcept {
+    assert(source != nullptr && names != nullptr && first + count <= kMkCount);
     id<MTLDevice> dev = (__bridge id<MTLDevice>)impl->device;
     NSError* err = nil;
-    NSString* src = [NSString stringWithUTF8String:kDeviceBasicMsl];
+    NSString* src = [NSString stringWithUTF8String:source];
     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:safe_compile_options() error:&err];
     if (lib == nil) {
         return device_fail(ctx, DevStatus::BackendError, "metal: kernel compile failed: %s",
                            err != nil ? err.localizedDescription.UTF8String : "?");
     }
-    for (uint32_t k = 0; k < kMkCount; ++k) {
-        id<MTLFunction> fn = [lib newFunctionWithName:@(kMetalKernelNames[k])];
+    for (uint32_t i = 0; i < count; ++i) {
+        id<MTLFunction> fn = [lib newFunctionWithName:@(names[i])];
         if (fn == nil) {
-            return device_fail(ctx, DevStatus::BackendError, "metal: no function %s", kMetalKernelNames[k]);
+            return device_fail(ctx, DevStatus::BackendError, "metal: no function %s", names[i]);
         }
         id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
         if (pso == nil) {
-            return device_fail(ctx, DevStatus::BackendError, "metal: pipeline %s failed: %s",
-                               kMetalKernelNames[k], err != nil ? err.localizedDescription.UTF8String : "?");
+            return device_fail(ctx, DevStatus::BackendError, "metal: pipeline %s failed: %s", names[i],
+                               err != nil ? err.localizedDescription.UTF8String : "?");
         }
         const NSUInteger max_threads = pso.maxTotalThreadsPerThreadgroup;
-        impl->group_threads[k] = max_threads < kDeviceGroupThreads ? static_cast<uint32_t>(max_threads)
-                                                                   : kDeviceGroupThreads;
-        impl->pipelines[k] = (void*)CFBridgingRetain(pso);
+        impl->group_threads[first + i] = max_threads < kDeviceGroupThreads ? static_cast<uint32_t>(max_threads)
+                                                                           : kDeviceGroupThreads;
+        impl->pipelines[first + i] = (void*)CFBridgingRetain(pso);
     }
     return DevStatus::Ok;
+}
+
+namespace {
+
+DevStatus build_pipelines(DeviceCtx* ctx, MetalImpl* impl) noexcept {
+    const DevStatus st = metal_build_library(ctx, impl, kDeviceBasicMsl, kMetalKernelNames, 0, kMkBasicCount);
+    return st == DevStatus::Ok ? metal_nn_register(ctx, impl) : st;
 }
 
 uint32_t kernel_for(OpKind kind) noexcept {
@@ -143,7 +134,7 @@ uint32_t kernel_for(OpKind kind) noexcept {
         case OpKind::Axpy: return kMkAxpy;
         case OpKind::Add: return kMkAdd;
         case OpKind::Mul: return kMkMul;
-        default: return kMkCount;
+        default: return kMkBasicCount;
     }
 }
 
@@ -151,7 +142,7 @@ uint32_t kernel_for(OpKind kind) noexcept {
 DevStatus metal_encode_elementwise(DeviceCtx* ctx, void* encoder, const OpRecord* op) noexcept {
     assert(encoder != nullptr && op != nullptr);
     const uint32_t k = kernel_for(op->kind);
-    assert(k < kMkCount);
+    assert(k < kMkBasicCount);
     MetalImpl* impl = impl_of(ctx);
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder;
     [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)impl->pipelines[k]];
@@ -350,6 +341,7 @@ DevStatus metal_stream_wait(DeviceCtx* ctx, Stream* s) noexcept {
 void metal_close(DeviceCtx* ctx) noexcept {
     MetalImpl* impl = impl_of(ctx);
     for (uint32_t k = 0; k < kDeviceMaxKernels; ++k) release_ref(&impl->pipelines[k]);
+    release_ref(&impl->nn_stats);
     release_ref(&impl->staging);
     release_ref(&impl->queue);
     release_ref(&impl->device);
@@ -406,6 +398,7 @@ DevStatus metal_backend_open(const DeviceOpenOptions* options, DeviceCtx* ctx) n
         MetalImpl* impl = new (mem) MetalImpl();
         ctx->impl = impl;
         ctx->device = Device::Metal;
+        ctx->scheduler = options->scheduler;  // for the caller's host-side work
         fill_table(ctx);  // close() is valid from here on
         impl->device = (void*)CFBridgingRetain(dev);
         impl->queue = (void*)CFBridgingRetain([dev newCommandQueue]);

@@ -8,7 +8,7 @@
 // else is F32. Recording validates the shape, computes the element range of
 // every buffer, and refuses anything out of bounds, so a backend never
 // checks. A backend without a kernel refuses with Unsupported. Today that is
-// every backend but the CPU (Metal: MAXX-108, Vulkan: MAXX-109).
+// Vulkan (MAXX-109), and Metal on a GPU before Apple family 7.
 //
 // Scratch: some kernels need working memory (packing, im2col). A stream
 // never allocates, so the caller passes it: size it once with the *_scratch

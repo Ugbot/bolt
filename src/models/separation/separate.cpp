@@ -42,9 +42,9 @@ uint32_t lead_of(const Job& j, uint64_t length) noexcept {
     return (j.segment - static_cast<uint32_t>(length)) / 2u;
 }
 
-void fill_input(const Job& j, uint64_t offset, uint64_t length) noexcept {
+void fill_input(const Job& j, uint32_t lane, uint64_t offset, uint64_t length) noexcept {
     const int64_t start = static_cast<int64_t>(offset) - lead_of(j, length);
-    float* in = htdemucs_input(j.model);
+    float* in = htdemucs_input(j.model, lane);
     for (uint32_t c = 0; c < j.channels; ++c) {
         for (uint32_t i = 0; i < j.segment; ++i) {
             const int64_t at = start + i;
@@ -61,10 +61,10 @@ float weight_at(uint32_t segment, uint64_t i) noexcept {
     return static_cast<float>(i < half ? i + 1u : segment - i) / static_cast<float>(peak);
 }
 
-void overlap_add(const Job& j, uint64_t offset, uint64_t length) noexcept {
+void overlap_add(const Job& j, uint32_t lane, uint64_t offset, uint64_t length) noexcept {
     const uint32_t lead = lead_of(j, length);
     for (uint32_t p = 0; p < j.planes; ++p) {
-        const float* y = htdemucs_output(j.model) + uint64_t{p} * j.segment + lead;
+        const float* y = htdemucs_output(j.model, lane) + uint64_t{p} * j.segment + lead;
         float* o = j.out[p] + offset;
         for (uint64_t i = 0; i < length; ++i) o[i] += weight_at(j.segment, i) * y[i];
     }
@@ -80,6 +80,26 @@ void finish(const Job& j, uint64_t begin, uint64_t end) noexcept {
         for (uint64_t k = first; k <= last; ++k) sum += weight_at(j.segment, t - k * j.stride);
         for (uint32_t p = 0; p < j.planes; ++p) j.out[p][t] = j.out[p][t] / sum * j.dev + j.mean;
     }
+}
+
+uint64_t length_at(const Job& j, uint64_t offset) noexcept {
+    assert(offset < j.frames);
+    return j.frames - offset < j.segment ? j.frames - offset : j.segment;
+}
+
+ModelStatus begin_chunk(const Job& j, uint32_t lane, uint64_t offset, ModelError* err) noexcept {
+    fill_input(j, lane, offset, length_at(j, offset));
+    return htdemucs_begin(j.model, lane, err);
+}
+
+// Chunks end in track order, so the sums do not depend on the lane count.
+ModelStatus end_chunk(const Job& j, uint32_t lane, uint64_t offset, uint64_t* done, ModelError* err) noexcept {
+    const ModelStatus st = htdemucs_end(j.model, lane, err);
+    if (st != ModelStatus::Ok) return st;
+    overlap_add(j, lane, offset, length_at(j, offset));
+    *done = offset + j.stride < j.frames ? offset + j.stride : j.frames;
+    finish(j, offset, *done);  // no later chunk reaches these
+    return st;
 }
 
 ModelStatus fail(ModelError* err, ModelStatus status, const char* text) noexcept {
@@ -104,19 +124,26 @@ ModelStatus separate(Htdemucs* model, const float* const* mix, uint64_t frames, 
     if (j.stride == 0u) return fail(err, ModelStatus::InvalidArg, "separate: overlap is too close to 1");
     if (options.normalize) track_stats(&j);
     for (uint32_t p = 0; p < j.planes; ++p) std::memset(out[p], 0, static_cast<size_t>(frames * sizeof(float)));
-    for (uint64_t offset = 0; offset < frames; offset += j.stride) {
-        const uint64_t length = frames - offset < j.segment ? frames - offset : j.segment;
-        fill_input(j, offset, length);
-        const ModelStatus st = htdemucs_forward(model, err);
-        if (st != ModelStatus::Ok) return st;
-        overlap_add(j, offset, length);
-        const uint64_t done = offset + j.stride < frames ? offset + j.stride : frames;
-        finish(j, offset, done);  // no later chunk reaches these
-        if (options.progress != nullptr && !options.progress(options.user, done, frames)) {
-            return fail(err, ModelStatus::Cancelled, "separate: cancelled");
+    // Up to `lanes` chunks are in flight: [ended, begun).
+    const uint64_t chunks = (frames + j.stride - 1u) / j.stride;
+    const uint32_t lanes = htdemucs_lanes(model);
+    uint64_t begun = 0, ended = 0;
+    ModelStatus st = ModelStatus::Ok;
+    while (st == ModelStatus::Ok && ended < chunks) {
+        if (begun < chunks && begun - ended < lanes) {
+            st = begin_chunk(j, static_cast<uint32_t>(begun % lanes), begun * j.stride, err);
+            if (st == ModelStatus::Ok) ++begun;
+            continue;
+        }
+        uint64_t done = 0;
+        st = end_chunk(j, static_cast<uint32_t>(ended % lanes), ended * j.stride, &done, err);
+        ++ended;
+        if (st == ModelStatus::Ok && options.progress != nullptr && !options.progress(options.user, done, frames)) {
+            st = fail(err, ModelStatus::Cancelled, "separate: cancelled");
         }
     }
-    return ModelStatus::Ok;
+    for (; ended < begun; ++ended) (void)htdemucs_end(model, static_cast<uint32_t>(ended % lanes), nullptr);  // after a failure
+    return st;
 }
 
 }  // namespace models

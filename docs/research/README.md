@@ -10,6 +10,7 @@ or plan prose. New topic → new file + add an entry below.
 
 ## Index
 
+- [2026-12-24-nn-ops-gpu.md](2026-12-24-nn-ops-gpu.md) — MAXX-108: the NN ops and HTDemucs on Metal: shared GPU plan, 16x32 SIMD-group tiles, streaming-softmax attention, double-single norms, two chunks in flight; accuracy against the CPU and timings on a loaded M5 Max.
 - [2026-12-23-htdemucs-forward.md](2026-12-23-htdemucs-forward.md) — MAXX-107: HTDemucs forward pass and overlap-add separation (`bolt::models`), one arena, checked against a double-precision port; oracle parity and the speed target are open.
 - [2026-12-23-boltw-weights.md](2026-12-23-boltw-weights.md) — MAXX-102: `.boltw` memory-mapped weight file (`io/bolt_weights.h`), the PyTorch checkpoint reader that executes nothing (`io/bolt_torch_zip.h`: STORED zip, 29 pickle opcodes, global allowlist), `bolt_weights_convert`, fuzz target.
 - [2026-12-21-compute-device-layer.md](2026-12-21-compute-device-layer.md) — MAXX-106: `bolt::compute` device layer (`compute/device.h`): op table per device, bounded streams, CPU backend on the Scheduler, optional Metal (`BOLT_BUILD_METAL`) and Vulkan (`BOLT_BUILD_VULKAN`) backends, determinism contract, MoltenVK portability enumeration and the glslangValidator fallback (G2CHK-1309).
