@@ -27,6 +27,8 @@ constant uint kHalfA = 1u << 5;
 constant uint kHalfB = 1u << 6;
 constant uint kWeight = 1u << 7;
 constant uint kTransposed = 1u << 8;
+constant uint kOddA = 1u << 9;  // an F16 argument starts one half into its binding
+constant uint kOddB = 1u << 10;
 
 constant uint T = 32;  // tile columns and SIMD-group width
 constant uint R = 16;  // tile rows of gemm and conv
@@ -181,8 +183,8 @@ kernel void bolt_nn_gemm(device const float* a [[buffer(0)]],
         const uint i0 = at / nt * R, j0 = at % nt * T;
         const uint rows = min(R, p.m - i0), cols = min(T, p.n - j0);
         const uint rb = (rows + 7) / 8, cb = (cols + 7) / 8;
-        const View av = view_of(a, item * p.stride_a, p.lda, (p.flags & kTransA) != 0, (p.flags & kHalfA) != 0);
-        const View bv = view_of(b, item * p.stride_b, p.ldb, (p.flags & kTransB) != 0, (p.flags & kHalfB) != 0);
+        const View av = view_of(a, item * p.stride_a + ((p.flags & kOddA) != 0 ? 1 : 0), p.lda, (p.flags & kTransA) != 0, (p.flags & kHalfA) != 0);
+        const View bv = view_of(b, item * p.stride_b + ((p.flags & kOddB) != 0 ? 1 : 0), p.ldb, (p.flags & kTransB) != 0, (p.flags & kHalfB) != 0);
         Mat acc[RB][4];
         for (uint i = 0; i < RB; ++i) for (uint j = 0; j < 4; ++j) acc[i][j] = zero_mat();
         uint k0 = 0;
@@ -272,7 +274,7 @@ kernel void bolt_nn_conv_pack(device const float* w [[buffer(1)]],
         if (ci < p.gi && co < p.go) {
             const uint at = (p.flags & kTransposed) != 0 ? ((g * p.gi + ci) * p.go + co) * taps + tap
                                                          : ((g * p.go + co) * p.gi + ci) * taps + tap;
-            v = (p.flags & kHalfB) != 0 ? float(((device const half*)w)[at]) : w[at];
+            v = (p.flags & kHalfB) != 0 ? float(((device const half*)w)[at + ((p.flags & kOddB) != 0 ? 1 : 0)]) : w[at];
         }
         packed[i] = v;
     }
@@ -781,7 +783,7 @@ kernel void bolt_nn_copy(device const float* x [[buffer(0)]],
                          uint grid [[threads_per_grid]]) {
     for (uint i = gid; i < p.n; i += grid) {
         const uint r = i / p.cols, c = i % p.cols, from = r * p.lds + c;
-        y[r * p.ldd + c] = (p.flags & kHalfA) != 0 ? float(((device const half*)x)[from]) : x[from];
+        y[r * p.ldd + c] = (p.flags & kHalfA) != 0 ? float(((device const half*)x)[from + ((p.flags & kOddA) != 0 ? 1 : 0)]) : x[from];
     }
 }
 

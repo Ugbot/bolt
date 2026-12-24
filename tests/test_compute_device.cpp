@@ -359,13 +359,16 @@ TEST_P(DeviceBackend, CapsAreFilled) {
     for (OpKind k : {OpKind::Fill, OpKind::Axpy, OpKind::Add, OpKind::Mul}) {
         EXPECT_TRUE(device_supports(&b.ctx, k)) << static_cast<uint32_t>(k);
     }
-    // The NN ops: all of them, on every backend.
+    // The NN ops: all of them or none. Only Metal may have none, on a GPU
+    // before Apple family 7 (such as a CI machine's virtual one); every M-series GPU has them.
+    const bool nn = device_supports(&b.ctx, OpKind::Gemm);
+    EXPECT_TRUE(nn || (GetParam() == Device::Metal && std::strncmp(b.ctx.caps.name, "Apple M", 7) != 0)) << b.ctx.caps.name;
     for (uint32_t k = static_cast<uint32_t>(OpKind::Gemm); k < kOpKindCount; ++k) {
-        EXPECT_TRUE(device_supports(&b.ctx, static_cast<OpKind>(k))) << k;
+        EXPECT_EQ(device_supports(&b.ctx, static_cast<OpKind>(k)), nn) << k;
     }
     // A backend without a kernel refuses at record time.
     Buf x = b.upload(std::vector<float>(16, 1.0f)), y = b.upload(std::vector<float>(16, 0.0f));
-    EXPECT_EQ(op_gelu(b.s, buf_f32(&x), buf_f32(&y), 16), DevStatus::Ok);
+    EXPECT_EQ(op_gelu(b.s, buf_f32(&x), buf_f32(&y), 16), nn ? DevStatus::Ok : DevStatus::Unsupported);
     b.ctx.ops.op[static_cast<uint32_t>(OpKind::Gelu)] = nullptr;
     EXPECT_FALSE(device_supports(&b.ctx, OpKind::Gelu));
     EXPECT_EQ(op_gelu(b.s, buf_f32(&x), buf_f32(&y), 16), DevStatus::Unsupported);
@@ -1116,6 +1119,47 @@ TEST_P(ComputeNnOps, CopyAndPermute) {
                         ASSERT_EQ(got[at++], y[((j[0] * 17ull + j[1]) * 50 + j[2]) * 61 + j[3]]);
                     }
     } while (std::next_permutation(order, order + 4));
+}
+
+// F16 arguments may start at any element, so at an address that is no
+// multiple of four bytes.
+TEST_P(ComputeNnOps, HalfArgumentsAtOddOffsets) {
+    const auto odd = [](const NnRun& r, uint32_t i) { return buf_f16(&r.in[i], 2 * kPad + 1u); };
+    const auto shifted = [](Vec* v) {  // the values from element 1 on
+        v->insert(v->begin(), 0.5f);
+        const Vec packed = as_half(v);
+        v->erase(v->begin());
+        return packed;
+    };
+    for (bool trans : {false, true}) {
+        SCOPED_TRACE(trans);
+        GemmShape g;  // whole tiles and edges
+        g.m = 35, g.n = 70, g.k = 45, g.lda = 45, g.ldc = 70, g.trans_b = trans, g.ldb = trans ? 47 : 71;
+        Vec a = small(g.lda * g.m, 40), w = small(g.ldb * (trans ? g.n : g.k), 41);
+        const Vec a16 = shifted(&a), w16 = shifted(&w);
+        std::vector<double> want(uint64_t{g.m} * g.n);
+        for (uint32_t i = 0; i < g.m; ++i)
+            for (uint32_t j = 0; j < g.n; ++j)
+                for (uint32_t k = 0; k < g.k; ++k) want[uint64_t{i} * g.n + j] += double{a[i * g.lda + k]} * w[trans ? j * g.ldb + k : k * g.ldb + j];
+        expect_near(nn_out({a, w16}, want.size(), [&](NnRun& r) {
+            return op_gemm(r.b.s, g, r.arg(0), odd(r, 1), BufArg{}, r.dst(), r.tmp(gemm_scratch(&r.b.ctx, g)));
+        }), want, 2e-5);
+        expect_near(nn_out({a16, w16}, want.size(), [&](NnRun& r) {
+            return op_gemm(r.b.s, g, odd(r, 0), odd(r, 1), BufArg{}, r.dst(), r.tmp(gemm_scratch(&r.b.ctx, g)));
+        }), want, 2e-5);
+    }
+    Conv2dShape c;
+    c.cin = 5, c.cout = 7, c.w = 90, c.kw = 3, c.pw = 1;
+    const Vec x = small(uint64_t{c.cin} * c.w, 42), none(c.cout, 0.0f);
+    Vec w = small(uint64_t{c.cin} * c.cout * c.kw, 43);
+    const Vec w16 = shifted(&w);
+    expect_near(nn_out({x, w16}, uint64_t{c.cout} * c.w, [&](NnRun& r) {
+        return op_conv2d(r.b.s, c, r.arg(0), odd(r, 1), BufArg{}, r.dst(), r.tmp(conv2d_scratch(&r.b.ctx, c)));
+    }), naive_conv(c, x, w, none, 1, c.w), 2e-5);
+    CopyShape s;
+    s.rows = 1, s.cols = s.lds = s.ldd = w.size();
+    const Vec wide = nn_out({w16}, w.size(), [&](NnRun& r) { return op_copy(r.b.s, s, odd(r, 0), r.dst()); });
+    EXPECT_EQ(std::memcmp(wide.data(), w.data(), w.size() * 4), 0);
 }
 
 // Shapes around the GPU tiles (32 x 32, 8-wide blocks, 64 attention columns)

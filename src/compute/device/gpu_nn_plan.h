@@ -68,6 +68,10 @@ inline constexpr uint32_t kGpuHalfA = 1u << 5;       // argument 0 is F16
 inline constexpr uint32_t kGpuHalfB = 1u << 6;       // argument 1 is F16
 inline constexpr uint32_t kGpuWeight = 1u << 7;      // norms: argument 1 is given
 inline constexpr uint32_t kGpuTransposed = 1u << 8;  // conv
+// The F16 argument 0 / 1 starts in the second half of a word. Metal binds at
+// whole words and adds this; Vulkan has an offset per argument instead.
+inline constexpr uint32_t kGpuOddA = 1u << 9;
+inline constexpr uint32_t kGpuOddB = 1u << 10;
 
 struct GpuGemmParams {
     uint32_t tiles, flags, m, n, k, batch;

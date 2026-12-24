@@ -52,7 +52,9 @@ DevStatus encode_dispatch(void* user, const GpuDispatch& d) noexcept {
     return DevStatus::Ok;
 }
 
-// Binds each argument at its first element. An argument that was not given,
+// Binds each argument at its first element, an F16 one at the word that holds
+// it (the kernels declare float pointers, so Metal wants multiples of 4; the
+// plan's kGpuOdd flags carry the rest). An argument that was not given,
 // and the GroupNorm passes' working buffer, bind the stats buffer.
 DevStatus metal_encode_nn(DeviceCtx* ctx, void* encoder, const OpRecord* op) noexcept {
     assert(encoder != nullptr && op != nullptr);
@@ -63,7 +65,7 @@ DevStatus metal_encode_nn(DeviceCtx* ctx, void* encoder, const OpRecord* op) noe
         const bool given = i < op->nbufs && op->bufs[i].buf != nullptr;
         const uint64_t esize = given && op->bufs[i].dtype == DType::F16 ? 2u : 4u;
         [e.enc setBuffer:given ? (__bridge id<MTLBuffer>)op->bufs[i].buf->handle : stats
-                  offset:given ? static_cast<NSUInteger>(op->bufs[i].offset * esize) : 0
+                  offset:given ? static_cast<NSUInteger>(op->bufs[i].offset * esize / 4u * 4u) : 0
                  atIndex:i];
     }
     return gpu_nn_plan(*op, &encode_dispatch, &e);

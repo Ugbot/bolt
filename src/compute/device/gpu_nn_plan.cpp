@@ -39,8 +39,12 @@ DevStatus emit(const Emit& e, GpuNnKernel kernel, const Params& p, uint64_t item
     return e.fn(e.user, d);
 }
 
-uint32_t half_flag(const OpRecord& op, uint32_t arg, uint32_t flag) noexcept {
-    return op.bufs[arg].dtype == DType::F16 ? flag : 0u;
+// The flags of argument 0 or 1 when it is F16.
+uint32_t half_flags(const OpRecord& op, uint32_t arg) noexcept {
+    assert(arg <= 1u);
+    const BufArg& a = op.bufs[arg];
+    if (a.dtype != DType::F16) return 0u;
+    return (arg == 0u ? kGpuHalfA : kGpuHalfB) | ((a.offset & 1u) == 0u ? 0u : (arg == 0u ? kGpuOddA : kGpuOddB));
 }
 
 DevStatus plan_gemm(const OpRecord& op, const Emit& e) noexcept {
@@ -48,7 +52,7 @@ DevStatus plan_gemm(const OpRecord& op, const Emit& e) noexcept {
     GpuGemmParams p{};
     p.flags = (s.trans_a ? kGpuTransA : 0u) | (s.trans_b ? kGpuTransB : 0u) | (s.accumulate ? kGpuAccumulate : 0u) |
               (s.bias != GemmBias::None ? kGpuBias : 0u) | (s.bias == GemmBias::PerRow ? kGpuBiasPerRow : 0u) |
-              half_flag(op, 0, kGpuHalfA) | half_flag(op, 1, kGpuHalfB);
+              half_flags(op, 0) | half_flags(op, 1);
     p.m = s.m, p.n = s.n, p.k = s.k, p.batch = s.batch;
     p.lda = u32(s.lda), p.ldb = u32(s.ldb), p.ldc = u32(s.ldc);
     p.stride_a = u32(s.stride_a), p.stride_b = u32(s.stride_b), p.stride_c = u32(s.stride_c), p.stride_bias = u32(s.stride_bias);
@@ -70,7 +74,7 @@ DevStatus plan_conv(const OpRecord& op, const Emit& e) noexcept {
     const bool ok = transposed ? conv_transpose2d_out(s, &p.ho, &p.wo) : conv2d_out(s, &p.ho, &p.wo);
     assert(ok);
     if (!ok) return DevStatus::InvalidArg;
-    p.flags = (transposed ? kGpuTransposed : 0u) | (op.bufs[2].buf != nullptr ? kGpuBias : 0u) | half_flag(op, 1, kGpuHalfB);
+    p.flags = (transposed ? kGpuTransposed : 0u) | (op.bufs[2].buf != nullptr ? kGpuBias : 0u) | half_flags(op, 1);
     p.gi = s.cin / s.groups, p.go = s.cout / s.groups, p.groups = s.groups, p.batch = s.batch;
     p.h = s.h, p.w = s.w, p.kh = s.kh, p.kw = s.kw, p.sh = s.sh, p.sw = s.sw;
     p.ph = s.ph, p.pw = s.pw, p.dh = s.dh, p.dw = s.dw;
@@ -156,7 +160,7 @@ DevStatus plan_attention(const OpRecord& op, const Emit& e) noexcept {
 DevStatus plan_copy(const OpRecord& op, const Emit& e) noexcept {
     const CopyShape s = nn_shape<CopyShape>(op);
     const uint64_t n = s.rows * s.cols;  // op.n counts the gaps between rows too
-    const GpuCopyParams p{u32(n), half_flag(op, 0, kGpuHalfA), u32(s.cols), u32(s.lds), u32(s.ldd)};
+    const GpuCopyParams p{u32(n), half_flags(op, 0), u32(s.cols), u32(s.lds), u32(s.ldd)};
     return emit(e, GpuNnKernel::Copy, p, n, kDeviceGroupThreads);
 }
 
