@@ -48,11 +48,10 @@ inline constexpr uint32_t kGpuAttnCols = 64u;    // attention: 32 queries x 64 o
 inline constexpr uint32_t kGpuPackAlign = 8u;    // packed conv weights: rows and columns to whole 8s
 
 // GroupNorm chunks: at least kGpuNormChunk elements, at most kGpuNormMaxChunks
-// per unit. The context owns the buffer between the passes: kGpuNormParts
+// (device_limits.h) per unit. The context owns the buffer between the passes: kGpuNormParts
 // chunk sums (4 floats each), then kGpuNormUnits results (2 floats each). An
 // op with more runs in several rounds.
 inline constexpr uint32_t kGpuNormChunk = 2048u;
-inline constexpr uint32_t kGpuNormMaxChunks = 1024u;
 inline constexpr uint32_t kGpuNormParts = 1u << 17;
 inline constexpr uint32_t kGpuNormUnits = 1u << 16;
 inline constexpr uint64_t kGpuNormStatsFloats = 4ull * kGpuNormParts + 2ull * kGpuNormUnits;

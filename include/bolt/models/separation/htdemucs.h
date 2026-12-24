@@ -25,18 +25,16 @@
 
 #include "bolt/compute/device.h"
 #include "bolt/models/separation/htdemucs_config.h"
+#include "bolt/models/separation/htdemucs_limits.h"
 
 namespace bolt {
 namespace models {
-
-// Chunks in flight at once.
-inline constexpr uint32_t kHtdemucsMaxLanes = 2u;
 
 struct HtdemucsLoadOptions {
     bool allow_research_weights = false;
     bool verify_weights = false;  // check every tensor's CRC (reads the whole file)
     // 0: two on a GPU, so that the host's STFTs overlap its work, one on the
-    // CPU. Each lane has its own activations in the arena.
+    // CPU. At most kHtdemucsMaxLanes; each has its own activations in the arena.
     uint32_t lanes = 0;
 };
 
