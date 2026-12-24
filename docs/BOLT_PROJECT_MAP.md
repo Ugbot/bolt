@@ -541,5 +541,9 @@ metadata IO23/interop4 pass in the shared Clang build. See
 `tools/bolt_weights_convert`. [Format and limits](research/2026-12-23-boltw-weights.md).
 
 `compute/nn_ops.h` adds the neural-net ops to `bolt::compute` streams on the CPU, Metal and
-Vulkan. [Device layer](research/2026-12-21-compute-device-layer.md), [GPU kernels](research/2026-12-24-nn-ops-gpu.md). `models/separation/` (`bolt::models`) runs HTDemucs on
-them. [Graph, checks and open items](research/2026-12-23-htdemucs-forward.md).
+Vulkan. [Device layer](research/2026-12-21-compute-device-layer.md), [GPU kernels](research/2026-12-24-nn-ops-gpu.md).
+`models/separation/` (`bolt::models`) runs HTDemucs on them; `separate_lanes` runs several chunks at once.
+[Graph and checks](research/2026-12-23-htdemucs-forward.md).
+`nn/gemm_kernel.h` picks the GEMM micro-kernel at run time (`gemm_ukernel_sme2.h` on Apple SME2), `nn/gemm_pack.h` packs
+and `nn/conv_blocked.h` convolves without an im2col matrix. `tools/htdemucs_oracle` builds the independent reference for
+`tests/test_htdemucs_oracle.cpp`. [Parity and CPU speed](research/2026-12-24-htdemucs-oracle-and-cpu-speed.md).

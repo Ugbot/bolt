@@ -2,12 +2,11 @@
 // kernels behind the op table. Records arrive validated (nn_ops.cpp).
 //
 // Threads: gemm, conv, norms, softmax and attention fan out through
-// NnParallel (work striped over a slot count, one owner per output element);
+// NnParallel (one task owns each output element, whichever thread runs it);
 // the rest split into blocks on the Scheduler. Either way the split never
 // changes a result, and small ops or a single worker run inline.
 
 #include <cassert>
-#include <cmath>
 #include <cstring>
 
 #include "bolt/bolt_scheduler.h"
@@ -16,6 +15,7 @@
 #include "bolt/nn/activation.h"
 #include "bolt/nn/attention.h"
 #include "bolt/nn/conv.h"
+#include "bolt/nn/conv_blocked.h"
 #include "bolt/nn/gemm.h"
 #include "bolt/nn/nn_half.h"
 #include "bolt/nn/nn_parallel_scheduler.h"
@@ -93,75 +93,6 @@ nn::ConvShape conv_shape_of(const Conv2dShape& s) noexcept {
     return nn::ConvShape{s.cin, s.cout, s.h, s.w, s.kh, s.kw, s.sh, s.sw, s.ph, s.pw, s.dh, s.dw, s.oph, s.opw, s.groups};
 }
 
-// Forward conv over tiles of kDeviceCpuConvTile output positions: weights
-// packed once, then per tile im2col + GEMM. nn::conv2d is the same with one
-// tile for the whole image, whose columns (kernel taps x image) reach
-// hundreds of MB on a spectrogram.
-struct ConvTile {
-    const nn::ConvShape* s;
-    const float* x;
-    float* cols;  // [cin * kh * kw][n]
-    uint32_t wo, begin, n;
-};
-
-uint32_t conv_tile_positions(const nn::ConvShape& s) noexcept {
-    const uint32_t n = nn::conv_out_h(s) * nn::conv_out_w(s);
-    return n < kDeviceCpuConvTile ? n : kDeviceCpuConvTile;
-}
-
-uint64_t conv_tile_floats(const nn::ConvShape& s) noexcept {
-    const uint32_t n = conv_tile_positions(s), kk = (s.cin / s.groups) * s.kh * s.kw;
-    const uint64_t cols = nn::conv_detail::is_pointwise(s) ? 0u : uint64_t{s.groups} * kk * n;
-    return nn::conv_packed_weight_floats(s) + s.groups * nn::gemm_packed_b_floats(kk, n) + cols;
-}
-
-// One tap (row of cols) at output positions [begin, begin + n).
-void conv_tile_row(const ConvTile& t, uint32_t row) noexcept {
-    const nn::ConvShape& s = *t.s;
-    const uint32_t ci = row / (s.kh * s.kw), ki = row / s.kw % s.kh, kj = row % s.kw;
-    const float* xc = t.x + uint64_t{ci} * s.h * s.w;
-    float* out = t.cols + uint64_t{row} * t.n;
-    const int64_t left = int64_t{kj} * s.dw - s.pw;
-    for (uint32_t done = 0; done < t.n;) {
-        const uint32_t oh = (t.begin + done) / t.wo, ow = (t.begin + done) % t.wo;
-        const uint32_t run = t.wo - ow < t.n - done ? t.wo - ow : t.n - done;
-        const int64_t ih = int64_t{oh} * s.sh + int64_t{ki} * s.dh - s.ph;
-        const float* line = ih >= 0 && ih < int64_t{s.h} ? xc + ih * s.w : nullptr;
-        for (uint32_t i = 0; i < run; ++i) {
-            const int64_t iw = int64_t{ow + i} * s.sw + left;
-            out[done + i] = line != nullptr && iw >= 0 && iw < int64_t{s.w} ? line[iw] : 0.0f;
-        }
-        done += run;
-    }
-}
-
-void conv_tile_slot(void* ctx, uint32_t slot, uint32_t num_slots) noexcept {
-    const ConvTile& t = *static_cast<const ConvTile*>(ctx);
-    assert(slot < num_slots);
-    for (uint32_t r = slot; r < t.s->cin * t.s->kh * t.s->kw; r += num_slots) conv_tile_row(t, r);
-}
-
-bool conv_tiled(const nn::ConvShape& s, const float* x, nn::MatView w, const float* bias, float* y, float* ws,
-                uint64_t ws_floats, const nn::NnParallel* par) noexcept {
-    if (ws_floats < conv_tile_floats(s) || !nn::conv_prepack_weights(s, w, ws, par)) return false;
-    const uint32_t kk = (s.cin / s.groups) * s.kh * s.kw, tile = conv_tile_positions(s);
-    const uint64_t total = uint64_t{nn::conv_out_h(s)} * nn::conv_out_w(s);
-    const bool pointwise = nn::conv_detail::is_pointwise(s);
-    float* cols = ws + nn::conv_packed_weight_floats(s);
-    float* gemm_ws = cols + (pointwise ? 0u : uint64_t{s.groups} * kk * tile);
-    bool ok = true;
-    for (uint64_t p = 0; ok && p < total; p += tile) {
-        const uint32_t n = static_cast<uint32_t>(total - p < tile ? total - p : tile);
-        ConvTile t{&s, x, cols, nn::conv_out_w(s), static_cast<uint32_t>(p), n};
-        if (!pointwise) nn::nn_run(par, &conv_tile_slot, &t, nn::nn_slots_for(par, s.cin * s.kh * s.kw));
-        const float* b = pointwise ? x + p : cols;
-        nn::GemmArgs g = nn::conv_detail::forward_gemm(s, w, ws, b, pointwise ? total : n, y + p, bias);
-        g.n = n;  // forward_gemm set the whole image; ldc and stride_c stay
-        ok = nn::gemm(g, gemm_ws, ws_floats - static_cast<uint64_t>(gemm_ws - ws), par);
-    }
-    return ok;
-}
-
 DevStatus run_conv(DeviceCtx* ctx, void*, const OpRecord* op) noexcept {
     const Conv2dShape s = nn_shape<Conv2dShape>(*op);
     const nn::ConvShape c = conv_shape_of(s);
@@ -176,7 +107,7 @@ DevStatus run_conv(DeviceCtx* ctx, void*, const OpRecord* op) noexcept {
         float* y = f32(op, 3) + b * out;
         const nn::MatView w = view(op, 1, 0u, false);  // the kernel sets the stride
         ok = transposed ? nn::conv_transpose2d(c, x, w, nullptr, f32_or_null(op, 2), y, f32(op, 4), op->bufs[4].elems, &par)
-                        : conv_tiled(c, x, w, f32_or_null(op, 2), y, f32(op, 4), op->bufs[4].elems, &par);
+                        : nn::conv2d_blocked(c, x, w, f32_or_null(op, 2), y, f32(op, 4), op->bufs[4].elems, &par);
     }
     return done(ctx, ok);
 }
@@ -191,48 +122,17 @@ struct RowNormJob {
     const float* beta;
 };
 
-// Mean and variance as nn/norm.h (double, two passes, four fixed lanes per
-// channel row), over the cpg channel rows of one (item, group, row).
-void row_group_norm(const RowNormJob& j, uint64_t item, uint32_t g, uint32_t h) noexcept {
+// One (item, group, row): the cpg channel rows are `plane` apart.
+void row_norm_task(const void* job, uint64_t t, uint32_t) noexcept {
+    const RowNormJob& j = *static_cast<const RowNormJob*>(job);
     const uint32_t cpg = j.s.channels / j.s.groups;
-    const uint64_t len = j.s.length, plane = j.s.height * len;
-    const uint64_t off = (item * j.s.channels + uint64_t{g} * cpg) * plane + h * len;
-    const double n = static_cast<double>(cpg) * static_cast<double>(len);
-    const auto sum = [&](double mean, bool square) noexcept {
-        double s[4] = {0.0, 0.0, 0.0, 0.0};
-        for (uint32_t c = 0; c < cpg; ++c) {
-            const float* r = j.x + off + c * plane;
-            uint64_t i = 0;
-            for (; i + 4u <= len; i += 4u) {
-                for (uint32_t l = 0; l < 4u; ++l) {
-                    const double d = r[i + l] - mean;
-                    s[l] += square ? d * d : d;
-                }
-            }
-            for (; i < len; ++i) s[0] += square ? (r[i] - mean) * (r[i] - mean) : r[i] - mean;
-        }
-        return (s[0] + s[1]) + (s[2] + s[3]);
-    };
-    const double mean = sum(0.0, false) / n;
-    const float rstd = static_cast<float>(1.0 / std::sqrt(sum(mean, true) / n + j.s.eps));
-    const float m = static_cast<float>(mean);
-    for (uint32_t c = 0; c < cpg; ++c) {
-        const float ga = j.gamma != nullptr ? j.gamma[g * cpg + c] : 1.0f;
-        const float be = j.beta != nullptr ? j.beta[g * cpg + c] : 0.0f;
-        const float* r = j.x + off + c * plane;
-        float* o = j.y + off + c * plane;
-        for (uint64_t i = 0; i < len; ++i) o[i] = (r[i] - m) * rstd * ga + be;
-    }
-}
-
-void row_norm_slot(void* ctx, uint32_t slot, uint32_t num_slots) noexcept {
-    const RowNormJob& j = *static_cast<const RowNormJob*>(ctx);
-    assert(slot < num_slots);
-    const uint64_t per_item = uint64_t{j.s.groups} * j.s.height;
-    for (uint64_t t = slot; t < j.s.batch * per_item; t += num_slots) {
-        const uint64_t in = t % per_item;
-        row_group_norm(j, t / per_item, static_cast<uint32_t>(in / j.s.height), static_cast<uint32_t>(in % j.s.height));
-    }
+    const uint64_t len = j.s.length, plane = j.s.height * len, per_item = uint64_t{j.s.groups} * j.s.height;
+    const uint64_t g = t % per_item / j.s.height, h = t % per_item % j.s.height;
+    assert(t < j.s.batch * per_item);
+    const uint64_t off = (t / per_item * j.s.channels + g * cpg) * plane + h * len;
+    const nn::norm_detail::Rows r{j.x + off, j.y + off, plane, len, j.gamma != nullptr ? j.gamma + g * cpg : nullptr,
+                                  j.beta != nullptr ? j.beta + g * cpg : nullptr};
+    nn::norm_detail::norm_rows(r, cpg, j.s.eps);
 }
 
 DevStatus run_group_norm(DeviceCtx* ctx, void*, const OpRecord* op) noexcept {
@@ -244,7 +144,7 @@ DevStatus run_group_norm(DeviceCtx* ctx, void*, const OpRecord* op) noexcept {
         return DevStatus::Ok;
     }
     RowNormJob j{s, f32(op, 0), f32(op, 3), f32_or_null(op, 1), f32_or_null(op, 2)};
-    nn::nn_run(&par, &row_norm_slot, &j, nn::nn_slots_for(&par, uint64_t{s.batch} * s.groups * s.height));
+    nn::nn_for(&par, uint64_t{s.batch} * s.groups * s.height, &row_norm_task, &j);
     return DevStatus::Ok;
 }
 
@@ -320,6 +220,7 @@ template <float (*F)(float) noexcept>
 void map_range(const OpRecord* op, uint64_t begin, uint64_t end) noexcept {
     const float* x = f32(op, 0);
     float* y = f32(op, 1);
+    BOLT_LOOP_IN_PLACE
     for (uint64_t i = begin; i < end; ++i) y[i] = F(x[i]);
 }
 
@@ -327,6 +228,7 @@ void scale_range(const OpRecord* op, uint64_t begin, uint64_t end) noexcept {
     const float* x = f32(op, 0);
     float* y = f32(op, 1);
     const float a = op->f[0];
+    BOLT_LOOP_IN_PLACE
     for (uint64_t i = begin; i < end; ++i) y[i] = x[i] * a;
 }
 
@@ -353,14 +255,18 @@ void rows_range(const OpRecord* op, uint64_t begin, uint64_t end) noexcept {
         float* y = f32(op, 2) + r * cols;
         if (op->kind == OpKind::ScaleRows) {
             const float a = v[r];
+            BOLT_LOOP_IN_PLACE
             for (uint64_t c = 0; c < cols; ++c) y[c] = x[c] * a;
         } else if (op->kind == OpKind::AddRows) {
             const float a = v[r];
+            BOLT_LOOP_IN_PLACE
             for (uint64_t c = 0; c < cols; ++c) y[c] = x[c] + a;
         } else if (op->kind == OpKind::AddCols) {
+            BOLT_LOOP_IN_PLACE
             for (uint64_t c = 0; c < cols; ++c) y[c] = x[c] + v[c];
         } else {
             assert(op->kind == OpKind::ScaleCols);
+            BOLT_LOOP_IN_PLACE
             for (uint64_t c = 0; c < cols; ++c) y[c] = x[c] * v[c];
         }
     }
@@ -431,7 +337,10 @@ DevStatus run_permute(DeviceCtx* ctx, void*, const OpRecord* op) noexcept {
 uint64_t cpu_scratch_floats(const DeviceCtx* ctx, const OpRecord* op) noexcept {
     switch (op->kind) {
         case OpKind::Gemm: return nn::gemm_workspace_floats(gemm_args_of(op));
-        case OpKind::Conv2d: return conv_tile_floats(conv_shape_of(nn_shape<Conv2dShape>(*op)));
+        case OpKind::Conv2d: {
+            const nn::NnParallel par = nn::nn_parallel_from_scheduler(ctx->scheduler);
+            return nn::conv_blocked_workspace_floats(conv_shape_of(nn_shape<Conv2dShape>(*op)), nn::nn_max_slots(&par));
+        }
         case OpKind::ConvTranspose2d:
             return nn::conv_transpose_workspace_floats(conv_shape_of(nn_shape<Conv2dShape>(*op)), false);
         case OpKind::Attention: {

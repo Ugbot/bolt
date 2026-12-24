@@ -139,11 +139,8 @@ inline void im2col_row(const Im2colJob* j, uint32_t row) noexcept {
     assert(ci < s.cin);
 }
 
-inline void im2col_slot(void* ctx, uint32_t slot, uint32_t num_slots) noexcept {
-    const Im2colJob* j = static_cast<const Im2colJob*>(ctx);
-    assert(j != nullptr && slot < num_slots);
-    const uint32_t rows = j->s->cin * j->s->kh * j->s->kw;
-    for (uint32_t r = slot; r < rows; r += num_slots) im2col_row(j, r);
+inline void im2col_task(const void* job, uint64_t row, uint32_t) noexcept {
+    im2col_row(static_cast<const Im2colJob*>(job), static_cast<uint32_t>(row));
 }
 
 }  // namespace conv_detail
@@ -197,7 +194,7 @@ inline bool conv2d(const ConvShape& s, const float* x, MatView w, const float* p
     if (!conv_detail::is_pointwise(s)) {
         conv_detail::Im2colJob j{&s, x, workspace, ho, wo};
         const uint32_t rows = s.cin * s.kh * s.kw;
-        nn_run(par, &conv_detail::im2col_slot, &j, nn_slots_for(par, rows));
+        nn_for(par, rows, &conv_detail::im2col_task, &j);
         b_src = workspace;
         ws += static_cast<uint64_t>(rows) * n;
     }
@@ -226,34 +223,40 @@ struct Col2imJob {
     uint32_t ho, wo;
 };
 
-// Output channel co: bias, then every tap's contribution in (ki, kj, ih, iw)
-// order.
-inline void col2im_channel(const Col2imJob* j, uint32_t co) noexcept {
+// dst[first + i * step] += src[i] for every i < n that lands in [0, extent).
+inline void scatter_add(const float* BOLT_RESTRICT src, uint32_t n, int64_t first, int64_t step, int64_t extent,
+                        float* BOLT_RESTRICT dst) noexcept {
+    assert(src != nullptr && dst != nullptr && step >= 1);
+    const int64_t lo = first < 0 ? (step - 1 - first) / step : 0;
+    int64_t hi = first < extent ? (extent - 1 - first) / step + 1 : 0;
+    if (hi > static_cast<int64_t>(n)) hi = n;
+    if (step == 1) {
+        for (int64_t i = lo; i < hi; ++i) dst[first + i] += src[i];
+    } else {
+        for (int64_t i = lo; i < hi; ++i) dst[first + i * step] += src[i];
+    }
+}
+
+// Output channel co: bias, then every tap's contribution in (ih, ki, kj, iw)
+// order: an output row gets its taps from ascending input rows.
+inline void col2im_task(const void* job, uint64_t co, uint32_t) noexcept {
+    const Col2imJob* j = static_cast<const Col2imJob*>(job);
     const ConvShape& s = *j->s;
+    assert(co < s.cout);
     const uint64_t plane = static_cast<uint64_t>(j->ho) * j->wo, in_plane = static_cast<uint64_t>(s.h) * s.w;
     float* yc = j->y + co * plane;
     const float b = j->bias != nullptr ? j->bias[co] : 0.0f;
     for (uint64_t i = 0; i < plane; ++i) yc[i] = b;
-    for (uint32_t ki = 0; ki < s.kh; ++ki) {
-        for (uint32_t kj = 0; kj < s.kw; ++kj) {
-            const float* src = j->cols + ((static_cast<uint64_t>(co) * s.kh + ki) * s.kw + kj) * in_plane;
-            for (uint32_t ih = 0; ih < s.h; ++ih) {
-                const int64_t oh = static_cast<int64_t>(ih) * s.sh + static_cast<int64_t>(ki) * s.dh - s.ph;
-                if (oh < 0 || oh >= static_cast<int64_t>(j->ho)) continue;
-                for (uint32_t iw = 0; iw < s.w; ++iw) {
-                    const int64_t ow = static_cast<int64_t>(iw) * s.sw + static_cast<int64_t>(kj) * s.dw - s.pw;
-                    if (ow >= 0 && ow < static_cast<int64_t>(j->wo)) yc[oh * j->wo + ow] += src[ih * s.w + iw];
-                }
+    for (uint32_t ih = 0; ih < s.h; ++ih) {
+        for (uint32_t ki = 0; ki < s.kh; ++ki) {
+            const int64_t oh = static_cast<int64_t>(ih) * s.sh + static_cast<int64_t>(ki) * s.dh - s.ph;
+            if (oh < 0 || oh >= static_cast<int64_t>(j->ho)) continue;
+            for (uint32_t kj = 0; kj < s.kw; ++kj) {
+                const float* src = j->cols + ((co * s.kh + ki) * s.kw + kj) * in_plane + static_cast<uint64_t>(ih) * s.w;
+                scatter_add(src, s.w, static_cast<int64_t>(kj) * s.dw - s.pw, s.sw, j->wo, yc + oh * j->wo);
             }
         }
     }
-    assert(co < s.cout);
-}
-
-inline void col2im_slot(void* ctx, uint32_t slot, uint32_t num_slots) noexcept {
-    const Col2imJob* j = static_cast<const Col2imJob*>(ctx);
-    assert(j != nullptr && slot < num_slots);
-    for (uint32_t co = slot; co < j->s->cout; co += num_slots) col2im_channel(j, co);
 }
 
 }  // namespace conv_detail
@@ -311,7 +314,7 @@ inline bool conv_transpose2d(const ConvShape& s, const float* x, MatView w, cons
     const uint64_t cols = static_cast<uint64_t>(s.groups) * m * n;
     if (!gemm(g, workspace + cols, workspace_floats - cols, par)) return false;
     conv_detail::Col2imJob j{&s, workspace, bias, y, ho, wo};
-    nn_run(par, &conv_detail::col2im_slot, &j, nn_slots_for(par, s.cout));
+    nn_for(par, s.cout, &conv_detail::col2im_task, &j);
     return true;
 }
 

@@ -920,7 +920,7 @@ TEST_P(ComputeNnOps, Conv2d) {
     one_d.cin = 6, one_d.cout = 4, one_d.w = 400, one_d.kw = 3, one_d.pw = 2, one_d.dw = 2, one_d.groups = 2;
     Conv2dShape point = plain;
     point.kh = point.kw = 1, point.ph = point.pw = 0;
-    // Images of more than one tile (kDeviceCpuConvTile positions).
+    // Images of many blocks (nn::kGemmNc positions).
     Conv2dShape tiled = one_d;
     tiled.h = 97, tiled.w = 301, tiled.kh = 3, tiled.ph = 1, tiled.sw = 2, tiled.cin = tiled.cout = 4;
     Conv2dShape tiled_point = point;

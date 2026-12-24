@@ -8,9 +8,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <vector>
 
 namespace {
@@ -118,6 +120,33 @@ TEST(NnGemm, ScalarPathMatchesDoubleReference) {
         EXPECT_LT(max_scaled_err(cs, p.a, p.lda, p.b, p.ldb, p.c.data(), p.ldc), 1e-5);
     }
 }
+
+// SME2 where the machine has it, against NEON: the same bits, so a render
+// does not depend on which one ran.
+#if BOLT_NN_HAS_SME2
+TEST(NnGemm, Sme2IsBitIdenticalToNeon) {
+    if (!gemm_sme2_available()) GTEST_SKIP() << "no SME2 on this machine";
+    uint64_t seed = 200;
+    std::vector<Case> cases(std::begin(kCases), std::end(kCases));
+    for (uint32_t m : {1u, 15u, 16u, 17u, 31u, 32u, 33u, 48u, 49u}) {
+        for (uint32_t n : {1u, 16u, 31u, 33u, 48u, 49u, 64u, 95u}) cases.push_back(Case{m, n, 260, false, false});
+    }
+    for (const Case& cs : cases) {
+        for (bool accumulate : {false, true}) {
+            Problem p = make_problem(cs, seed++);
+            p.a[p.a.size() / 2] = 1e-42f;  // a subnormal
+            GemmArgs g = p.args();
+            g.accumulate = accumulate;
+            run<IsaNeon>(g, nullptr);
+            const std::vector<float> want = p.c;
+            std::fill(p.c.begin(), p.c.end(), -99.0f);
+            run<IsaSme2>(g, nullptr);
+            ASSERT_EQ(std::memcmp(p.c.data(), want.data(), want.size() * sizeof(float)), 0)
+                << cs.m << "x" << cs.n << "x" << cs.k << (accumulate ? " accumulate" : "");
+        }
+    }
+}
+#endif
 
 TEST(NnGemm, GemmRefMatchesDoubleReference) {
     Problem p = make_problem(Case{37, 41, 333, true, false}, 5);

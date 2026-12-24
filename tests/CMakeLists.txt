@@ -503,6 +503,13 @@ foreach(_nn_test IN ITEMS test_nn_gemm test_nn_conv test_nn_norm test_nn_activat
     add_test(NAME ${_nn_test} COMMAND ${_nn_test})
 endforeach()
 
+# The kernels every machine has: on one with SME2 the tests above run that.
+add_executable(test_nn_no_sme2 test_nn_gemm.cpp test_nn_conv.cpp test_nn_attention.cpp)
+target_compile_definitions(test_nn_no_sme2 PRIVATE BOLT_NN_HAS_SME2=0)
+target_link_libraries(test_nn_no_sme2 PRIVATE bolt::nn GTest::gtest GTest::gtest_main)
+bolt_apply_hardening(test_nn_no_sme2)
+add_test(NAME test_nn_no_sme2 COMMAND test_nn_no_sme2)
+
 # NaN through exp_f32 / tanh / sigmoid / softmax. A float -> int cast of NaN
 # is UB; where the compiler can trap on it without a sanitiser runtime, this
 # target is built with that check so a regression aborts in every build type.
@@ -1428,6 +1435,29 @@ if(TARGET bolt_models)
     bolt_apply_hardening(test_htdemucs)
     add_test(NAME test_htdemucs COMMAND test_htdemucs)
     set_tests_properties(test_htdemucs PROPERTIES TIMEOUT 300)
+    # Parity with demucs.cpp on fixtures kept outside the repository
+    # (tools/htdemucs_oracle). Always built; run only where research
+    # weights are allowed, as test_htdemucs_weights: anywhere else it could only
+    # skip. There it skips, with the reason, without the weights or fixtures.
+    set(BOLT_RESEARCH_FIXTURES_DIR "" CACHE PATH "Directory holding stems/ for the HTDemucs oracle tests")
+    if(TARGET bolt_crypto)
+        add_executable(test_htdemucs_oracle test_htdemucs_oracle.cpp)
+        target_link_libraries(test_htdemucs_oracle PRIVATE bolt::models bolt::crypto GTest::gtest GTest::gtest_main)
+        target_compile_definitions(test_htdemucs_oracle PRIVATE
+            BOLT_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
+            BOLT_TEST_RESEARCH_FIXTURES_DIR="${BOLT_RESEARCH_FIXTURES_DIR}"
+            $<$<BOOL:${BOLT_ALLOW_RESEARCH_WEIGHTS}>:BOLT_ALLOW_RESEARCH_WEIGHTS=1>
+            $<$<BOOL:${BOLT_HTDEMUCS_TH}>:BOLT_TEST_HTDEMUCS_BOLTW="${CMAKE_CURRENT_BINARY_DIR}/htdemucs.boltw">)
+        bolt_apply_hardening(test_htdemucs_oracle)
+        if(BOLT_ALLOW_RESEARCH_WEIGHTS)
+            add_test(NAME test_htdemucs_oracle COMMAND test_htdemucs_oracle)
+            set_tests_properties(test_htdemucs_oracle PROPERTIES LABELS research_weights TIMEOUT 1200
+                                 SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]")
+            if(BOLT_HTDEMUCS_TH AND TARGET bolt_weights_convert)
+                set_tests_properties(test_htdemucs_oracle PROPERTIES FIXTURES_REQUIRED htdemucs_boltw)
+            endif()
+        endif()
+    endif()
     if(BOLT_ALLOW_RESEARCH_WEIGHTS AND BOLT_HTDEMUCS_TH AND TARGET bolt_weights_convert)
         add_executable(test_htdemucs_weights test_htdemucs_weights.cpp)
         target_link_libraries(test_htdemucs_weights PRIVATE bolt::models)

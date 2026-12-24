@@ -69,6 +69,14 @@ target_link_libraries(bench_nn_gemm PRIVATE bolt::nn)
 bolt_apply_hardening(bench_nn_gemm)
 bolt_apply_bench_tuning(bench_nn_gemm)
 
+# MAXX-107: HTDemucs end to end; needs the .boltw weights on its command line.
+if(TARGET bolt_models)
+    add_executable(bench_htdemucs bench_htdemucs.cpp)
+    target_link_libraries(bench_htdemucs PRIVATE bolt::models)
+    bolt_apply_hardening(bench_htdemucs)
+    bolt_apply_bench_tuning(bench_htdemucs)
+endif()
+
 add_executable(stretch_render stretch_render.cpp)
 target_link_libraries(stretch_render PRIVATE bolt::kernels)
 bolt_apply_hardening(stretch_render)

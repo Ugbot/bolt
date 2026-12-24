@@ -104,6 +104,17 @@
     #define BOLT_UNLIKELY(x)  (__builtin_expect(!!(x), 0))
 #endif
 
+// Before a loop whose element i reads and writes only element i of each array:
+// vectorise it although an output may be an input (in-place use). Without it
+// the compiler tests for overlap at run time and takes the scalar loop.
+#if BOLT_COMPILER_MSVC
+    #define BOLT_LOOP_IN_PLACE __pragma(loop(ivdep))
+#elif BOLT_COMPILER_CLANG
+    #define BOLT_LOOP_IN_PLACE _Pragma("clang loop vectorize(assume_safety)")
+#else
+    #define BOLT_LOOP_IN_PLACE _Pragma("GCC ivdep")
+#endif
+
 // ---------------------------------------------------------------------------
 // CPU pause / prefetch
 // ---------------------------------------------------------------------------

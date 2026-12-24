@@ -2732,6 +2732,16 @@ stream to size the arena. Alternatives: a serialised graph (ONNX-like) and inter
 maintain for one model); a fixed offset table (has to be kept in step with the graph by hand). What would flip it: a
 third or fourth model that shares little with this one.
 
+## 2026-12-24 / HTDemucs on the CPU: whole chunks side by side, one model per lane (MAXX-107)
+
+`src/models/separation/separate.cpp` (`separate_lanes`), `include/bolt/nn/gemm_kernel.h`. Chosen: each lane runs whole
+chunks on one thread with a model of its own, and chunks are added in track order. Alternatives: only splitting each op
+over the threads (`separate`, still there: 289 MiB per lane less memory, but threads meet in every op and a loaded
+machine stalls each meeting); lanes sharing one model (its arena is the working memory of a chunk).
+
+The SME2 kernel is picked at run time and must give NEON's bits. A faster order of operations was not taken, because
+stems would then depend on the machine. What would flip the lanes: a GPU backend that meets the target on one stream.
+
 ## 2026-12-24 / Metal NN kernels: 16x32 SIMD-group tiles, not 32x32 and not matmul2d (MAXX-108)
 
 `src/compute/metal/nn_ops.metal`, `src/compute/device/gpu_nn_plan.cpp`. A 2688x2048x512 F32 gemm on an M5 Max, best of

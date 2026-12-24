@@ -9,6 +9,11 @@
 //   exp_f32   Cephes expf range reduction + degree-6 polynomial;
 //             max rel err ~2e-7 on [-87.3, 88.3]; 0 below, +inf above,
 //             NaN in gives NaN out (so do tanh, sigmoid and softmax).
+//   exp2_f32  2^x for x <= 0 (or a hair above), as softmax needs: to
+//             [-1/2, 1/2] and a degree-6 polynomial (Cephes exp2f); max rel
+//             err ~2e-7 down to 2^-126, which anything lower gives too.
+//             Above 1 gives 2: a fused x * s - max can round that far up
+//             when the scores pass 2^24. NaN gives NaN.
 //   erf_f32   rational minimax x*P(x^2)/Q(x^2) on [-4, 4] (the XLA/Eigen
 //             float erf); abs err < 1e-7 (|erf| = 1 to float beyond 4).
 //   tanh_f32  Cephes tanhf: odd polynomial for |x| < 0.625, else via exp.
@@ -53,6 +58,24 @@ BOLT_FORCE_INLINE float exp_f32(float x) noexcept {
     return x > hi ? INFINITY : (x >= lo ? y : (x < lo ? 0.0f : x));
 }
 
+BOLT_FORCE_INLINE float exp2_f32(float x) noexcept {
+    const float lo = x >= -126.0f ? x : -126.0f;  // NaN too; handed back below
+    const float xc = lo > 1.0f ? 1.0f : lo;
+    const float n = std::floor(xc + 0.5f);
+    const float r = xc - n;  // exact
+    float p = 1.535336188319500e-4f;
+    p = p * r + 1.339887440266574e-3f;
+    p = p * r + 9.618437357674640e-3f;
+    p = p * r + 5.550332471162809e-2f;
+    p = p * r + 2.402264791363012e-1f;
+    p = p * r + 6.931472028550421e-1f;
+    p = p * r + 1.0f;
+    const int32_t e = (static_cast<int32_t>(n) + 127) << 23;
+    float scale = 0.0f;
+    std::memcpy(&scale, &e, sizeof(scale));
+    return x == x ? p * scale : x;
+}
+
 BOLT_FORCE_INLINE float erf_f32(float x) noexcept {
     const float xc = x > 4.0f ? 4.0f : (x < -4.0f ? -4.0f : x);
     const float x2 = xc * xc;
@@ -91,21 +114,24 @@ BOLT_FORCE_INLINE float gelu_f32(float x) noexcept {
     return 0.5f * x * (1.0f + erf_f32(x * 0.70710678118654752f));
 }
 
-inline void gelu(const float* BOLT_RESTRICT in, float* BOLT_RESTRICT out, uint64_t n) noexcept {
+inline void gelu(const float* in, float* out, uint64_t n) noexcept {
     assert(in != nullptr || n == 0u);
     assert(out != nullptr || n == 0u);
+    BOLT_LOOP_IN_PLACE
     for (uint64_t i = 0; i < n; ++i) out[i] = gelu_f32(in[i]);
 }
 
-inline void sigmoid(const float* BOLT_RESTRICT in, float* BOLT_RESTRICT out, uint64_t n) noexcept {
+inline void sigmoid(const float* in, float* out, uint64_t n) noexcept {
     assert(in != nullptr || n == 0u);
     assert(out != nullptr || n == 0u);
+    BOLT_LOOP_IN_PLACE
     for (uint64_t i = 0; i < n; ++i) out[i] = sigmoid_f32(in[i]);
 }
 
-inline void tanh_act(const float* BOLT_RESTRICT in, float* BOLT_RESTRICT out, uint64_t n) noexcept {
+inline void tanh_act(const float* in, float* out, uint64_t n) noexcept {
     assert(in != nullptr || n == 0u);
     assert(out != nullptr || n == 0u);
+    BOLT_LOOP_IN_PLACE
     for (uint64_t i = 0; i < n; ++i) out[i] = tanh_f32(in[i]);
 }
 
@@ -114,6 +140,7 @@ inline void tanh_act(const float* BOLT_RESTRICT in, float* BOLT_RESTRICT out, ui
 inline void glu(const float* a, const float* b, float* out, uint64_t n) noexcept {
     assert(a != nullptr && b != nullptr);
     assert(out != nullptr || n == 0u);
+    BOLT_LOOP_IN_PLACE
     for (uint64_t i = 0; i < n; ++i) out[i] = a[i] * sigmoid_f32(b[i]);
 }
 
@@ -127,6 +154,7 @@ inline void scale_rows(const float* in, const float* scale, float* out, uint32_t
         const float s = scale[r];
         const float* ir = in + static_cast<uint64_t>(r) * cols;
         float* orow = out + static_cast<uint64_t>(r) * cols;
+        BOLT_LOOP_IN_PLACE
         for (uint32_t c = 0; c < cols; ++c) orow[c] = ir[c] * s;
     }
 }
@@ -139,6 +167,7 @@ inline void scale_cols(const float* in, const float* scale, float* out, uint32_t
     for (uint32_t r = 0; r < rows; ++r) {
         const float* ir = in + static_cast<uint64_t>(r) * cols;
         float* orow = out + static_cast<uint64_t>(r) * cols;
+        BOLT_LOOP_IN_PLACE
         for (uint32_t c = 0; c < cols; ++c) orow[c] = ir[c] * scale[c];
     }
 }
@@ -146,18 +175,21 @@ inline void scale_cols(const float* in, const float* scale, float* out, uint32_t
 inline void add(const float* a, const float* b, float* out, uint64_t n) noexcept {
     assert(a != nullptr && b != nullptr);
     assert(out != nullptr || n == 0u);
+    BOLT_LOOP_IN_PLACE
     for (uint64_t i = 0; i < n; ++i) out[i] = a[i] + b[i];
 }
 
 inline void mul(const float* a, const float* b, float* out, uint64_t n) noexcept {
     assert(a != nullptr && b != nullptr);
     assert(out != nullptr || n == 0u);
+    BOLT_LOOP_IN_PLACE
     for (uint64_t i = 0; i < n; ++i) out[i] = a[i] * b[i];
 }
 
 inline void scale(const float* in, float s, float* out, uint64_t n) noexcept {
     assert(in != nullptr || n == 0u);
     assert(out != nullptr || n == 0u);
+    BOLT_LOOP_IN_PLACE
     for (uint64_t i = 0; i < n; ++i) out[i] = in[i] * s;
 }
 

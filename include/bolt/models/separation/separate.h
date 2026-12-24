@@ -14,6 +14,9 @@
 #include "bolt/models/separation/htdemucs.h"
 
 namespace bolt {
+
+struct Scheduler;
+
 namespace models {
 
 struct SeparateOptions {
@@ -30,6 +33,16 @@ struct SeparateOptions {
 // overlapping neither each other nor the input.
 ModelStatus separate(Htdemucs* model, const float* const* mix, uint64_t frames, float* const* out,
                      const SeparateOptions& options, ModelError* err) noexcept;
+
+// The same bits, with `lanes` chunks in flight on `pool`: faster for a whole
+// track, above all on a busy machine, because threads meet once per chunk and
+// not in every op. Each lane needs a model of its own, loaded from one file
+// on a context of its own without a scheduler, so memory grows with the
+// lanes; the mapped weights are shared. `progress` runs on the pool's
+// threads, one call at a time and in track order. Do not call it from a task
+// of `pool`.
+ModelStatus separate_lanes(Htdemucs* const* models, uint32_t lanes, Scheduler* pool, const float* const* mix, uint64_t frames,
+                           float* const* out, const SeparateOptions& options, ModelError* err) noexcept;
 
 }  // namespace models
 }  // namespace bolt

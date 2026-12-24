@@ -45,7 +45,7 @@ inline void sched_run(void* impl, NnSlotFn fn, void* ctx, uint32_t num_slots) no
 }  // namespace parallel_detail
 
 // One slot per worker; the caller runs slot 0 while one worker idles, so no
-// slot ever waits for a core (striping assumes all slots run at once).
+// slot waits for a core on an idle machine.
 inline NnParallel nn_parallel_from_scheduler(::bolt::Scheduler* sched) noexcept {
     NnParallel p{};
     if (sched == nullptr || sched->thread_count() <= 1u) {

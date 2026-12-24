@@ -100,6 +100,8 @@ struct Htdemucs {
     uint64_t stft_work_each = 0;
     uint64_t shared = 0;       // floats before the first lane
     uint64_t activations = 0;  // where the graph's blocks begin in a lane
+    HtdemucsTapFn tap = nullptr;
+    void* tap_user = nullptr;
     // One STFT plan per host thread.
     Arena plan_memory;
     dsp::StftPlan* plans[kHtdemucsMaxStftSlots] = {};
@@ -652,6 +654,13 @@ void transformer(Graph* g, const Extent& e, const Extent& et, Block* x, Block* x
     *xt = from_tokens(g, m->time, et, b);
 }
 
+// Hands a finished layer to the caller's tap; needs the ops so far done.
+void tap(Graph* g, const char* fmt, uint32_t index, const Block& x, uint64_t n) noexcept {
+    if (g->m->tap == nullptr || g->s == nullptr || !g->ok || !flush(g)) return;
+    assert(n <= x.n);
+    g->m->tap(g->m->tap_user, name_of(fmt, index).s, host(g->m, x), n);
+}
+
 // The network between the normalised inputs and the raw outputs.
 // Leaves the last ops submitted, not waited for.
 bool run_graph(Graph* g) noexcept {
@@ -663,6 +672,8 @@ bool run_graph(Graph* g) noexcept {
     Block xt = lane->xt_in = take(g, et.n());
     Block skip[kHtdemucsMaxDepth], skip_t[kHtdemucsMaxDepth];
     uint32_t len_t[kHtdemucsMaxDepth] = {};
+    tap(g, "x", 0u, x, e.n());
+    tap(g, "tx", 0u, xt, et.n());
     for (uint32_t i = 0; i < c.depth; ++i) {
         const uint32_t ch = htdemucs_layer_channels(c, i);
         len_t[i] = et.len;
@@ -670,12 +681,18 @@ bool run_graph(Graph* g) noexcept {
         x = encode(g, m->freq.enc[i], ch, false, i == 0u, &e, x);
         if (i == 0u && recording(g)) did(g, op_add_rows(g->s, RowsShape{e.ch * e.bins, e.len}, at(g, x), at(g, m->emb), at(g, x)));
         skip[i] = x;
+        tap(g, "enc%u", i, x, e.n());
+        tap(g, "tenc%u", i, xt, et.n());
     }
     transformer(g, e, et, &x, &xt);
+    tap(g, "cross", 0u, x, e.n());
+    tap(g, "tcross", 0u, xt, et.n());
     for (uint32_t i = c.depth; i-- > 0u;) {
         const uint32_t up = i == 0u ? c.sources * c.audio_channels : htdemucs_layer_channels(c, i - 1u);
         x = decode(g, m->freq.dec[i], i == 0u ? 2u * up : up, false, i == 0u, m->frames, &e, x, skip[i]);
         xt = decode(g, m->time.dec[i], up, true, i == 0u, len_t[i], &et, xt, skip_t[i]);
+        tap(g, "dec%u", c.depth - 1u - i, x, e.n());
+        tap(g, "tdec%u", c.depth - 1u - i, xt, et.n());
     }
     lane->x_out = x;
     lane->xt_out = xt;
@@ -961,6 +978,12 @@ ModelStatus htdemucs_end(Htdemucs* m, uint32_t lane, ModelError* err) noexcept {
     }
     if (!stft_all(m, l, c.sources * c.audio_channels, true)) return fail(err, ModelStatus::DeviceError, "htdemucs: inverse STFT failed");
     return ModelStatus::Ok;
+}
+
+void htdemucs_set_tap(Htdemucs* m, HtdemucsTapFn fn, void* user) noexcept {
+    assert(m != nullptr);
+    m->tap = fn;
+    m->tap_user = user;
 }
 
 ModelStatus htdemucs_forward(Htdemucs* m, ModelError* err) noexcept {

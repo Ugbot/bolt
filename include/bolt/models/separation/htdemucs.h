@@ -64,5 +64,15 @@ ModelStatus htdemucs_forward(Htdemucs* model, ModelError* err) noexcept;
 ModelStatus htdemucs_begin(Htdemucs* model, uint32_t lane, ModelError* err) noexcept;
 ModelStatus htdemucs_end(Htdemucs* model, uint32_t lane, ModelError* err) noexcept;
 
+// Shows each layer's result to `fn` while the network runs, to compare it with
+// another implementation. Names, all [channels][bins][length]
+// (the time branch, prefix "t", has no bins): x, tx (normalised inputs),
+// enc<i>, tenc<i> (enc0 with the frequency embedding), cross, tcross (after
+// the channel downsamplers), dec<i>, tdec<i>. `data` is valid during the call
+// and must not be changed. The output bits do not depend on a tap; null
+// removes it.
+using HtdemucsTapFn = void (*)(void* user, const char* name, const float* data, uint64_t count) noexcept;
+void htdemucs_set_tap(Htdemucs* model, HtdemucsTapFn fn, void* user) noexcept;
+
 }  // namespace models
 }  // namespace bolt
