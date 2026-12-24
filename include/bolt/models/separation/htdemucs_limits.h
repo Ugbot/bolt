@@ -22,6 +22,9 @@ inline constexpr uint32_t kHtdemucsSourceNameBytes = 48;
 // plus a handful of temporaries.
 inline constexpr uint32_t kHtdemucsMaxBlocks = 64;
 
+// Kind B: chunks in flight at once; each lane has its own part of the arena.
+inline constexpr uint32_t kHtdemucsMaxLanes = 2;
+
 // Threads that run the host-side STFTs of one chunk.
 inline constexpr uint32_t kHtdemucsMaxStftSlots = kHtdemucsMaxSources * kHtdemucsMaxAudioChannels;
 
