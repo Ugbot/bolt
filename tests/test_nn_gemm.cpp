@@ -123,8 +123,8 @@ TEST(NnGemm, ScalarPathMatchesDoubleReference) {
 
 // SME2 where the machine has it, against NEON: the same bits, so a render
 // does not depend on which one ran.
-TEST(NnGemm, Sme2IsBitIdenticalToNeon) {
 #if BOLT_NN_HAS_SME2
+TEST(NnGemm, Sme2IsBitIdenticalToNeon) {
     if (!gemm_sme2_available()) GTEST_SKIP() << "no SME2 on this machine";
     uint64_t seed = 200;
     std::vector<Case> cases(std::begin(kCases), std::end(kCases));
@@ -145,10 +145,8 @@ TEST(NnGemm, Sme2IsBitIdenticalToNeon) {
                 << cs.m << "x" << cs.n << "x" << cs.k << (accumulate ? " accumulate" : "");
         }
     }
-#else
-    GTEST_SKIP() << "built without SME2";
-#endif
 }
+#endif
 
 TEST(NnGemm, GemmRefMatchesDoubleReference) {
     Problem p = make_problem(Case{37, 41, 333, true, false}, 5);
