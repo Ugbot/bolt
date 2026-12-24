@@ -1,0 +1,27 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// nn_norm_stats.comp — GroupNorm pass 2: chunks to mean and 1 / deviation (MAXX-109).
+
+#include "nn_common.glsl"
+#include "nn_lanes.glsl"
+#include "nn_norm_params.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer BufX { float x[]; };
+layout(std430, set = 0, binding = 4) buffer BufParts { float stats[]; };
+
+void main() {
+    const uint l = gl_LocalInvocationIndex;
+    for (uint t = gl_WorkGroupID.x; t < p.tiles; t += gl_NumWorkGroups.x) {
+        vec4 s = vec4(0.0);
+        for (uint c = l; c < p.chunks; c += kLanes) {
+            const uint at = (t * p.chunks + c) * 4u;
+            s = sums_add(s, vec4(stats[at], stats[at + 1u], stats[at + 2u], stats[at + 3u]));
+        }
+        s = add_lanes(s);
+        if (l == 0u) {
+            const vec2 st = finish_stats(s, p.total, x[norm_origin(p.unit0 + t)], p.eps);
+            stats[kNormParts * 4u + t * 2u] = st.x;
+            stats[kNormParts * 4u + t * 2u + 1u] = st.y;
+        }
+    }
+}

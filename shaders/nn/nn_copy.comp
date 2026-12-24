@@ -1,0 +1,22 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// nn_copy.comp — bolt::compute Copy: rows between strides, F16 widened (MAXX-109).
+
+#define NN_FLAT
+#include "nn_common.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer BufX { uint x[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint off[6];
+    uint n, flags, cols, lds, ldd;
+} p;
+
+void main() {
+    const uint grid = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint i = gl_GlobalInvocationID.x; i < p.n; i += grid) {
+        const uint r = i / p.cols, c = i % p.cols, from = p.off[0] + r * p.lds + c;
+        y[p.off[1] + r * p.ldd + c] = load_f32(x, from, (p.flags & kHalfA) != 0u);
+    }
+}

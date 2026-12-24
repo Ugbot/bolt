@@ -1,0 +1,27 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// nn_norm_apply.comp — GroupNorm pass 3 (MAXX-109).
+
+#define NN_FLAT
+#include "nn_common.glsl"
+#include "nn_norm_params.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer BufX { float x[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufWeight { float weight[]; };
+layout(std430, set = 0, binding = 2) readonly buffer BufBias { float bias[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer BufY { float y[]; };
+layout(std430, set = 0, binding = 4) readonly buffer BufParts { float stats[]; };
+
+void main() {
+    const uint cpg = p.channels / p.groups, plane = p.height * p.len;
+    const uint grid = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint t = gl_GlobalInvocationID.x; t < p.tiles; t += grid) {
+        const uint u = t / p.total, e = t % p.total, c = e / p.len, unit = p.unit0 + u;
+        const uint at = norm_origin(unit) + c * plane + e % p.len, ch = unit / p.height % p.groups * cpg + c;
+        const float mean = stats[kNormParts * 4u + u * 2u], rstd = stats[kNormParts * 4u + u * 2u + 1u];
+        const float ga = (p.flags & kWeight) != 0u ? weight[p.off[1] + ch] : 1.0;
+        const float be = (p.flags & kBias) != 0u ? bias[p.off[2] + ch] : 0.0;
+        precise float d = x[at] - mean;
+        y[at - p.off[0] + p.off[3]] = d * rstd * ga + be;
+    }
+}

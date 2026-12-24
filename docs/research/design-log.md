@@ -2751,3 +2751,12 @@ third or fourth model that shares little with this one.
 HTDemucs keeps two chunks in flight on a GPU (`HtdemucsLoadOptions::lanes`), each with its own activations in the one
 arena, because the host's STFTs otherwise leave the GPU idle. Alternatives: two models on two threads (a `DeviceCtx`
 serves one thread at a time); STFT kernels on the GPU (a new op kind, and more work than the overlap needs).
+
+## 2026-12-24 / Vulkan NN kernels: guaranteed limits only, tiles through shared memory (MAXX-109)
+
+`shaders/nn/`. Chosen: SPIR-V 1.0 with no extension, 128 invocations and at most 16 KiB of shared memory, one plan
+(`gpu_nn_plan`) for both GPU backends. Alternatives: `VK_KHR_cooperative_matrix` and subgroup arithmetic (optional, and
+subgroup sizes differ between drivers, which would tie the summation order to the driver); 16-bit storage for F16
+weights (optional; `unpackHalf2x16` does it); GLSL generated from the MSL (the two languages' matrix code has nothing
+in common). What would flip it: measurements on a native driver that show the tiles are too slow, which would add a
+cooperative-matrix variant beside them.

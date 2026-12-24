@@ -1,0 +1,25 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// nn_rows.comp — bolt::compute ScaleRows, ScaleCols, AddRows, AddCols (MAXX-109).
+
+#define NN_FLAT
+#include "nn_common.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer BufX { float x[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufV { float v[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint off[6];
+    uint n, op, cols;  // op: bolt::compute::OpKind
+} p;
+
+void main() {
+    const bool per_col = p.op == 16u || p.op == 22u;  // ScaleCols, AddCols
+    const bool scale = p.op == 15u || p.op == 16u;    // ScaleRows, ScaleCols
+    const uint grid = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint i = gl_GlobalInvocationID.x; i < p.n; i += grid) {
+        const float f = v[p.off[1] + (per_col ? i % p.cols : i / p.cols)], e = x[p.off[0] + i];
+        y[p.off[2] + i] = scale ? e * f : e + f;
+    }
+}

@@ -165,7 +165,7 @@ struct DeviceCaps {
 // One recorded op. OpKind values are append-only: new ops take the next
 // numbers and add a recorder (ops.h, nn_ops.h) plus a table entry per backend
 // that implements them. Fill..Mul exist on every backend; the NN ops
-// (nn_ops.h) on the CPU and Metal (Apple family 7 and later) so far.
+// (nn_ops.h) on the CPU, Vulkan, and Metal from Apple family 7 on.
 enum class OpKind : uint16_t {
     None = 0,
     Fill = 1,  // y[i] = value

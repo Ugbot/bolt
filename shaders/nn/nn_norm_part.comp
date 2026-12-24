@@ -1,0 +1,26 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// nn_norm_part.comp — GroupNorm pass 1: the sums of one chunk of one unit (MAXX-109).
+
+#include "nn_common.glsl"
+#include "nn_lanes.glsl"
+#include "nn_norm_params.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer BufX { float x[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer BufParts { float stats[]; };
+
+void main() {
+    const uint l = gl_LocalInvocationIndex, plane = p.height * p.len;
+    for (uint t = gl_WorkGroupID.x; t < p.tiles; t += gl_NumWorkGroups.x) {
+        const uint origin = norm_origin(p.unit0 + t / p.chunks), first = t % p.chunks * p.chunk;
+        const uint end = min(p.total, first + p.chunk);
+        const float x0 = x[origin];
+        vec4 s = vec4(0.0);
+        for (uint e = first + l; e < end; e += kLanes) {
+            precise float d = x[origin + e / p.len * plane + e % p.len] - x0;
+            s = sums_add_value(s, d);
+        }
+        s = add_lanes(s);
+        if (l < 4u) stats[t * 4u + l] = s[l];
+    }
+}

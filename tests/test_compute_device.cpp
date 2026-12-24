@@ -359,16 +359,19 @@ TEST_P(DeviceBackend, CapsAreFilled) {
     for (OpKind k : {OpKind::Fill, OpKind::Axpy, OpKind::Add, OpKind::Mul}) {
         EXPECT_TRUE(device_supports(&b.ctx, k)) << static_cast<uint32_t>(k);
     }
-    // The NN ops: all on the CPU and Metal, none on Vulkan until MAXX-109.
+    // The NN ops: all of them, on every backend.
     for (uint32_t k = static_cast<uint32_t>(OpKind::Gemm); k < kOpKindCount; ++k) {
-        EXPECT_EQ(device_supports(&b.ctx, static_cast<OpKind>(k)), GetParam() != Device::Vulkan) << k;
+        EXPECT_TRUE(device_supports(&b.ctx, static_cast<OpKind>(k))) << k;
     }
-    if (GetParam() == Device::Vulkan) {
-        Buf x = b.upload(std::vector<float>(16, 1.0f)), y = b.upload(std::vector<float>(16, 0.0f));
-        EXPECT_EQ(op_gelu(b.s, buf_f32(&x), buf_f32(&y), 16), DevStatus::Unsupported);
-        buf_free(&b.ctx, &x);
-        buf_free(&b.ctx, &y);
-    }
+    // A backend without a kernel refuses at record time.
+    Buf x = b.upload(std::vector<float>(16, 1.0f)), y = b.upload(std::vector<float>(16, 0.0f));
+    EXPECT_EQ(op_gelu(b.s, buf_f32(&x), buf_f32(&y), 16), DevStatus::Ok);
+    b.ctx.ops.op[static_cast<uint32_t>(OpKind::Gelu)] = nullptr;
+    EXPECT_FALSE(device_supports(&b.ctx, OpKind::Gelu));
+    EXPECT_EQ(op_gelu(b.s, buf_f32(&x), buf_f32(&y), 16), DevStatus::Unsupported);
+    EXPECT_EQ(stream_reset(b.s), DevStatus::Ok);
+    buf_free(&b.ctx, &x);
+    buf_free(&b.ctx, &y);
     EXPECT_FALSE(device_supports(&b.ctx, OpKind::None));
 }
 

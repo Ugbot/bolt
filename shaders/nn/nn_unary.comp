@@ -1,0 +1,55 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// nn_unary.comp — bolt::compute Gelu, Sigmoid, Tanh, Scale (MAXX-109).
+
+#define NN_FLAT
+#include "nn_common.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer BufX { float x[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint off[6];
+    uint n, op;  // op: bolt::compute::OpKind
+    float factor;
+} p;
+
+float erf_f32(float v) {
+    const float xc = clamp(v, -4.0, 4.0), x2 = xc * xc;
+    float a = -2.72614225801306e-10;
+    a = a * x2 + 2.77068142495902e-08;
+    a = a * x2 + -2.10102402082508e-06;
+    a = a * x2 + -5.69250639462346e-05;
+    a = a * x2 + -7.34990630326855e-04;
+    a = a * x2 + -2.95459980854025e-03;
+    a = a * x2 + -1.60960333262415e-02;
+    float q = -1.45660718464996e-05;
+    q = q * x2 + -2.13374055278905e-04;
+    q = q * x2 + -1.68282697438203e-03;
+    q = q * x2 + -7.37332916720468e-03;
+    q = q * x2 + -1.42647390514189e-02;
+    return clamp(xc * a / q, -1.0, 1.0);
+}
+
+float tanh_f32(float v) {
+    const float ax = abs(v), z = v * v;
+    float a = -5.70498872745e-3;
+    a = a * z + 2.06390887954e-2;
+    a = a * z + -5.37397155531e-2;
+    a = a * z + 1.33314422036e-1;
+    a = a * z + -3.33332819422e-1;
+    const float big = 1.0 - 2.0 / (exp_f32(2.0 * min(ax, 40.0)) + 1.0);
+    return ax < 0.625 ? v + v * z * a : (v < 0.0 ? -big : big);
+}
+
+void main() {
+    const uint grid = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint i = gl_GlobalInvocationID.x; i < p.n; i += grid) {
+        const float v = x[p.off[0] + i];
+        float r = v * p.factor;  // 14, Scale
+        if (p.op == 10u) r = 0.5 * v * (1.0 + erf_f32(v * 0.70710678118654752));
+        if (p.op == 11u) r = sigmoid_f32(v);
+        if (p.op == 12u) r = tanh_f32(v);
+        y[p.off[1] + i] = r;
+    }
+}

@@ -1,5 +1,5 @@
 // bolt_vk_backend.cpp — the Vulkan backend of the bolt::compute device
-// layer (MAXX-106 layer, MAXX-109 groundwork). See
+// layer (MAXX-106 layer, MAXX-109 NN ops). See
 // bolt/compute/vulkan_backend.h for the design; this file reuses
 // bolt::vulkan::Context (bolt_vulkan.h) for the instance, device, queue and
 // buffer allocations, and owns everything else it creates.
@@ -15,7 +15,24 @@
 
 #include "bolt/bolt_port.h"
 #include "bolt/bolt_vulkan.h"
+#include "bolt/compute/nn_ops.h"
 #include "bolt/vulkan_shaders/device_basic.h"
+#include "bolt/vulkan_shaders/nn_attention.h"
+#include "bolt/vulkan_shaders/nn_conv.h"
+#include "bolt/vulkan_shaders/nn_conv_pack.h"
+#include "bolt/vulkan_shaders/nn_copy.h"
+#include "bolt/vulkan_shaders/nn_gemm.h"
+#include "bolt/vulkan_shaders/nn_glu.h"
+#include "bolt/vulkan_shaders/nn_layer_norm.h"
+#include "bolt/vulkan_shaders/nn_norm_apply.h"
+#include "bolt/vulkan_shaders/nn_norm_part.h"
+#include "bolt/vulkan_shaders/nn_norm_stats.h"
+#include "bolt/vulkan_shaders/nn_permute.h"
+#include "bolt/vulkan_shaders/nn_rows.h"
+#include "bolt/vulkan_shaders/nn_softmax.h"
+#include "bolt/vulkan_shaders/nn_unary.h"
+
+#include "../device/gpu_nn_plan.h"
 
 namespace bolt {
 namespace compute {
@@ -25,7 +42,8 @@ namespace {
 // Kernel ids; the pipeline cache is indexed by these.
 enum VkKernel : uint32_t {
     kVkBasic = 0,  // device_basic.comp: fill / axpy / add / mul
-    kVkKernelCount = 1,
+    kVkNn = 1,     // + GpuNnKernel: shaders/nn/
+    kVkKernelCount = kVkNn + kGpuNnKernelCount,
 };
 static_assert(kVkKernelCount <= kDeviceMaxKernels, "Vulkan kernel table");
 
@@ -45,6 +63,36 @@ struct BasicParams {
 };
 static_assert(sizeof(BasicParams) <= kDeviceMaxParamBytes, "push constants");
 
+// Push constants of every NN kernel: each argument's first element inside its
+// binding, then the plan's parameter block.
+struct NnPush {
+    uint32_t off[kVkBindings];
+    uint32_t params[kGpuParamWords];
+};
+static_assert(sizeof(NnPush) <= kDeviceMaxParamBytes, "push constants");
+
+struct SpirvWords {
+    const uint32_t* words;
+    size_t bytes;
+};
+// In GpuNnKernel order.
+constexpr SpirvWords kNnShaders[kGpuNnKernelCount] = {
+    {vulkan::shaders::knn_gemm_spv, vulkan::shaders::knn_gemm_spv_size},
+    {vulkan::shaders::knn_conv_pack_spv, vulkan::shaders::knn_conv_pack_spv_size},
+    {vulkan::shaders::knn_conv_spv, vulkan::shaders::knn_conv_spv_size},
+    {vulkan::shaders::knn_norm_part_spv, vulkan::shaders::knn_norm_part_spv_size},
+    {vulkan::shaders::knn_norm_stats_spv, vulkan::shaders::knn_norm_stats_spv_size},
+    {vulkan::shaders::knn_norm_apply_spv, vulkan::shaders::knn_norm_apply_spv_size},
+    {vulkan::shaders::knn_layer_norm_spv, vulkan::shaders::knn_layer_norm_spv_size},
+    {vulkan::shaders::knn_unary_spv, vulkan::shaders::knn_unary_spv_size},
+    {vulkan::shaders::knn_glu_spv, vulkan::shaders::knn_glu_spv_size},
+    {vulkan::shaders::knn_rows_spv, vulkan::shaders::knn_rows_spv_size},
+    {vulkan::shaders::knn_softmax_spv, vulkan::shaders::knn_softmax_spv_size},
+    {vulkan::shaders::knn_attention_spv, vulkan::shaders::knn_attention_spv_size},
+    {vulkan::shaders::knn_copy_spv, vulkan::shaders::knn_copy_spv_size},
+    {vulkan::shaders::knn_permute_spv, vulkan::shaders::knn_permute_spv_size},
+};
+
 struct VkImpl {
     vulkan::Context vk;
     VkDevice device = VK_NULL_HANDLE;
@@ -54,6 +102,7 @@ struct VkImpl {
     VkShaderModule modules[kDeviceMaxKernels] = {};
     VkPipeline pipelines[kDeviceMaxKernels] = {};
     uint32_t group_threads = 0;
+    vulkan::BufferHandle nn_stats;  // GroupNorm working buffer, kGpuNormStatsFloats
     vulkan::BufferHandle staging;
     uint8_t* staging_map = nullptr;
     VkCommandPool xfer_pool = VK_NULL_HANDLE;
@@ -252,7 +301,8 @@ vulkan::BufferHandle handle_of(const Buf* buf) noexcept {
 DevStatus vk_buf_alloc(DeviceCtx* ctx, uint64_t bytes, BufMode mode, Buf* out) noexcept {
     VkImpl* impl = impl_of(ctx);
     vulkan::BufferHandle h;
-    if (!impl->vk.allocate_buffer(bytes, mode == BufMode::Shared, &h)) {
+    // Whole words, so that a binding of F16 elements can end on one.
+    if (!impl->vk.allocate_buffer((bytes + 3u) / 4u * 4u, mode == BufMode::Shared, &h)) {
         return device_fail(ctx, DevStatus::OutOfMemory, "vulkan buf_alloc: %llu bytes",
                            static_cast<unsigned long long>(bytes));
     }
@@ -321,8 +371,8 @@ DevStatus vk_buf_read(DeviceCtx* ctx, const Buf* src, uint64_t offset, void* dst
 
 // ---- encoding ----------------------------------------------------------------
 
-// The sub-range of one f32 argument that an op binds: from its first
-// element, aligned down to bind_align, to one past its last element. The
+// The sub-range of one argument that an op binds: from its first
+// element, aligned down to bind_align, to one past its last element, in whole words. The
 // shader indexes from `base`, so its element offset is `elem`. Never
 // VK_WHOLE_SIZE: a buffer larger than maxStorageBufferRange stays usable as
 // long as each op's range fits, which the recorder checked against
@@ -330,17 +380,20 @@ DevStatus vk_buf_read(DeviceCtx* ctx, const Buf* src, uint64_t offset, void* dst
 struct BindRange {
     uint64_t base = 0;   // bytes
     uint64_t range = 0;  // bytes
-    uint32_t elem = 0;   // element offset inside the binding
+    uint32_t elem = 0;   // element offset inside the binding, in the argument's dtype
 };
 
 BindRange bind_range(const VkImpl* impl, const OpRecord* op, uint32_t arg) noexcept {
-    const uint64_t first = op->bufs[arg].offset * 4u;
-    const uint64_t end = first + op->n * 4u;
+    const BufArg& a = op->bufs[arg];
+    const uint64_t esize = a.dtype == DType::F16 ? 2u : 4u;
+    const uint64_t first = a.offset * esize;
+    const uint64_t elems = a.elems != 0u ? a.elems : op->n;
+    const uint64_t end = (first + elems * esize + 3u) / 4u * 4u;
     BindRange br;
     br.base = first - first % impl->bind_align;
     br.range = end - br.base;
-    br.elem = static_cast<uint32_t>((first - br.base) / 4u);
-    assert(end <= op->bufs[arg].buf->bytes);
+    br.elem = static_cast<uint32_t>((first - br.base) / esize);
+    assert(end <= (a.buf->bytes + 3u) / 4u * 4u);
     assert(br.range <= impl->max_range);
     return br;
 }
@@ -354,16 +407,17 @@ DevStatus bind_buffers(DeviceCtx* ctx, VkImpl* impl, VkStream* vs, const OpRecor
     ai.pSetLayouts = &impl->set_layout;
     const VkResult r = vkAllocateDescriptorSets(impl->device, &ai, out);
     if (r != VK_SUCCESS) return vk_fail(ctx, "vkAllocateDescriptorSets", r);
-    // Unused bindings repeat argument 0: every binding stays valid.
+    // Bindings without an argument get the NN statistics buffer, which the
+    // GroupNorm passes use: every binding stays valid.
     VkDescriptorBufferInfo infos[kVkBindings] = {};
     VkWriteDescriptorSet writes[kVkBindings] = {};
     for (uint32_t b = 0; b < kVkBindings; ++b) {
-        const uint32_t arg = b < op->nbufs ? b : 0u;
-        const Buf* buf = op->bufs[arg].buf;
-        const BindRange br = bind_range(impl, op, arg);
-        infos[b].buffer = static_cast<VkBuffer>(buf->handle);
-        infos[b].offset = br.base;
-        infos[b].range = br.range;
+        if (b < op->nbufs && op->bufs[b].buf != nullptr) {
+            const BindRange br = bind_range(impl, op, b);
+            infos[b] = {static_cast<VkBuffer>(op->bufs[b].buf->handle), br.base, br.range};
+        } else {
+            infos[b] = {static_cast<VkBuffer>(impl->nn_stats.buffer), 0, kGpuNormStatsFloats * sizeof(float)};
+        }
         writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[b].dstSet = *out;
         writes[b].dstBinding = b;
@@ -400,6 +454,42 @@ DevStatus vk_encode_basic(DeviceCtx* ctx, void* encoder, const OpRecord* op) noe
     memory_barrier(vs->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     return DevStatus::Ok;
+}
+
+struct NnEncoding {
+    VkImpl* impl;
+    VkCommandBuffer cb;
+    NnPush push;
+};
+
+DevStatus encode_nn_dispatch(void* user, const GpuDispatch& d) noexcept {
+    NnEncoding* e = static_cast<NnEncoding*>(user);
+    const uint32_t k = kVkNn + static_cast<uint32_t>(d.kernel);
+    assert(k < kVkKernelCount && d.param_bytes <= sizeof(e->push.params));
+    std::memcpy(e->push.params, d.params, d.param_bytes);
+    vkCmdBindPipeline(e->cb, VK_PIPELINE_BIND_POINT_COMPUTE, e->impl->pipelines[k]);
+    vkCmdPushConstants(e->cb, e->impl->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                       static_cast<uint32_t>(sizeof(e->push.off)) + d.param_bytes, &e->push);
+    vkCmdDispatch(e->cb, d.groups, 1, 1);
+    // The next dispatch, of this op or another, sees this one's writes.
+    memory_barrier(e->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    return DevStatus::Ok;
+}
+
+DevStatus vk_encode_nn(DeviceCtx* ctx, void* encoder, const OpRecord* op) noexcept {
+    assert(encoder != nullptr && op != nullptr && op->nbufs >= 1);
+    VkImpl* impl = impl_of(ctx);
+    VkStream* vs = static_cast<VkStream*>(encoder);
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    const DevStatus st = bind_buffers(ctx, impl, vs, op, &set);
+    if (st != DevStatus::Ok) return st;
+    NnEncoding e{impl, vs->cb, {}};
+    for (uint32_t b = 0; b < op->nbufs; ++b) {
+        if (op->bufs[b].buf != nullptr) e.push.off[b] = bind_range(impl, op, b).elem;
+    }
+    vkCmdBindDescriptorSets(vs->cb, VK_PIPELINE_BIND_POINT_COMPUTE, impl->pipe_layout, 0, 1, &set, 0, nullptr);
+    return gpu_nn_plan(*op, &encode_nn_dispatch, &e);
 }
 
 // ---- streams ---------------------------------------------------------------
@@ -545,6 +635,7 @@ void vk_close(DeviceCtx* ctx) noexcept {
         }
         if (impl->pipe_layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(impl->device, impl->pipe_layout, nullptr);
         if (impl->set_layout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(impl->device, impl->set_layout, nullptr);
+        impl->vk.free_buffer(&impl->nn_stats);
         impl->vk.free_buffer(&impl->staging);
     }
     impl->vk.destroy();
@@ -568,6 +659,8 @@ void fill_table(DeviceCtx* ctx) noexcept {
     ctx->ops.op[static_cast<uint32_t>(OpKind::Axpy)] = &vk_encode_basic;
     ctx->ops.op[static_cast<uint32_t>(OpKind::Add)] = &vk_encode_basic;
     ctx->ops.op[static_cast<uint32_t>(OpKind::Mul)] = &vk_encode_basic;
+    for (uint32_t k = static_cast<uint32_t>(OpKind::Gemm); k < kOpKindCount; ++k) ctx->ops.op[k] = &vk_encode_nn;
+    ctx->ops.scratch_floats = &gpu_nn_scratch_floats;
 }
 
 void fill_caps(DeviceCtx* ctx, VkImpl* impl) noexcept {
@@ -580,9 +673,9 @@ void fill_caps(DeviceCtx* ctx, VkImpl* impl) noexcept {
     ctx->caps.host_visible_device_local = impl->staging.device_local;
     ctx->caps.wrap_host = false;
     ctx->caps.fp16 = false;
-    // An op's binding is its byte range plus up to bind_align - 4 bytes of
-    // alignment slack in front (bind_range).
-    ctx->caps.max_binding_bytes = impl->max_range - (impl->bind_align - 4u);
+    // An op's binding is its byte range plus, for alignment, at most
+    // bind_align - 2 bytes in front and 2 behind (F16; bind_range).
+    ctx->caps.max_binding_bytes = impl->max_range - impl->bind_align;
 }
 
 DevStatus open_objects(DeviceCtx* ctx, VkImpl* impl) noexcept {
@@ -603,10 +696,20 @@ DevStatus open_objects(DeviceCtx* ctx, VkImpl* impl) noexcept {
         return device_fail(ctx, DevStatus::Unavailable, "vulkan: maxStorageBufferRange %llu is too small",
                            static_cast<unsigned long long>(impl->max_range));
     }
+    if (props.limits.maxPerStageDescriptorStorageBuffers < kVkBindings) {  // the spec promises only 4
+        return device_fail(ctx, DevStatus::Unavailable, "vulkan: %u storage buffers per stage, %u needed",
+                           props.limits.maxPerStageDescriptorStorageBuffers, kVkBindings);
+    }
     DevStatus st = create_layouts(ctx, impl);
     if (st == DevStatus::Ok) {
         st = create_pipeline(ctx, impl, kVkBasic, vulkan::shaders::kdevice_basic_spv,
                              vulkan::shaders::kdevice_basic_spv_size);
+    }
+    for (uint32_t k = 0; st == DevStatus::Ok && k < kGpuNnKernelCount; ++k) {
+        st = create_pipeline(ctx, impl, kVkNn + k, kNnShaders[k].words, kNnShaders[k].bytes);
+    }
+    if (st == DevStatus::Ok && !impl->vk.allocate_buffer(kGpuNormStatsFloats * sizeof(float), false, &impl->nn_stats)) {
+        st = device_fail(ctx, DevStatus::OutOfMemory, "vulkan: norm buffer");
     }
     if (st == DevStatus::Ok) st = create_transfer(ctx, impl);
     return st;
@@ -629,6 +732,7 @@ DevStatus vulkan_backend_open(const DeviceOpenOptions* options, DeviceCtx* ctx) 
     VkImpl* impl = new (mem) VkImpl();
     ctx->impl = impl;
     ctx->device = Device::Vulkan;
+    ctx->scheduler = options->scheduler;  // for the caller's host-side work
     fill_table(ctx);  // close() is valid from here on
     if (!impl->vk.create()) {
         vk_close(ctx);

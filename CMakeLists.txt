@@ -605,7 +605,7 @@ if(BOLT_BUILD_VULKAN)
         set(BOLT_VULKAN_SHADERS_FOUND ON)
         set(_bolt_vulkan_shader_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/bolt/vulkan_shaders")
         file(MAKE_DIRECTORY "${_bolt_vulkan_shader_gen_dir}")
-        # bolt_vulkan_embed_shader(<out-list-var> <src.comp> <name> <target-env>)
+        # bolt_vulkan_embed_shader(<out-list-var> <src.comp> <name> <target-env> [included files])
         # Adds a build step compiling <src.comp> into
         # generated/bolt/vulkan_shaders/<name>.h (array k<name>_spv).
         function(bolt_vulkan_embed_shader out_var src name target_env)
@@ -620,7 +620,7 @@ if(BOLT_BUILD_VULKAN)
                         -DOUT=${_out}
                         -DVAR_NAME=k${name}_spv
                         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CompileShaderToHeader.cmake"
-                DEPENDS "${src}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CompileShaderToHeader.cmake"
+                DEPENDS "${src}" ${ARGN} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CompileShaderToHeader.cmake"
                 COMMENT "Compiling ${name}.comp -> embedded SPIR-V header"
                 VERBATIM
             )
@@ -720,6 +720,13 @@ if(BOLT_BUILD_DEVICE)
         set(_bolt_device_vk_headers "")
         bolt_vulkan_embed_shader(_bolt_device_vk_headers
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/device/device_basic.comp" device_basic vulkan1.0)
+        set(_bolt_nn_dir "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nn")
+        file(GLOB _bolt_nn_includes CONFIGURE_DEPENDS "${_bolt_nn_dir}/*.glsl")
+        foreach(_kernel IN ITEMS gemm conv_pack conv norm_part norm_stats norm_apply layer_norm unary glu rows
+                                 softmax attention copy permute)
+            bolt_vulkan_embed_shader(_bolt_device_vk_headers
+                "${_bolt_nn_dir}/nn_${_kernel}.comp" nn_${_kernel} vulkan1.0 ${_bolt_nn_includes})
+        endforeach()
         add_custom_target(bolt_device_vulkan_shaders DEPENDS ${_bolt_device_vk_headers})
         add_dependencies(bolt_device bolt_device_vulkan_shaders)
         target_sources(bolt_device PRIVATE src/compute/vulkan/bolt_vk_backend.cpp)
