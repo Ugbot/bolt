@@ -1,0 +1,41 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// nn_softmax.comp — bolt::compute Softmax, one row per workgroup (MAXX-109).
+
+#include "nn_common.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer BufX { float x[]; };
+layout(std430, set = 0, binding = 1) buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint off[6];
+    uint tiles, n, ldx, ldy;
+    float scale;
+} p;
+
+shared float s_lane[kLanes];
+
+void main() {
+    const uint l = gl_LocalInvocationIndex;
+    for (uint r = gl_WorkGroupID.x; r < p.tiles; r += gl_NumWorkGroups.x) {
+        const uint xr = p.off[0] + r * p.ldx, yr = p.off[1] + r * p.ldy;
+        float top = -3.4e38;  // no infinities: Vulkan need not preserve them
+        for (uint i = l; i < p.n; i += kLanes) top = max(top, x[xr + i] * p.scale);
+        barrier();
+        s_lane[l] = top;
+        barrier();
+        for (uint i = 0u; i < kLanes; ++i) top = max(top, s_lane[i]);
+        barrier();
+        float sum = 0.0;
+        for (uint i = l; i < p.n; i += kLanes) {
+            const float e = exp_f32(x[xr + i] * p.scale - top);
+            y[yr + i] = e;
+            sum += e;
+        }
+        s_lane[l] = sum;
+        barrier();
+        sum = 0.0;
+        for (uint i = 0u; i < kLanes; ++i) sum += s_lane[i];
+        for (uint i = l; i < p.n; i += kLanes) y[yr + i] /= sum;
+    }
+}

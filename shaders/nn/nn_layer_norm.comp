@@ -1,0 +1,42 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// nn_layer_norm.comp — bolt::compute LayerNorm, one row per workgroup (MAXX-109).
+
+#include "nn_common.glsl"
+#include "nn_lanes.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer BufX { float x[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufWeight { float weight[]; };
+layout(std430, set = 0, binding = 2) readonly buffer BufBias { float bias[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer BufY { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint off[6];
+    uint tiles, flags, d, ldx, ldy;
+    float eps;
+} p;
+
+void main() {
+    const uint l = gl_LocalInvocationIndex;
+    for (uint r = gl_WorkGroupID.x; r < p.tiles; r += gl_NumWorkGroups.x) {
+        const uint xr = p.off[0] + r * p.ldx, yr = p.off[3] + r * p.ldy;
+        const float x0 = x[xr];
+        vec4 s = vec4(0.0);
+        for (uint i = l; i < p.d; i += kLanes) {
+            precise float e = x[xr + i] - x0;
+            s = sums_add_value(s, e);
+        }
+        // The barriers in here also order every read of x0 before the writes
+        // below, which may be in place.
+        s = add_lanes(s);
+        const vec2 st = finish_stats(s, p.d, x0, p.eps);
+        for (uint i = l; i < p.d; i += kLanes) {
+            const float ga = (p.flags & kWeight) != 0u ? weight[p.off[1] + i] : 1.0;
+            const float be = (p.flags & kBias) != 0u ? bias[p.off[2] + i] : 0.0;
+            precise float e = x[xr + i] - st.x;
+            y[yr + i] = e * st.y * ga + be;
+        }
+        memoryBarrierBuffer();
+        barrier();
+    }
+}

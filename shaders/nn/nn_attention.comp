@@ -1,0 +1,111 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// nn_attention.comp — bolt::compute Attention (MAXX-109).
+//
+// One workgroup: 32 queries of one head against every key, 32 keys at a
+// time, for 64 of the head's columns. The softmax runs along: each query
+// keeps the largest score so far, and when a block raises it the sums so far
+// are scaled down by exp(old - new). Scores are never stored whole.
+//
+// Invocation l works for query l / 4: on 8 of the 32 keys while scoring, on
+// 16 of the 64 columns while summing.
+
+#include "nn_common.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer BufQ { float q[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufK { float k[]; };
+layout(std430, set = 0, binding = 2) readonly buffer BufV { float v[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer BufO { float o[]; };
+
+layout(push_constant) uniform Params {
+    uint off[6];
+    uint tiles, tq, tk, head_dim, heads, batch;
+    uint ldq, ldk, ldv, ldo;
+    uint stride_q, stride_k, stride_v, stride_o;
+    float scale;
+} p;
+
+shared vec4 s_q[32 * 8];     // while scoring: 32 queries x 32 dims; then the weights, 32 queries x 32 keys
+shared vec4 s_kv[32 * 8];    // while scoring: 32 keys x 32 dims; then values, 16 keys x 64 columns
+shared float s_part[kLanes];
+
+float load_q(uint at, uint row, uint d) { return row < p.tq && d < p.head_dim ? q[at + row * p.ldq + d] : 0.0; }
+float load_k(uint at, uint row, uint d) { return row < p.tk && d < p.head_dim ? k[at + row * p.ldk + d] : 0.0; }
+float load_v(uint at, uint row, uint d) { return row < p.tk && d < p.head_dim ? v[at + row * p.ldv + d] : 0.0; }
+
+// Scores of query q0 + l / 4 against keys k0 + l % 4 * 8 + 0..7.
+void score(uint qa, uint ka, uint q0, uint k0, out float s[8]) {
+    const uint l = gl_LocalInvocationIndex;
+    for (uint j = 0u; j < 8u; ++j) s[j] = 0.0;
+    for (uint d0 = 0u; d0 < p.head_dim; d0 += 32u) {
+        barrier();
+        for (uint e = l; e < 256u; e += kLanes) {
+            const uint row = e / 8u, d = d0 + e % 8u * 4u;
+            s_q[e] = vec4(load_q(qa, q0 + row, d), load_q(qa, q0 + row, d + 1u), load_q(qa, q0 + row, d + 2u), load_q(qa, q0 + row, d + 3u));
+            s_kv[e] = vec4(load_k(ka, k0 + row, d), load_k(ka, k0 + row, d + 1u), load_k(ka, k0 + row, d + 2u), load_k(ka, k0 + row, d + 3u));
+        }
+        barrier();
+        for (uint d = 0u; d < 8u; ++d) {
+            const vec4 mine = s_q[l / 4u * 8u + d];
+            for (uint j = 0u; j < 8u; ++j) s[j] += dot(mine, s_kv[(l % 4u * 8u + j) * 8u + d]);
+        }
+    }
+    barrier();
+}
+
+// The largest (or the sum) of the four invocations of this query.
+float of_query(bool largest, float mine) {
+    const uint l = gl_LocalInvocationIndex, at = l / 4u * 4u;
+    barrier();
+    s_part[l] = mine;
+    barrier();
+    const vec4 all = vec4(s_part[at], s_part[at + 1u], s_part[at + 2u], s_part[at + 3u]);
+    return largest ? max(max(all.x, all.y), max(all.z, all.w)) : (all.x + all.y) + (all.z + all.w);
+}
+
+void main() {
+    const uint l = gl_LocalInvocationIndex, qt = (p.tq + 31u) / 32u, vt = (p.head_dim + 63u) / 64u;
+    for (uint t = gl_WorkGroupID.x; t < p.tiles; t += gl_NumWorkGroups.x) {
+        const uint v0 = t % vt * 64u, q0 = t / vt % qt * 32u, head = t / (vt * qt) % p.heads, item = t / (vt * qt) / p.heads;
+        const uint h0 = head * p.head_dim;
+        const uint qa = p.off[0] + item * p.stride_q + h0, ka = p.off[1] + item * p.stride_k + h0, va = p.off[2] + item * p.stride_v + h0;
+        vec4 acc[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+        float top = -3.4e38, total = 0.0;  // of this query
+        for (uint k0 = 0u; k0 < p.tk; k0 += 32u) {
+            float s[8];
+            score(qa, ka, q0, k0, s);
+            const uint first = k0 + l % 4u * 8u;
+            float best = top;
+            for (uint j = 0u; j < 8u; ++j) if (first + j < p.tk) best = max(best, s[j] * p.scale);
+            best = of_query(true, best);
+            const float keep = k0 == 0u ? 1.0 : exp_f32(top - best);
+            float sum = 0.0;
+            for (uint j = 0u; j < 8u; ++j) {
+                s[j] = first + j < p.tk ? exp_f32(s[j] * p.scale - best) : 0.0;
+                sum += s[j];
+            }
+            total = total * keep + of_query(false, sum);
+            top = best;
+            for (uint c = 0u; c < 4u; ++c) acc[c] *= keep;
+            s_q[l * 2u] = vec4(s[0], s[1], s[2], s[3]);
+            s_q[l * 2u + 1u] = vec4(s[4], s[5], s[6], s[7]);
+            for (uint u0 = 0u; u0 < 32u && k0 + u0 < p.tk; u0 += 16u) {
+                barrier();
+                for (uint e = l; e < 256u; e += kLanes) {
+                    const uint row = k0 + u0 + e / 16u, d = v0 + e % 16u * 4u;
+                    s_kv[e] = vec4(load_v(va, row, d), load_v(va, row, d + 1u), load_v(va, row, d + 2u), load_v(va, row, d + 3u));
+                }
+                barrier();
+                for (uint u = 0u; u < 16u; ++u) {
+                    const float w = s_q[l / 4u * 8u + (u0 + u) / 4u][(u0 + u) % 4u];
+                    for (uint c = 0u; c < 4u; ++c) acc[c] += w * s_kv[u * 16u + l % 4u * 4u + c];
+                }
+            }
+        }
+        const uint row = q0 + l / 4u, to = p.off[3] + item * p.stride_o + row * p.ldo + h0;
+        for (uint c = 0u; c < 16u; ++c) {
+            const uint d = v0 + l % 4u * 16u + c;
+            if (row < p.tq && d < p.head_dim) o[to + d] = acc[c / 4u][c % 4u] / total;
+        }
+    }
+}

@@ -38,7 +38,8 @@ The reference shares the STFT with the library, so an STFT error would not show 
 
 Parity against an independent reference, the CPU speed work and what is still open are in
 [2026-12-24-htdemucs-oracle-and-cpu-speed.md](2026-12-24-htdemucs-oracle-and-cpu-speed.md). At the time of this note
-parity had not been run, and 12 s of audio took about 15 s under heavy load with asserts on.
+parity had not been run, and 12 s of audio took about 15 s under heavy load with asserts on. The GPU backends are in
+[2026-12-24-nn-ops-gpu.md](2026-12-24-nn-ops-gpu.md).
 
 Run the published-weights test with `-DBOLT_ALLOW_RESEARCH_WEIGHTS=ON -DBOLT_HTDEMUCS_TH=<955717e8-8726e21a.th>` and
 `ctest -L research_weights`.

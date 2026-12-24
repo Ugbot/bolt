@@ -1,5 +1,5 @@
 // bolt/compute/vulkan_backend.h — the Vulkan backend of the bolt::compute
-// device layer (MAXX-109 groundwork, MAXX-106 layer). Compiled only when
+// device layer (MAXX-106 layer, MAXX-109 NN ops). Compiled only when
 // BOLT_WITH_VULKAN=1 (CMake BOLT_BUILD_VULKAN with a shader compiler);
 // callers go through device.h and never include this directly.
 //

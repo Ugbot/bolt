@@ -605,7 +605,7 @@ if(BOLT_BUILD_VULKAN)
         set(BOLT_VULKAN_SHADERS_FOUND ON)
         set(_bolt_vulkan_shader_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/bolt/vulkan_shaders")
         file(MAKE_DIRECTORY "${_bolt_vulkan_shader_gen_dir}")
-        # bolt_vulkan_embed_shader(<out-list-var> <src.comp> <name> <target-env>)
+        # bolt_vulkan_embed_shader(<out-list-var> <src.comp> <name> <target-env> [included files])
         # Adds a build step compiling <src.comp> into
         # generated/bolt/vulkan_shaders/<name>.h (array k<name>_spv).
         function(bolt_vulkan_embed_shader out_var src name target_env)
@@ -620,7 +620,7 @@ if(BOLT_BUILD_VULKAN)
                         -DOUT=${_out}
                         -DVAR_NAME=k${name}_spv
                         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CompileShaderToHeader.cmake"
-                DEPENDS "${src}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CompileShaderToHeader.cmake"
+                DEPENDS "${src}" ${ARGN} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CompileShaderToHeader.cmake"
                 COMMENT "Compiling ${name}.comp -> embedded SPIR-V header"
                 VERBATIM
             )
@@ -677,7 +677,8 @@ if(BOLT_BUILD_DEVICE)
         src/compute/device/ops.cpp
         src/compute/device/nn_ops.cpp
         src/compute/device/cpu_backend.cpp
-        src/compute/device/cpu_nn_ops.cpp)
+        src/compute/device/cpu_nn_ops.cpp
+        src/compute/device/gpu_nn_plan.cpp)
     add_library(bolt::device ALIAS bolt_device)
     target_link_libraries(bolt_device PUBLIC bolt::core bolt::nn)
     target_include_directories(bolt_device PUBLIC
@@ -695,15 +696,21 @@ if(BOLT_BUILD_DEVICE)
         foreach(_cfg IN ITEMS DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
             set(CMAKE_OBJCXX_FLAGS_${_cfg} "${CMAKE_CXX_FLAGS_${_cfg}}")
         endforeach()
-        set(_bolt_msl_src "${CMAKE_CURRENT_SOURCE_DIR}/src/compute/metal/device_basic.metal")
         set(_bolt_msl_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/metal")
-        file(READ "${_bolt_msl_src}" _bolt_msl_text)
-        file(CONFIGURE OUTPUT "${_bolt_msl_dir}/bolt/metal_kernels/device_basic_msl.h"
-             CONTENT "// Generated from src/compute/metal/device_basic.metal; do not edit.\n#pragma once\nnamespace bolt::compute {\ninline constexpr const char kDeviceBasicMsl[] = R\"BOLTMSL(@_bolt_msl_text@)BOLTMSL\";\n}\n"
-             @ONLY)
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_bolt_msl_src}")
-        target_sources(bolt_device PRIVATE src/compute/metal/bolt_metal.mm)
-        set_source_files_properties(src/compute/metal/bolt_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        # <src>.metal -> bolt/metal_kernels/<src>_msl.h, a string named <var>.
+        function(bolt_metal_embed_source src var)
+            set(_path "${CMAKE_CURRENT_SOURCE_DIR}/src/compute/metal/${src}.metal")
+            file(READ "${_path}" _bolt_msl_text)
+            file(CONFIGURE OUTPUT "${_bolt_msl_dir}/bolt/metal_kernels/${src}_msl.h"
+                 CONTENT "// Generated from src/compute/metal/@src@.metal; do not edit.\n#pragma once\nnamespace bolt::compute {\ninline constexpr const char @var@[] = R\"BOLTMSL(@_bolt_msl_text@)BOLTMSL\";\n}\n"
+                 @ONLY)
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_path}")
+        endfunction()
+        bolt_metal_embed_source(device_basic kDeviceBasicMsl)
+        bolt_metal_embed_source(nn_ops kNnOpsMsl)
+        target_sources(bolt_device PRIVATE src/compute/metal/bolt_metal.mm src/compute/metal/metal_nn_ops.mm)
+        set_source_files_properties(src/compute/metal/bolt_metal.mm src/compute/metal/metal_nn_ops.mm
+                                    PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
         target_include_directories(bolt_device PRIVATE $<BUILD_INTERFACE:${_bolt_msl_dir}>)
         target_link_libraries(bolt_device PUBLIC "-framework Metal" "-framework Foundation")
         set(_bolt_with_metal 1)
@@ -713,6 +720,13 @@ if(BOLT_BUILD_DEVICE)
         set(_bolt_device_vk_headers "")
         bolt_vulkan_embed_shader(_bolt_device_vk_headers
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/device/device_basic.comp" device_basic vulkan1.0)
+        set(_bolt_nn_dir "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nn")
+        file(GLOB _bolt_nn_includes CONFIGURE_DEPENDS "${_bolt_nn_dir}/*.glsl")
+        foreach(_kernel IN ITEMS gemm conv_pack conv norm_part norm_stats norm_apply layer_norm unary glu rows
+                                 softmax attention copy permute)
+            bolt_vulkan_embed_shader(_bolt_device_vk_headers
+                "${_bolt_nn_dir}/nn_${_kernel}.comp" nn_${_kernel} vulkan1.0 ${_bolt_nn_includes})
+        endforeach()
         add_custom_target(bolt_device_vulkan_shaders DEPENDS ${_bolt_device_vk_headers})
         add_dependencies(bolt_device bolt_device_vulkan_shaders)
         target_sources(bolt_device PRIVATE src/compute/vulkan/bolt_vk_backend.cpp)

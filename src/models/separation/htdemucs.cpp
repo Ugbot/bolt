@@ -73,22 +73,33 @@ struct Branch {
 
 }  // namespace
 
+// What one chunk in flight owns. Everything else in the arena is read-only
+// once loaded, or host work space (one thread serves the model).
+struct Lane {
+    Stream* stream = nullptr;
+    uint64_t start = 0;  // floats from the arena's start
+    Block input, output;
+    // Set by run_graph (the inputs also by lay_out, which plays it once).
+    Block x_in, xt_in, x_out, xt_out;
+    float mean = 0, dev = 1, mean_t = 0, dev_t = 1;
+    bool busy = false;  // begun and not ended
+};
+
 struct Htdemucs {
     DeviceCtx* ctx = nullptr;
     HtdemucsConfig cfg;
     io::WeightsFile file;
     Buf weights, arena;
-    Stream* stream = nullptr;
+    Lane lanes[kHtdemucsMaxLanes];
+    uint32_t lane_count = 1;
     Branch freq, time;
     uint32_t frames = 0;  // STFT frames of a segment
     // Arena layout, in floats from its start.
     uint64_t params = 0;  // widened vectors, at offset 0
-    Block emb, pos_freq, pos_time, input, output, stft_work;
+    Block emb, pos_freq, pos_time, stft_work;
     uint64_t stft_work_each = 0;
-    uint64_t activations = 0;  // where the graph's blocks begin
-    // Set by run_graph.
-    Block x_in, xt_in, x_out, xt_out;
-    float mean = 0, dev = 1, mean_t = 0, dev_t = 1;
+    uint64_t shared = 0;       // floats before the first lane
+    uint64_t activations = 0;  // where the graph's blocks begin in a lane
     HtdemucsTapFn tap = nullptr;
     void* tap_user = nullptr;
     // One STFT plan per host thread.
@@ -284,6 +295,7 @@ bool bind_all(Htdemucs* m, bool fill, ModelError* err) noexcept {
 
 struct Graph {
     Htdemucs* m;
+    Lane* lane;
     Stream* s;        // null: play the allocations only
     ModelError* err;  // first failure
     bool ok = true;
@@ -292,10 +304,10 @@ struct Graph {
     Block live[kHtdemucsMaxBlocks] = {};  // sorted by offset
 };
 
-// First fit above the persistent part of the arena.
+// First fit in the lane, above its input and output.
 Block take(Graph* g, uint64_t n) noexcept {
     assert(n > 0u);
-    Block b{g->m->activations, align_up(n)};
+    Block b{g->lane->start + g->m->activations, align_up(n)};
     if (g->count >= kHtdemucsMaxBlocks) {
         if (g->ok) fail(g->err, ModelStatus::Unsupported, "htdemucs: more than %u live blocks", kHtdemucsMaxBlocks);
         g->ok = false;
@@ -330,12 +342,22 @@ void trim(Graph* g, Block* b, uint64_t n) noexcept {
 
 BufArg at(const Graph* g, const Block& b, uint64_t offset = 0) noexcept { return buf_f32(&g->m->arena, b.off + offset); }
 
+bool submit(Graph* g) noexcept {
+    if (stream_submit(g->s) == DevStatus::Ok) return true;
+    fail(g->err, ModelStatus::DeviceError, "htdemucs: %s", g->m->ctx->error);
+    g->ok = false;
+    return false;
+}
+
+bool finish(Htdemucs* m, Stream* s, ModelError* err) noexcept {
+    if (stream_wait(s) == DevStatus::Ok && stream_reset(s) == DevStatus::Ok) return true;
+    fail(err, ModelStatus::DeviceError, "htdemucs: %s", m->ctx->error);
+    return false;
+}
+
+// The stream is full: run what it holds.
 bool flush(Graph* g) noexcept {
-    if (g->s->count == 0u) return true;
-    if (stream_submit(g->s) != DevStatus::Ok || stream_wait(g->s) != DevStatus::Ok || stream_reset(g->s) != DevStatus::Ok) {
-        fail(g->err, ModelStatus::DeviceError, "htdemucs: %s", g->m->ctx->error);
-        g->ok = false;
-    }
+    if (g->s->count != 0u) g->ok = submit(g) && finish(g->m, g->s, g->err);
     return g->ok;
 }
 
@@ -640,12 +662,14 @@ void tap(Graph* g, const char* fmt, uint32_t index, const Block& x, uint64_t n) 
 }
 
 // The network between the normalised inputs and the raw outputs.
+// Leaves the last ops submitted, not waited for.
 bool run_graph(Graph* g) noexcept {
     Htdemucs* m = g->m;
+    Lane* lane = g->lane;
     const HtdemucsConfig& c = m->cfg;
     Extent e{2u * c.audio_channels, c.nfft / 2u, m->frames}, et{c.audio_channels, 1u, c.segment};
-    Block x = m->x_in = take(g, e.n());
-    Block xt = m->xt_in = take(g, et.n());
+    Block x = lane->x_in = take(g, e.n());
+    Block xt = lane->xt_in = take(g, et.n());
     Block skip[kHtdemucsMaxDepth], skip_t[kHtdemucsMaxDepth];
     uint32_t len_t[kHtdemucsMaxDepth] = {};
     tap(g, "x", 0u, x, e.n());
@@ -670,9 +694,9 @@ bool run_graph(Graph* g) noexcept {
         tap(g, "dec%u", c.depth - 1u - i, x, e.n());
         tap(g, "tdec%u", c.depth - 1u - i, xt, et.n());
     }
-    m->x_out = x;
-    m->xt_out = xt;
-    if (g->ok && g->s != nullptr) flush(g);
+    lane->x_out = x;
+    lane->xt_out = xt;
+    if (g->ok && g->s != nullptr) submit(g);
     assert(!g->ok || g->count == 2u);
     return g->ok;
 }
@@ -693,39 +717,40 @@ void normalize(float* x, uint64_t n, float* mean, float* dev) noexcept {
 
 struct StftJob {
     Htdemucs* m;
+    Lane* lane;
     uint32_t count;       // transforms
     bool inverse;
     bool ok[kHtdemucsMaxStftSlots];
 };
 
 // Transform `i`: audio channel i forward, or output plane i back to audio.
-bool stft_one(Htdemucs* m, uint32_t slot, uint32_t i, bool inverse) noexcept {
+bool stft_one(Htdemucs* m, const Lane& l, uint32_t slot, uint32_t i, bool inverse) noexcept {
     const HtdemucsConfig& c = m->cfg;
     const uint64_t bins = c.nfft / 2u, plane = bins * m->frames;
     float* work = host(m, m->stft_work) + slot * m->stft_work_each;
     if (!inverse) {
-        float* re = host(m, m->x_in) + 2ull * i * plane;
+        float* re = host(m, l.x_in) + 2ull * i * plane;
         const dsp::StftOut out{re, re + plane, m->frames, static_cast<uint32_t>(bins)};
-        return dsp::demucs_spec(m->plans[slot], host(m, m->input) + uint64_t{i} * c.segment, c.segment, out, work);
+        return dsp::demucs_spec(m->plans[slot], host(m, l.input) + uint64_t{i} * c.segment, c.segment, out, work);
     }
-    float* re = host(m, m->x_out) + 2ull * i * plane;
-    for (uint64_t k = 0; k < 2u * plane; ++k) re[k] = re[k] * m->dev + m->mean;
-    float* y = host(m, m->output) + uint64_t{i} * c.segment;
+    float* re = host(m, l.x_out) + 2ull * i * plane;
+    for (uint64_t k = 0; k < 2u * plane; ++k) re[k] = re[k] * l.dev + l.mean;
+    float* y = host(m, l.output) + uint64_t{i} * c.segment;
     const dsp::StftIn in{re, re + plane, m->frames, static_cast<uint32_t>(bins)};
     if (!dsp::demucs_ispec(m->plans[slot], in, m->frames, c.segment, y, work)) return false;
-    const float* xt = host(m, m->xt_out) + uint64_t{i} * c.segment;
-    for (uint32_t k = 0; k < c.segment; ++k) y[k] += xt[k] * m->dev_t + m->mean_t;
+    const float* xt = host(m, l.xt_out) + uint64_t{i} * c.segment;
+    for (uint32_t k = 0; k < c.segment; ++k) y[k] += xt[k] * l.dev_t + l.mean_t;
     return true;
 }
 
 void stft_slot(void* user, uint32_t slot, uint32_t num_slots) noexcept {
     StftJob* j = static_cast<StftJob*>(user);
     assert(num_slots <= j->m->plan_count);
-    for (uint32_t i = slot; i < j->count; i += num_slots) j->ok[slot] = stft_one(j->m, slot, i, j->inverse) && j->ok[slot];
+    for (uint32_t i = slot; i < j->count; i += num_slots) j->ok[slot] = stft_one(j->m, *j->lane, slot, i, j->inverse) && j->ok[slot];
 }
 
-bool stft_all(Htdemucs* m, uint32_t count, bool inverse) noexcept {
-    StftJob j{m, count, inverse, {}};
+bool stft_all(Htdemucs* m, Lane* lane, uint32_t count, bool inverse) noexcept {
+    StftJob j{m, lane, count, inverse, {}};
     for (bool& ok : j.ok) ok = true;
     const nn::NnParallel par = nn::nn_parallel_from_scheduler(m->ctx->scheduler);
     const uint32_t slots = nn::nn_slots_for(&par, count < m->plan_count ? count : m->plan_count);
@@ -798,17 +823,28 @@ ModelStatus lay_out(Htdemucs* m, ModelError* err) noexcept {
     m->emb = place(uint64_t{c.channels} * emb_bins(c));
     m->pos_freq = place(uint64_t{c.bottom_channels} * bins * m->frames);
     m->pos_time = place(uint64_t{c.bottom_channels} * len);
-    m->input = place(uint64_t{c.audio_channels} * c.segment);
-    m->output = place(uint64_t{c.sources} * c.audio_channels * c.segment);
     m->stft_work = place(m->plan_count * m->stft_work_each);
-    m->activations = next;
-    Graph g{m, nullptr, err};
+    m->shared = next;
+    Lane* first = &m->lanes[0];
+    first->start = next;
+    first->input = place(uint64_t{c.audio_channels} * c.segment);
+    first->output = place(uint64_t{c.sources} * c.audio_channels * c.segment);
+    m->activations = next - m->shared;
+    Graph g{m, first, nullptr, err};
     if (!run_graph(&g)) return err != nullptr ? err->status : ModelStatus::Unsupported;
+    const uint64_t span = align_up(g.peak - m->shared);
+    for (uint32_t i = 1; i < m->lane_count; ++i) {
+        const auto moved = [i, span](const Block& b) noexcept { return Block{b.off + i * span, b.n}; };
+        Lane* l = &m->lanes[i];
+        l->start = first->start + i * span;
+        l->input = moved(first->input), l->output = moved(first->output);
+        l->x_in = moved(first->x_in), l->xt_in = moved(first->xt_in);  // the host fills these before the graph runs
+    }
     // Shared: the host transforms and normalises in place.
-    if (buf_alloc(m->ctx, g.peak * sizeof(float), BufMode::Shared, &m->arena) != DevStatus::Ok) {
+    if (buf_alloc(m->ctx, (m->shared + m->lane_count * span) * sizeof(float), BufMode::Shared, &m->arena) != DevStatus::Ok) {
         return fail(err, ModelStatus::OutOfMemory, "htdemucs: %s", m->ctx->error);
     }
-    std::memset(m->arena.host, 0, static_cast<size_t>(m->activations * sizeof(float)));
+    std::memset(m->arena.host, 0, static_cast<size_t>(m->shared * sizeof(float)));
     return ModelStatus::Ok;
 }
 
@@ -822,8 +858,8 @@ bool fill_positions(Htdemucs* m) noexcept {
     float* pt = host(m, m->pos_time);
     if (!nn::sin_embedding(pt, static_cast<uint32_t>(m->pos_time.n / d), d, 0u, c.max_period)) return false;
     // [d][bins][frames], built where the first activations will go.
-    float* tmp = static_cast<float*>(m->arena.host) + m->activations;
-    assert((m->activations + cells * d) * sizeof(float) <= m->arena.bytes);
+    float* tmp = static_cast<float*>(m->arena.host) + m->shared;
+    assert((m->shared + cells * d) * sizeof(float) <= m->arena.bytes);
     if (!nn::sin_embedding_2d(tmp, d, bins, m->frames, c.max_period)) return false;
     float* pf = host(m, m->pos_freq);
     for (uint32_t t = 0; t < m->frames; ++t) {
@@ -839,6 +875,8 @@ ModelStatus load(Htdemucs* m, const char* path, const HtdemucsLoadOptions& o, Mo
     for (uint32_t k = static_cast<uint32_t>(OpKind::Gemm); k < kOpKindCount; ++k) {
         if (!device_supports(m->ctx, static_cast<OpKind>(k))) return fail(err, ModelStatus::Unsupported, "htdemucs: this device lacks op %u", k);
     }
+    if (o.lanes > kHtdemucsMaxLanes) return fail(err, ModelStatus::InvalidArg, "htdemucs: at most %u lanes", kHtdemucsMaxLanes);
+    m->lane_count = o.lanes != 0u ? o.lanes : (m->ctx->device == Device::CPU ? 1u : kHtdemucsMaxLanes);
     ModelStatus st = open_file(m, path, o, err);
     if (st == ModelStatus::Ok) st = wrap_weights(m, err);
     if (st != ModelStatus::Ok) return st;
@@ -849,7 +887,9 @@ ModelStatus load(Htdemucs* m, const char* path, const HtdemucsLoadOptions& o, Mo
     if (st != ModelStatus::Ok) return st;
     if (!bind_all(m, true, &why)) return fail(err, why.status, "%s", why.text);
     if (!fill_positions(m)) return fail(err, ModelStatus::Unsupported, "htdemucs: positional embedding sizes");
-    if (stream_create(m->ctx, &m->stream) != DevStatus::Ok) return fail(err, ModelStatus::OutOfMemory, "htdemucs: %s", m->ctx->error);
+    for (uint32_t i = 0; i < m->lane_count; ++i) {
+        if (stream_create(m->ctx, &m->lanes[i].stream) != DevStatus::Ok) return fail(err, ModelStatus::OutOfMemory, "htdemucs: %s", m->ctx->error);
+    }
     return ModelStatus::Ok;
 }
 
@@ -875,7 +915,9 @@ ModelStatus htdemucs_load(const char* path, DeviceCtx* ctx, const HtdemucsLoadOp
 
 void htdemucs_destroy(Htdemucs* m) noexcept {
     if (m == nullptr) return;
-    if (m->stream != nullptr) stream_destroy(m->stream);
+    for (Lane& l : m->lanes) {
+        if (l.stream != nullptr) stream_destroy(l.stream);  // waits for its work
+    }
     if (m->arena.flags != 0u) buf_free(m->ctx, &m->arena);
     if (m->weights.flags != 0u) buf_free(m->ctx, &m->weights);
     io::weights_close(&m->file);
@@ -890,13 +932,52 @@ uint64_t htdemucs_arena_bytes(const Htdemucs* m) noexcept {
     assert(m != nullptr);
     return m->arena.bytes;
 }
-float* htdemucs_input(Htdemucs* m) noexcept {
+uint32_t htdemucs_lanes(const Htdemucs* m) noexcept {
     assert(m != nullptr);
-    return host(m, m->input);
+    return m->lane_count;
 }
-const float* htdemucs_output(const Htdemucs* m) noexcept {
-    assert(m != nullptr);
-    return host(m, m->output);
+float* htdemucs_input(Htdemucs* m, uint32_t lane) noexcept {
+    assert(m != nullptr && lane < m->lane_count);
+    return host(m, m->lanes[lane].input);
+}
+const float* htdemucs_output(const Htdemucs* m, uint32_t lane) noexcept {
+    assert(m != nullptr && lane < m->lane_count);
+    return host(m, m->lanes[lane].output);
+}
+
+ModelStatus htdemucs_begin(Htdemucs* m, uint32_t lane, ModelError* err) noexcept {
+    ModelError local;
+    if (err == nullptr) err = &local;
+    if (m == nullptr || lane >= m->lane_count || m->lanes[lane].busy) return fail(err, ModelStatus::InvalidArg, "htdemucs: null model or bad lane");
+    const HtdemucsConfig& c = m->cfg;
+    Lane* l = &m->lanes[lane];
+    if (!stft_all(m, l, c.audio_channels, false)) return fail(err, ModelStatus::DeviceError, "htdemucs: STFT failed");
+    normalize(host(m, l->x_in), 2ull * c.audio_channels * (c.nfft / 2u) * m->frames, &l->mean, &l->dev);
+    const uint64_t n = uint64_t{c.audio_channels} * c.segment;
+    std::memcpy(host(m, l->xt_in), host(m, l->input), static_cast<size_t>(n * sizeof(float)));
+    normalize(host(m, l->xt_in), n, &l->mean_t, &l->dev_t);
+    Graph g{m, l, l->stream, err};
+    if (!run_graph(&g)) {
+        (void)stream_reset(l->stream);
+        return err->status;
+    }
+    l->busy = true;
+    return ModelStatus::Ok;
+}
+
+ModelStatus htdemucs_end(Htdemucs* m, uint32_t lane, ModelError* err) noexcept {
+    ModelError local;
+    if (err == nullptr) err = &local;
+    if (m == nullptr || lane >= m->lane_count || !m->lanes[lane].busy) return fail(err, ModelStatus::InvalidArg, "htdemucs: null model or idle lane");
+    const HtdemucsConfig& c = m->cfg;
+    Lane* l = &m->lanes[lane];
+    l->busy = false;
+    if (!finish(m, l->stream, err)) {
+        (void)stream_reset(l->stream);
+        return err->status;
+    }
+    if (!stft_all(m, l, c.sources * c.audio_channels, true)) return fail(err, ModelStatus::DeviceError, "htdemucs: inverse STFT failed");
+    return ModelStatus::Ok;
 }
 
 void htdemucs_set_tap(Htdemucs* m, HtdemucsTapFn fn, void* user) noexcept {
@@ -906,22 +987,8 @@ void htdemucs_set_tap(Htdemucs* m, HtdemucsTapFn fn, void* user) noexcept {
 }
 
 ModelStatus htdemucs_forward(Htdemucs* m, ModelError* err) noexcept {
-    ModelError local;
-    if (err == nullptr) err = &local;
-    if (m == nullptr) return fail(err, ModelStatus::InvalidArg, "htdemucs: null model");
-    const HtdemucsConfig& c = m->cfg;
-    if (!stft_all(m, c.audio_channels, false)) return fail(err, ModelStatus::DeviceError, "htdemucs: STFT failed");
-    normalize(host(m, m->x_in), 2ull * c.audio_channels * (c.nfft / 2u) * m->frames, &m->mean, &m->dev);
-    const uint64_t n = uint64_t{c.audio_channels} * c.segment;
-    std::memcpy(host(m, m->xt_in), host(m, m->input), static_cast<size_t>(n * sizeof(float)));
-    normalize(host(m, m->xt_in), n, &m->mean_t, &m->dev_t);
-    Graph g{m, m->stream, err};
-    if (!run_graph(&g)) {
-        (void)stream_reset(m->stream);
-        return err->status;
-    }
-    if (!stft_all(m, c.sources * c.audio_channels, true)) return fail(err, ModelStatus::DeviceError, "htdemucs: inverse STFT failed");
-    return ModelStatus::Ok;
+    const ModelStatus st = htdemucs_begin(m, 0u, err);
+    return st == ModelStatus::Ok ? htdemucs_end(m, 0u, err) : st;
 }
 
 }  // namespace models

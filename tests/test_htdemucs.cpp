@@ -37,7 +37,7 @@ struct Fixture {
     Htdemucs* model = nullptr;
     ModelError err;
 
-    explicit Fixture(uint32_t workers = 0) {
+    explicit Fixture(uint32_t workers = 0, bolt::Device device = bolt::Device::CPU) {
         static int serial = 0;  // two fixtures of one test map different files
         const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
         path = (std::filesystem::temp_directory_path() / (std::string("bolt_htdemucs_") + info->name() + "_" + std::to_string(serial++) + ".boltw")).string();
@@ -47,7 +47,9 @@ struct Fixture {
             EXPECT_TRUE(scheduled);
             o.scheduler = &sched;
         }
-        EXPECT_EQ(device_open(bolt::Device::CPU, &o, &ctx), DevStatus::Ok);
+        const DevStatus st = device_open(device, &o, &ctx);
+        // No GPU on this machine: the caller sees a closed context.
+        EXPECT_TRUE(st == DevStatus::Ok || (device != bolt::Device::CPU && st == DevStatus::Unavailable)) << ctx.error;
     }
     ~Fixture() {
         htdemucs_destroy(model);
@@ -135,6 +137,34 @@ TEST(Htdemucs, TapSeesEveryLayerAndChangesNothing) {
     t.names.clear();
     EXPECT_EQ(f.forward(mix), plain);
     EXPECT_TRUE(t.names.empty());
+}
+
+// Every compiled GPU backend against the CPU and against itself (MAXX-108,
+// MAXX-109). The published weights are checked in test_htdemucs_weights.cpp.
+TEST(Htdemucs, GpusMatchTheCpu) {
+    Spec deeper;
+    deeper.depth = 3, deeper.nfft = 2048, deeper.layers = 2, deeper.channels = 4, deeper.bottom = 12, deeper.heads = 3, deeper.hidden = 18, deeper.seg_num = 5555;
+    uint32_t ran = 0;
+    for (bolt::Device d : {bolt::Device::Metal, bolt::Device::Vulkan}) {
+        if (!bolt::compute::device_compiled(d)) continue;
+        for (const Spec& s : {Spec{}, deeper}) {
+            Fixture cpu, gpu(3, d);
+            if (!gpu.ctx.open || !device_supports(&gpu.ctx, bolt::compute::OpKind::Gemm)) continue;
+            const Params p = make_params(s, 17);
+            const std::vector<float> mix = noise(size_t{s.audio} * s.segment(), 18), other = noise(size_t{s.audio} * s.segment(), 19);
+            ASSERT_EQ(cpu.load(p, make_config(s)), ModelStatus::Ok) << cpu.err.text;
+            ASSERT_EQ(gpu.load(p, make_config(s)), ModelStatus::Ok) << gpu.err.text;
+            const std::vector<float> want = cpu.forward(mix), got = gpu.forward(mix);
+            (void)gpu.forward(other);
+            const std::vector<float> again = gpu.forward(mix);
+            const double snr = snr_db(got.data(), D(want.begin(), want.end()).data(), want.size());
+            RecordProperty((std::string("snr_db_") + (d == bolt::Device::Metal ? "metal_" : "vulkan_") + std::to_string(s.depth)).c_str(), std::to_string(snr));
+            EXPECT_GT(snr, 100.0) << "device " << static_cast<int>(d) << " depth " << s.depth;
+            EXPECT_EQ(std::memcmp(got.data(), again.data(), got.size() * 4), 0) << "device " << static_cast<int>(d);
+            ++ran;
+        }
+    }
+    if (ran == 0) GTEST_SKIP() << "no GPU backend with a device";
 }
 
 TEST(Htdemucs, SilenceIsFinite) {
@@ -257,6 +287,49 @@ TEST(AllocCounter, SeesEveryKindOfAllocation) {
     if (!alloc_counter_sees_malloc()) return;  // operator new only on this platform
     EXPECT_GT(after_malloc, after_aligned);
     EXPECT_GT(after_port, after_malloc);
+}
+
+// The same bits with one chunk in flight and with two, and after a cancel
+// that leaves a chunk in flight, on every compiled backend.
+TEST(Separate, LanesDoNotChangeTheOutput) {
+    const Spec s;
+    const Params p = make_params(s, 12);
+    const uint64_t n = 5000;
+    const std::vector<float> mix = noise(2 * n, 13);
+    const float* in[2] = {mix.data(), mix.data() + n};
+    for (bolt::Device d : {bolt::Device::CPU, bolt::Device::Metal, bolt::Device::Vulkan}) {
+        if (!bolt::compute::device_compiled(d)) continue;
+        SCOPED_TRACE(static_cast<int>(d));
+        std::vector<float> first;
+        for (uint32_t lanes : {1u, 2u}) {
+            Fixture f(3, d);
+            if (!f.ctx.open || !device_supports(&f.ctx, bolt::compute::OpKind::Gemm)) continue;
+            HtdemucsLoadOptions lo;
+            lo.lanes = lanes;
+            ASSERT_EQ(f.load(p, make_config(s), true, WeightsLicence::Own, lo), ModelStatus::Ok) << f.err.text;
+            ASSERT_EQ(htdemucs_lanes(f.model), lanes);
+            EXPECT_EQ(htdemucs_end(f.model, 0, &f.err), ModelStatus::InvalidArg) << "idle lane";
+            EXPECT_EQ(htdemucs_begin(f.model, lanes, &f.err), ModelStatus::InvalidArg) << "no such lane";
+            std::vector<float> y(6 * n);
+            float* out[6];
+            for (size_t k = 0; k < 6; ++k) out[k] = y.data() + k * n;
+            Progress stop;
+            stop.stop_after = 2;
+            SeparateOptions o;
+            o.progress = &on_progress, o.user = &stop;
+            EXPECT_EQ(separate(f.model, in, n, out, o, &f.err), ModelStatus::Cancelled);
+            ASSERT_EQ(separate(f.model, in, n, out, {}, &f.err), ModelStatus::Ok) << f.err.text;
+            if (first.empty()) first = y;
+            EXPECT_EQ(std::memcmp(y.data(), first.data(), y.size() * 4), 0) << lanes << " lanes";
+            ASSERT_EQ(htdemucs_begin(f.model, 0, &f.err), ModelStatus::Ok);
+            EXPECT_EQ(htdemucs_begin(f.model, 0, &f.err), ModelStatus::InvalidArg) << "busy lane";
+            EXPECT_EQ(htdemucs_end(f.model, 0, &f.err), ModelStatus::Ok);
+        }
+    }
+    Fixture f;
+    HtdemucsLoadOptions lo;
+    lo.lanes = kHtdemucsMaxLanes + 1u;
+    EXPECT_EQ(f.load(p, make_config(s), true, WeightsLicence::Own, lo), ModelStatus::InvalidArg);
 }
 
 TEST(Separate, AllocatesNothingPerChunk) {

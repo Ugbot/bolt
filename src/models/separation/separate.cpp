@@ -42,15 +42,17 @@ uint64_t chunk_length(const Job& j, uint64_t offset) noexcept {
     return j.frames - offset < j.segment ? j.frames - offset : j.segment;
 }
 
+uint64_t chunk_count(const Job& j) noexcept { return (j.frames + j.stride - 1u) / j.stride; }
+
 // Samples of the track before the chunk at `offset` inside its segment.
 uint32_t lead_of(const Job& j, uint64_t length) noexcept {
     assert(length >= 1u && length <= j.segment);
     return (j.segment - static_cast<uint32_t>(length)) / 2u;
 }
 
-void fill_input(const Job& j, Htdemucs* model, uint64_t offset, uint64_t length) noexcept {
+void fill_input(const Job& j, Htdemucs* model, uint32_t lane, uint64_t offset, uint64_t length) noexcept {
     const int64_t start = static_cast<int64_t>(offset) - lead_of(j, length);
-    float* in = htdemucs_input(model);
+    float* in = htdemucs_input(model, lane);
     for (uint32_t c = 0; c < j.channels; ++c) {
         for (uint32_t i = 0; i < j.segment; ++i) {
             const int64_t at = start + i;
@@ -67,10 +69,10 @@ float weight_at(uint32_t segment, uint64_t i) noexcept {
     return static_cast<float>(i < half ? i + 1u : segment - i) / static_cast<float>(peak);
 }
 
-void overlap_add(const Job& j, const Htdemucs* model, uint64_t offset, uint64_t length) noexcept {
+void overlap_add(const Job& j, const Htdemucs* model, uint32_t lane, uint64_t offset, uint64_t length) noexcept {
     const uint32_t lead = lead_of(j, length);
     for (uint32_t p = 0; p < j.planes; ++p) {
-        const float* y = htdemucs_output(model) + uint64_t{p} * j.segment + lead;
+        const float* y = htdemucs_output(model, lane) + uint64_t{p} * j.segment + lead;
         float* o = j.out[p] + offset;
         for (uint64_t i = 0; i < length; ++i) o[i] += weight_at(j.segment, i) * y[i];
     }
@@ -96,17 +98,18 @@ ModelStatus fail(ModelError* err, ModelStatus status, const char* text) noexcept
     return status;
 }
 
-// The chunk at `offset`: its forward pass, in the model's own memory.
-ModelStatus run_chunk(const Job& j, Htdemucs* model, uint64_t offset, ModelError* err) noexcept {
+// Starts the chunk at `offset` on one of the model's lanes.
+ModelStatus begin_chunk(const Job& j, Htdemucs* model, uint32_t lane, uint64_t offset, ModelError* err) noexcept {
     assert(offset < j.frames);
-    fill_input(j, model, offset, chunk_length(j, offset));
-    return htdemucs_forward(model, err);
+    fill_input(j, model, lane, offset, chunk_length(j, offset));
+    return htdemucs_begin(model, lane, err);
 }
 
 // Adds a finished chunk to the output. Chunks must come in track order.
-ModelStatus commit_chunk(const Job& j, const Htdemucs* model, uint64_t offset, const SeparateOptions& options, ModelError* err) noexcept {
+ModelStatus commit_chunk(const Job& j, const Htdemucs* model, uint32_t lane, uint64_t offset, const SeparateOptions& options,
+                         ModelError* err) noexcept {
     assert(offset < j.frames);
-    overlap_add(j, model, offset, chunk_length(j, offset));
+    overlap_add(j, model, lane, offset, chunk_length(j, offset));
     const uint64_t done = offset + j.stride < j.frames ? offset + j.stride : j.frames;
     finish(j, offset, done);  // no later chunk reaches these
     if (options.progress != nullptr && !options.progress(options.user, done, j.frames)) {
@@ -153,12 +156,13 @@ void lane_task(void* user, uint32_t begin, uint32_t end, uint32_t) noexcept {
     for (uint64_t k = l.next.fetch_add(1u); k < l.chunks; k = l.next.fetch_add(1u)) {
         const uint64_t offset = k * l.j->stride;
         ModelError why;
-        ModelStatus st = l.stop.load() ? ModelStatus::Cancelled : run_chunk(*l.j, model, offset, &why);
+        ModelStatus st = l.stop.load() ? ModelStatus::Cancelled : begin_chunk(*l.j, model, 0u, offset, &why);
+        if (st == ModelStatus::Ok) st = htdemucs_end(model, 0u, &why);
         for (uint64_t t = l.turn.load(std::memory_order_acquire); t != k; t = l.turn.load(std::memory_order_acquire)) {
             l.turn.wait(t, std::memory_order_acquire);
         }
         if (!l.stop.load()) {
-            if (st == ModelStatus::Ok) st = commit_chunk(*l.j, model, offset, *l.options, &why);
+            if (st == ModelStatus::Ok) st = commit_chunk(*l.j, model, 0u, offset, *l.options, &why);
             if (st != ModelStatus::Ok) {
                 l.status = st;
                 if (l.err != nullptr) *l.err = why;
@@ -176,10 +180,24 @@ ModelStatus separate(Htdemucs* model, const float* const* mix, uint64_t frames, 
                      const SeparateOptions& options, ModelError* err) noexcept {
     Job j{};
     ModelStatus st = begin(model, mix, frames, out, options, &j, err);
-    for (uint64_t offset = 0; st == ModelStatus::Ok && offset < frames; offset += j.stride) {
-        st = run_chunk(j, model, offset, err);
-        if (st == ModelStatus::Ok) st = commit_chunk(j, model, offset, options, err);
+    if (st != ModelStatus::Ok) return st;
+    // Up to `lanes` chunks are in flight: [ended, begun). They end in track
+    // order, so the sums do not depend on the lane count.
+    const uint64_t chunks = chunk_count(j);
+    const uint32_t lanes = htdemucs_lanes(model);
+    uint64_t begun = 0, ended = 0;
+    while (st == ModelStatus::Ok && ended < chunks) {
+        if (begun < chunks && begun - ended < lanes) {
+            st = begin_chunk(j, model, static_cast<uint32_t>(begun % lanes), begun * j.stride, err);
+            if (st == ModelStatus::Ok) ++begun;
+            continue;
+        }
+        const uint32_t lane = static_cast<uint32_t>(ended % lanes);
+        st = htdemucs_end(model, lane, err);
+        if (st == ModelStatus::Ok) st = commit_chunk(j, model, lane, ended * j.stride, options, err);
+        ++ended;
     }
+    for (; ended < begun; ++ended) (void)htdemucs_end(model, static_cast<uint32_t>(ended % lanes), nullptr);  // after a failure
     return st;
 }
 
@@ -199,7 +217,7 @@ ModelStatus separate_lanes(Htdemucs* const* models, uint32_t lanes, Scheduler* p
     Job j{};
     const ModelStatus st = begin(models[0], mix, frames, out, options, &j, err);
     if (st != ModelStatus::Ok) return st;
-    Lanes l{&j, models, &options, err, (frames + j.stride - 1u) / j.stride};
+    Lanes l{&j, models, &options, err, chunk_count(j)};
     pool->submit_range(&lane_task, &l, lanes < l.chunks ? lanes : static_cast<uint32_t>(l.chunks), 1u);
     pool->wait_all();
     assert(l.turn.load() == l.chunks);
