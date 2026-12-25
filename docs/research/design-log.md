@@ -2770,3 +2770,12 @@ subgroup sizes differ between drivers, which would tie the summation order to th
 weights (optional; `unpackHalf2x16` does it); GLSL generated from the MSL (the two languages' matrix code has nothing
 in common). What would flip it: measurements on a native driver that show the tiles are too slow, which would add a
 cooperative-matrix variant beside them.
+
+## 2026-12-25 / Convolver: uniform partitions with the products done a block ahead (MAXX-65)
+
+`include/bolt/kernels/dsp/convolver.h`. Chosen: one partition size, the first block of taps summed directly, every product
+that does not need the newest block spread over the block before. Alternatives: non-uniform partitions (fewer products for
+long responses, but the large FFTs have to be cut up or moved to another thread to keep the work even); all products at the
+boundary (the usual form, one spike per block that grows with the response); a block of added latency instead of the
+direct head. What would flip it: many responses of several seconds at once. At 48000 taps the products are nearly all of the
+197 ns per sample.

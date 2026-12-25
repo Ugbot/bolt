@@ -138,5 +138,20 @@ inline constexpr uint32_t kPairMaxFanOut = 64u;
 inline constexpr uint32_t kQuadMaxCandidates = 64u;
 inline constexpr uint32_t kQuadMaxPerRoot = 2048u;
 
+// ---- convolution (convolver.h, MAXX-65) ---------------------------------------
+
+// Partition length: half of a real FFT size.
+inline constexpr uint32_t kConvMinBlock = 1u << (kRealFftMinLog2 - 1u);
+inline constexpr uint32_t kConvMaxBlock = 1u << (kRealFftMaxLog2 - 1u);
+// Longest response: 2^24 taps is 5.8 minutes at 48 kHz.
+inline constexpr uint32_t kConvMaxTaps = 1u << 24;
+inline constexpr uint32_t kConvMaxFadeBlocks = 1u << 16;
+
+// ---- NMF (nmf.h, MAXX-65) --------------------------------------------------------
+
+inline constexpr uint32_t kNmfMaxBands = 8192u;
+inline constexpr uint32_t kNmfMaxParts = 256u;
+inline constexpr uint32_t kNmfMaxFrames = 1u << 20;
+
 }  // namespace dsp
 }  // namespace bolt

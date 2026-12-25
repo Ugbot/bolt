@@ -10,6 +10,7 @@ or plan prose. New topic → new file + add an entry below.
 
 ## Index
 
+- [2026-12-25-dsp-convolver-and-nmf.md](2026-12-25-dsp-convolver-and-nmf.md) — MAXX-65: `kernels/dsp/convolver.h` (partitioned FFT convolution, zero latency, products spread over the block before, crossfaded change of response) and `kernels/dsp/nmf.h` (partially fixed KL NMF); accuracy against direct convolution and a reference factorisation, M5 Max speed.
 - [2026-12-24-htdemucs-oracle-and-cpu-speed.md](2026-12-24-htdemucs-oracle-and-cpu-speed.md) — MAXX-110/107: a demucs.cpp reference without PyTorch and its three departures from the published network, parity (82 dB or better), SME2 GEMM, blocked convolution, chunks in flight; 20 s per 4-minute track reached in some runs only.
 - [2026-12-24-nn-ops-gpu.md](2026-12-24-nn-ops-gpu.md) — MAXX-108/109: the NN ops and HTDemucs on Metal and Vulkan: shared GPU plan, 16x32 SIMD-group tiles, streaming-softmax attention, double-single norms, two chunks in flight; accuracy against the CPU and timings on a loaded M5 Max (Vulkan through MoltenVK only).
 - [2026-12-23-htdemucs-forward.md](2026-12-23-htdemucs-forward.md) — MAXX-107: HTDemucs forward pass and overlap-add separation (`bolt::models`), one arena, checked against a double-precision port.
