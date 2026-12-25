@@ -482,9 +482,11 @@ bolt_apply_hardening(test_bolt_dsp_stretch)
 add_test(NAME test_bolt_dsp_stretch COMMAND test_bolt_dsp_stretch)
 
 # Per-sample DSP blocks (MAXX-35, MAXX-63: SVF modes, LR4), the vocal kernels (MAXX-63: pYIN,
-# TD-PSOLA, cepstral envelope) and fingerprinting (MAXX-81: peaks2d, pair_hash, quad_hash).
+# TD-PSOLA, cepstral envelope), fingerprinting (MAXX-81: peaks2d, pair_hash, quad_hash), and partitioned
+# convolution and NMF (MAXX-65).
 # Header-only, like the rest of kernels/dsp.
-foreach(_dsp_test IN ITEMS test_bolt_dsp_blocks test_bolt_dsp_voice test_bolt_dsp_fingerprint)
+foreach(_dsp_test IN ITEMS test_bolt_dsp_blocks test_bolt_dsp_voice test_bolt_dsp_fingerprint
+                          test_bolt_dsp_convolver)
     add_executable(${_dsp_test} ${_dsp_test}.cpp)
     target_link_libraries(${_dsp_test} PRIVATE bolt::kernels GTest::gtest GTest::gtest_main)
     bolt_apply_hardening(${_dsp_test})

@@ -5,18 +5,21 @@
 // and real-input, sizes 256..8192. Plus biquad and SVF throughput in
 // samples/s (one channel, 512-sample blocks), the LR4 crossover, and the
 // vocal kernels (pYIN, TD-PSOLA, cepstral envelope; MAXX-63) and fingerprint
-// kernels (peaks, pair and quad hashes, scalar and default ISA; MAXX-81). Best-of-N timing, 1 thread.
+// kernels (peaks, pair and quad hashes, scalar and default ISA; MAXX-81), the partitioned convolver and
+// NMF (MAXX-65). Best-of-N timing, 1 thread.
 //
 // Usage: bench_dsp [reps]   (default 7 timed repeats per row)
 
 #include "bolt/bolt_port.h"
 #include "bolt/kernels/dsp/biquad.h"
 #include "bolt/kernels/dsp/cepstral_envelope.h"
+#include "bolt/kernels/dsp/convolver.h"
 #include "bolt/kernels/dsp/crossover.h"
 #include "bolt/kernels/dsp/fft.h"
 #include "bolt/kernels/dsp/fft_vdsp.h"
 #include "bolt/kernels/dsp/fdn8.h"
 #include "bolt/kernels/dsp/hilbert.h"
+#include "bolt/kernels/dsp/nmf.h"
 #include "bolt/kernels/dsp/oversample.h"
 #include "bolt/kernels/dsp/pair_hash.h"
 #include "bolt/kernels/dsp/pitch_shifter.h"
@@ -264,6 +267,43 @@ void bench_voice() {
     std::printf("cepstral    %7.2f us/envelope, n_fft 2048, %u refinements\n", ce / 1e3, it);
 }
 
+// Blocks of 64 in calls of 64: each call does the same work once the response is full.
+template <class Isa>
+void bench_convolver() {
+    for (const uint32_t taps : {1024u, 4096u, 48000u}) {
+        bolt::Arena arena;
+        const uint32_t parts = conv_parts(64u, taps);
+        RealFftPlan* plan = make_real_fft_plan(&arena, 128u);
+        Convolver* c = make_convolver(&arena, plan, parts);
+        ConvIr* ir = make_conv_ir(&arena, 64u, parts);
+        std::vector<float> h(taps), scratch(128u), x(64u), y(64u);
+        fill(h, 9);
+        fill(x, 10);
+        conv_ir_load(ir, plan, scratch.data(), h.data(), taps);
+        conv_reset(c, ir);
+        const double ns = time_ns(4u * parts + 1000u, [&] {
+            conv_process_isa<Isa>(c, x.data(), y.data(), 64u);
+            do_not_optimize(y[0]);
+        });
+        std::printf("convolver   %-6s  %6u taps  %7.2f ns/sample\n", Isa::kName, taps, ns / 64.0);
+    }
+}
+
+void bench_nmf() {
+    constexpr uint32_t kBands = 64u, kFrames = 512u, kRounds = 25u;
+    bolt::Arena arena;
+    Nmf* m = make_nmf(&arena, kBands, kFrames, 3u, 4u);
+    std::vector<float> v(kBands * kFrames);
+    fill(v, 11);
+    for (float& x : v) x = x < 0.0f ? -x : x;
+    const double ns = time_ns(3u, [&] {
+        nmf_run(m, v.data(), kFrames, kRounds, 1u);
+        do_not_optimize(m->h[0]);
+    });
+    std::printf("nmf         %u bands, 7 parts: %.1f ns per frame, part and round\n", kBands,
+                ns / (kFrames * 7.0 * kRounds));
+}
+
 // 16 kHz, 1024-point frames, hop 128: the front end music-maxxing specifies.
 template <class Isa>
 void bench_fingerprint() {
@@ -331,8 +371,11 @@ int main(int argc, char** argv) {
     bench_crossover();
     bench_blocks();
     bench_voice();
+    bench_nmf();
+    bench_convolver<IsaScalar>();
     bench_fingerprint<IsaScalar>();
 #if BOLT_DSP_HAS_NEON
+    bench_convolver<IsaNeon>();
     bench_fingerprint<IsaNeon>();
 #endif
     return 0;
