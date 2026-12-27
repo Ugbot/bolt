@@ -236,6 +236,18 @@ TEST(BoltTextNumfmt, ToCharAndToNumber) {
     EXPECT_EQ(tx::numfmt_parse("S", 1, &f), tx::NumFmtErr::WrongNumDigit);
 }
 
+TEST(BoltUrl, EncodeForUri) {
+    char out[64];
+    const std::string in = "a b/c?d=e&f~g*-._\xC3\xA9";
+    const std::string want = "a%20b%2Fc%3Fd%3De%26f~g%2A-._%C3%A9";
+    const int64_t w = ur::encode_for_uri(in.data(), L(in), out, sizeof(out));
+    ASSERT_GT(w, 0);
+    EXPECT_EQ(std::string(out, static_cast<size_t>(w)), want);
+    EXPECT_EQ(ur::encode_for_uri(in.data(), L(in), out, static_cast<uint32_t>(want.size())), w);
+    EXPECT_EQ(ur::encode_for_uri(in.data(), L(in), out, static_cast<uint32_t>(want.size()) - 1u), tx::kTextOverflow);
+    EXPECT_EQ(ur::encode_for_uri("", 0, out, 0), 0);
+}
+
 TEST(BoltUrl, EncodeDecodeParse) {
     char out[128];
     int64_t w = ur::url_encode("a b&c=d/\xC3\xA9~*-._", 15, out, sizeof(out));

@@ -60,6 +60,22 @@ inline int64_t url_encode(const char* s, uint32_t len, char* out, uint32_t cap) 
     return static_cast<int64_t>(w);
 }
 
+// fn:encode-for-uri: every octet but the RFC 3986 unreserved ones (ALPHA DIGIT - _ . ~) as %HH.
+inline int64_t encode_for_uri(const char* s, uint32_t len, char* out, uint32_t cap) noexcept {
+    assert(s != nullptr || len == 0);
+    assert(out != nullptr || len == 0);
+    static const char kHex[] = "0123456789ABCDEF";
+    uint64_t w = 0;
+    for (uint32_t i = 0; i < len; ++i) {                         // bounded: len
+        const uint8_t b = static_cast<uint8_t>(s[i]);
+        const bool keep = b != '*' && (encode_keeps(b) || b == '~');
+        if (w + (keep ? 1u : 3u) > cap) return kTextOverflow;
+        if (keep) { out[w++] = static_cast<char>(b); continue; }
+        out[w++] = '%'; out[w++] = kHex[b >> 4]; out[w++] = kHex[b & 15u];
+    }
+    return static_cast<int64_t>(w);
+}
+
 namespace detail {
 inline int hexval(uint8_t c) noexcept {
     if (c >= '0' && c <= '9') return c - '0';
