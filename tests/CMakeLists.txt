@@ -2809,10 +2809,13 @@ target_link_libraries(test_bolt_regex_re2
 bolt_apply_hardening(test_bolt_regex_re2)
 add_test(NAME test_bolt_regex_re2 COMMAND test_bolt_regex_re2)
 
-# G2CHK-341: the capture-group backtracking engine vs DuckDB (RE2) answers.
+# G2CHK-341 / G2CHK-1487: the capture-group backtracking engine vs DuckDB (RE2)
+# answers and random patterns vs Python, Go and Java.
 add_executable(test_bolt_regex_backtrack test_bolt_regex_backtrack.cpp)
 target_link_libraries(test_bolt_regex_backtrack
     PRIVATE bolt::bolt GTest::gtest GTest::gtest_main)
+target_compile_definitions(test_bolt_regex_backtrack PRIVATE
+    BOLT_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 bolt_apply_hardening(test_bolt_regex_backtrack)
 add_test(NAME test_bolt_regex_backtrack COMMAND test_bolt_regex_backtrack)
 
