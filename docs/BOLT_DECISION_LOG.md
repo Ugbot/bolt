@@ -451,6 +451,7 @@ Python `re` (`tests/gen_regex_backtrack_cases.py`).
 **Accepted costs:** compiling takes 34 ns against 19 for a one-character pattern and 216 against 63 for
 `^((\w+)\s*=\s*([^;]*);?\s*)*$`; it runs once per plan, and per row only in `parse_url` with a key. `^` alone is up to 1 ns slower
 per search (3.8 against 3.0 ns). `^$` was too, until patterns that begin with `$` stopped trying starts further than a line
-terminator from the end: 1.4 ns against 3.3 on 5 to 13 bytes.
-**Not done:** alternation (G2CHK-1133); Java's stale captures of a fixed-length repeated group inside another repeated group.
+terminator from the end: 1.4 ns against 3.3 on 5 to 13 bytes. On an empty text `^$` and `$` stay up to 0.9 ns
+slower (4.4 against 3.6, 3.75 against 3.4).
+**Not done:** alternation (G2CHK-1133; it has to revisit `kEmptyLast`, since `(|a)` matches "" before it takes text); Java's stale captures of a fixed-length repeated group inside another repeated group.
 **What would flip it:** a captureless caller should prefer the linear `re2_search`; a capture-tracking NFA would replace this one.
