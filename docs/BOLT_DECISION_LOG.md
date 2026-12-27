@@ -420,3 +420,19 @@ and caps one op's range at `caps.max_binding_bytes`, refused at record time. (4)
 device.h and enforced by an atomic busy flag (overlapping calls get BadState) rather than a queue mutex and
 per-stream staging: the layer stays lock-free and a caller that wants sharing serialises or opens a context per
 thread. What would flip (5): a real workload with two producers on one GPU queue.
+
+### Decision: the backtracking regex tries every repetition of a group (G2CHK-1487, 2026-12-27)
+
+**Problem:** `regex_search` ran a repeated group's body as an isolated sub-match and kept its first way through, so
+`([^ab ]+){2}$`, `((?:B?)+)a` and `^a(a{1,2}){2}` missed texts they match, and failed attempts left captures behind.
+
+**Decision:** one matcher for all patterns (`kernels/detail/bolt_regex_match.inc`): a loop over the nodes with an explicit stack
+of choice points in the frame, replacing the recursion. Tiger bounds: steps per start, `kRegexMaxChoicePoints` entries, both
+loud (`MatchResult::exhausted`). Trying everything makes nested repeats exponential, so failed (group, repetition, position)
+states are remembered in `kRegexMemoBits` of frame memory, as RE2's BitState does; only patterns with a group that can repeat
+carry that frame (26 KB).
+**Captures of an empty repetition** follow the flavor: RE2 drops one after the mandatory copies (`(a*)+` on "aa" captures "aa"),
+Java keeps it (""). RE2 also never repeats a lazy choice at one position (`kLazyOnce`). Oracles: Go regexp, `java.util.regex`,
+Python `re` (`tests/gen_regex_backtrack_cases.py`).
+**Not done:** alternation (G2CHK-1133); Java's stale captures of a fixed-length repeated group inside another repeated group.
+**What would flip it:** a captureless caller should prefer the linear `re2_search`; a capture-tracking NFA would replace this one.

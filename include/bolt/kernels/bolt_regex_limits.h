@@ -13,11 +13,26 @@ namespace regex {
 // a count above 1000 with "invalid repetition size"; so does this one.
 constexpr uint16_t kRegexMaxRepeat = 1000;
 
-// Repetitions of a quantified GROUP the matcher can backtrack over (one
-// int32 end offset each, on the stack of that group's frame). A {m,...} group
-// whose m exceeds this is refused at compile; a match that needs more is a
-// loud exhaustion (MatchResult::exhausted), never a shorter match.
+// Largest m of a repeated GROUP, (..){m} or (..){m,}: refused at compile above
+// it. A group may match more often than this; kRegexMaxChoicePoints bounds it.
 constexpr int32_t kRegexMaxGroupReps = 256;
+
+// Nesting depth of groups; a deeper pattern is refused at compile.
+constexpr int kRegexMaxGroupDepth = 8;
+
+// Choice points and undo records of one search over a pattern with a repeated
+// group (16 bytes each, in the matcher's frame, so 16 KiB: the largest stack
+// array the limits lint allows). A repetition takes one, plus one per capture
+// and one per backtrackable atom inside it: `(ab)+` matches 1022 repetitions,
+// `((\w+)=(\w+)&?)+` 170. Past it the search is MatchResult::exhausted.
+constexpr int32_t kRegexMaxChoicePoints = 1024;
+
+// Bits a search has to remember what failed, which keeps nested repeats like
+// `(\w+\s?)*$` polynomial. `(..)*` takes one bit per text byte, `(..){m,n}` n,
+// an unbounded atom inside a repeated group 64 in all; a group inside `{m,n}`
+// takes n times that. What does not fit is matched without, bounded by the step
+// budget, except a lazy choice whose answer needs it (kLazyOnce): exhausted.
+constexpr uint32_t kRegexMemoBits = 1u << 16;
 
 // Floor of the per-search backtracking step budget (added to the
 // per-byte budget), so short inputs with counted repeats are not starved.

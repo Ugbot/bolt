@@ -1,10 +1,13 @@
 // test_bolt_regex_backtrack.cpp — the capture-group backtracking engine
 // (regex_compile / regex_search / regex_substitute) against DuckDB 1.5.5
-// (RE2) answers for the same pattern and text (G2CHK-341).
+// (RE2) answers for the same pattern and text (G2CHK-341), and repeated groups
+// against Python re, Go regexp and java.util.regex (G2CHK-1487).
 
 #include "bolt/kernels/bolt_regex.h"
 
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <gtest/gtest.h>
 
@@ -100,15 +103,18 @@ TEST(RegexBacktrack, UnsupportedSyntaxIsRefusedNotReadAsLiteral) {
     }
 }
 
-TEST(RegexBacktrack, GroupRepetitionsPastTheCapAreExhaustionNotNoMatch) {
+// One stack entry per repetition of (ab)+, one for the capture, and one to see
+// that no further repetition follows.
+TEST(RegexBacktrack, GroupRepetitionsPastTheStackAreExhaustionNotNoMatch) {
+    const size_t most = static_cast<size_t>(kRegexMaxChoicePoints) - 2u;
     std::string text;
-    for (int i = 0; i < kRegexMaxGroupReps + 10; ++i) text += "ab";
+    for (size_t i = 0; i <= most; ++i) text += "ab";
     CompiledPattern cp;
     ASSERT_TRUE(regex_compile("^(ab)+$", 7, &cp));
     MatchResult mr;
     EXPECT_FALSE(regex_search(&cp, text.data(), static_cast<int32_t>(text.size()), &mr));
     EXPECT_TRUE(mr.exhausted);
-    text.resize(static_cast<size_t>(kRegexMaxGroupReps) * 2u);
+    text.resize(most * 2u);
     EXPECT_TRUE(regex_search(&cp, text.data(), static_cast<int32_t>(text.size()), &mr));
     EXPECT_FALSE(mr.exhausted);
 }
@@ -181,6 +187,137 @@ TEST(RegexJava, SearchFromKeepsTheStartAnchor) {
     ASSERT_TRUE(regex_compile_java("a", 1, &cp));
     ASSERT_TRUE(regex_search_from(&cp, "aba", 3, 1, &mr));
     EXPECT_EQ(mr.g_start[0], 2);
+}
+
+// ---- repeated groups (G2CHK-1487) ----
+
+// "start end" of the match and of each group, "-" for no match, "exhausted".
+std::string spans(const std::string& pat, const std::string& text, bool java) {
+    CompiledPattern cp;
+    if (!regex_compile_flavor(pat.data(), static_cast<uint32_t>(pat.size()), &cp, java)) return "refused";
+    MatchResult mr;
+    const bool hit = regex_search(&cp, text.data(), static_cast<int32_t>(text.size()), &mr);
+    if (mr.exhausted) return hit ? "exhausted and matched" : "exhausted";
+    if (!hit) return "-";
+    std::string out;
+    for (int g = 0; g <= cp.n_groups; ++g) {
+        if (g > 0) out += ' ';
+        out += std::to_string(mr.g_start[g]) + ' ' + std::to_string(mr.g_end[g]);
+    }
+    return out;
+}
+
+struct Spans { const char* pat; const char* text; const char* want; };
+
+// Go regexp (RE2's answers); DuckDB 1.4.5 agrees on the text of group 1.
+const Spans kRepeated[] = {
+    {"([^ab ]+){2}$", "xyz", "0 3 2 3"},
+    {"((?:B?)+)a", "Ba", "0 2 0 1"},
+    {"^a(a{1,2}){2}", "aaa", "0 3 2 3"},
+    {"^(a+){3}$", "aaaaa", "0 5 4 5"},
+    {"^(a+?){2}$", "aaaaa", "0 5 1 5"},
+    {"^((a{1,2}){2}b)+$", "aabaaab", "0 7 3 7 5 6"},
+    {"^(?:(a)|)", "a", "refused"},
+    {"(?:(a)?b)*", "abb", "0 3 0 1"},        // a repetition without (a) keeps the last one's
+    {"^(?:(b)){0,2}", "a", "0 0 -1 -1"},     // a repetition that failed leaves nothing
+    {"((a))*($)", "a ", "2 2 -1 -1 -1 -1 2 2"},
+    {"(a*)+", "b", "0 0 0 0"},
+    {"(a*)+", "aa", "0 2 0 2"},
+    {"(a*)*", "b", "0 0 0 0"},
+    {"(a*){2,}", "aa", "0 2 2 2"},
+    {"(a?\?)+$", "a", "0 1 0 1"},
+    {"(a?\?){0,3}$", "a", "0 1 0 1"},
+    {"(a*?)+$", "aa", "0 2 0 2"},
+    {"(^){2}$", "", "0 0 0 0"},
+    {"^(\\w{2,3})+?$", "abcde", "0 5 3 5"},
+};
+
+// java.util.regex, JDK 21: an empty repetition is kept.
+const Spans kRepeatedJava[] = {
+    {"([^ab ]+){2}$", "xyz", "0 3 2 3"},
+    {"((?:B?)+)a", "Ba", "0 2 0 1"},
+    {"^a(a{1,2}){2}", "aaa", "0 3 2 3"},
+    {"(a*)+", "b", "0 0 0 0"},
+    {"(a*)+", "aa", "0 2 2 2"},
+    {"(a?\?)+$", "a", "0 1 1 1"},
+    {"(a?\?){3}$", "a", "0 1 1 1"},
+    {"(?:(a)?b)*", "abb", "0 3 0 1"},
+};
+
+TEST(RegexRepeatedGroup, AgreesWithRE2) {
+    for (const Spans& c : kRepeated) {
+        EXPECT_EQ(spans(c.pat, c.text, false), c.want) << "/" << c.pat << "/ on '" << c.text << "'";
+    }
+}
+
+TEST(RegexRepeatedGroup, AgreesWithJava) {
+    for (const Spans& c : kRepeatedJava) {
+        EXPECT_EQ(spans(c.pat, c.text, true), c.want) << "/" << c.pat << "/ on '" << c.text << "'";
+    }
+}
+
+// Exponential for a backtracker without the memo; each answers, and says no.
+TEST(RegexRepeatedGroup, NestedRepeatsWithoutAMatchStayPolynomial) {
+    const std::string a = std::string(200, 'a') + "!";
+    for (const char* p : {"^(a+)+$", "^(a*)*$", "^(\\w+\\s?)*$", "^((a{1,2}){1,2})*$", "^(a+){2,30}$",
+                          "^((a?)+)+$", "^(a+?)+?$", "^((a*?)*?b?)*$"}) {
+        EXPECT_EQ(spans(p, a, false), "-") << p;
+        EXPECT_EQ(spans(p, a, true), "-") << p;
+    }
+}
+
+// Past the memo, the stack or the steps, the search says so.
+TEST(RegexRepeatedGroup, PastTheBoundsTheSearchIsExhaustedNotNoMatch) {
+    const std::string a = std::string(kRegexMemoBits, 'a') + "!";
+    for (const char* p : {"^(aa?)+$", "^(a{1,2}){2,1000}$", "^(a?\?)+$", "^(?:a?){3,}$"}) {
+        EXPECT_EQ(spans(p, a, false), "exhausted") << p;
+        EXPECT_EQ(spans(p, a, true), "exhausted") << p;
+    }
+    EXPECT_EQ(spans("^(a+)+$", a, false), "-");
+    const std::string yes = "0 " + std::to_string(kRegexMemoBits) + " 0 " + std::to_string(kRegexMemoBits);
+    EXPECT_EQ(spans("^(a+)+!", a, false), "0 " + std::to_string(kRegexMemoBits + 1) + yes.substr(yes.find(" 0 ")));
+}
+
+TEST(RegexRepeatedGroup, LargestPatternsStayInBounds) {
+    std::string nested;
+    for (int i = 0; i < kRegexMaxGroupDepth; ++i) nested += "(?:";
+    nested += "a";
+    for (int i = 0; i < kRegexMaxGroupDepth; ++i) nested += "){0,2}";
+    EXPECT_EQ(spans(nested, "aaaa", false), "0 4");
+    EXPECT_EQ(spans(nested, "aaaa", true), "0 4");
+    EXPECT_EQ(spans("(?:" + nested + ")", "aaaa", false), "refused");
+    for (size_t at; (at = nested.find(",2}")) != std::string::npos;) nested.replace(at, 3, ",1000}");
+    EXPECT_EQ(spans(nested, "aaaa", false), "exhausted");
+    std::string wide;
+    for (int i = 0; i < kMaxNodes / 2; ++i) wide += "(?:){0,2}";   // every node a repeated group
+    EXPECT_EQ(spans(wide, "a", false), "0 0");
+    EXPECT_EQ(spans("(?:a{0,2}){0,100}b", "aaaaaaaaaaaaaaaaaaaaaaaa", false), "-");
+}
+
+// tests/gen_regex_backtrack_cases.py: its header says what is compared. The
+// committed file is a sample; BOLT_REGEX_CASES names a larger one.
+TEST(RegexRepeatedGroup, RandomPatternsAgreeWithPythonGoAndJava) {
+    const char* other = std::getenv("BOLT_REGEX_CASES");
+    const std::string path = other != nullptr ? other : BOLT_TEST_DATA_DIR "/regex_backtrack_cases.txt";
+    std::ifstream in(path);
+    ASSERT_TRUE(in.good()) << "missing " << path;
+    size_t rows = 0, wrong = 0;
+    for (std::string line; std::getline(in, line); ++rows) {
+        const size_t p = line.find('\t') + 1, t = line.find('\t', p) + 1, w = line.find('\t', t) + 1;
+        ASSERT_TRUE(p > 0 && t > p && w > t) << line;
+        const std::string oracle = line.substr(0, p - 1), pat = line.substr(p, t - 1 - p), want = line.substr(w);
+        std::string text = line.substr(t, w - 1 - t);
+        for (size_t at; (at = text.find("\\n")) != std::string::npos;) text.replace(at, 2, "\n");
+        std::string got = spans(pat, text, oracle.rfind("java", 0) == 0);
+        if (oracle.back() == '0' && got.rfind(want + " ", 0) == 0) got = want;   // only the start of the answer
+        if (got != want && ++wrong <= 20) {
+            ADD_FAILURE() << oracle << " /" << pat << "/ on '" << line.substr(t, w - 1 - t) << "': want " << want
+                          << ", got " << got;
+        }
+    }
+    EXPECT_EQ(wrong, 0u);
+    EXPECT_GE(rows, 4000u);
+    RecordProperty("pairs", static_cast<int>(rows));
 }
 
 }  // namespace

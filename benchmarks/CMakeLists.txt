@@ -116,6 +116,12 @@ endif()
 bolt_apply_hardening(bench_utf8)
 bolt_apply_bench_tuning(bench_utf8)
 
+# The capture-group backtracking regex over URL / log rows (G2CHK-1487).
+add_executable(bench_regex_backtrack bench_regex_backtrack.cpp)
+target_link_libraries(bench_regex_backtrack PRIVATE bolt::bolt)
+bolt_apply_hardening(bench_regex_backtrack)
+bolt_apply_bench_tuning(bench_regex_backtrack)
+
 # -----------------------------------------------------------------------
 # K-JOIN-MM: chained hash-join multi-match + composite-key microbench.
 # -----------------------------------------------------------------------
