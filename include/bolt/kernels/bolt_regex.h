@@ -34,10 +34,12 @@
 //
 // Compile once (at SQL lowering / plan-build time, NOT per row) into a
 // fixed-size CompiledPattern; match/substitute run per row against that
-// compiled form — no per-row parsing, no per-row allocation. Backtracking
-// is bounded by an explicit step budget (Tiger Style: no unbounded work) —
-// a pathological pattern/input combination sets MatchResult::exhausted,
-// which callers turn into an error rather than a "no match".
+// compiled form — no per-row parsing, no per-row allocation. Every way through
+// every repetition is tried, in RE2's (or Java's) priority order, with the
+// captures of the last repetition (detail/bolt_regex_match.inc). Steps and
+// stack are bounded: a pathological pattern/input combination sets
+// MatchResult::exhausted, which callers turn into an error rather than a "no
+// match".
 //
 // Tiger Style: noexcept, no exceptions, no heap allocation, fixed caps,
 // >=2 asserts/fn, functions <=70 lines (split via small helpers where the
@@ -56,6 +58,7 @@
 #pragma once
 
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -71,10 +74,8 @@ constexpr int      kMaxNodes       = 64;   // compiled pattern node cap
 constexpr int      kMaxGroups      = 10;   // group 0 = whole match, 1..9 = \N
 constexpr int      kMaxClassRanges = 8;    // ranges per character class
 constexpr uint16_t kUnbounded      = 0xFFFFu;
-// Backtracking step budget: bounds worst-case work to a linear multiple of
-// input length rather than true exponential blowup. Generous for realistic
-// (URL/text) inputs and patterns; exceeding it means "give up, no match" —
-// safe, never wrong, never hangs.
+// Backtracking step budget per start position, on top of kRegexMinStepBudget.
+// Past it the search is MatchResult::exhausted, never "no match".
 constexpr int32_t  kMaxStepsPerByte = 64;
 
 enum class NodeKind : uint8_t {
@@ -99,18 +100,48 @@ struct Node {
     uint8_t    group_id;                    // GroupStart: 0 = non-capturing
     uint8_t    negate;                      // Class
     uint8_t    n_ranges;                     // Class
-    uint8_t    lazy;                         // quantifier prefers fewest reps
+    uint8_t    nullable;                     // GroupStart: the body can match ""
+    uint8_t    lazy;                         // quantifier prefers fewest reps (kLazyOnce: see there)
     uint8_t    java;                         // java.util.regex flavor (regex_compile_java)
     ClassRange ranges[kMaxClassRanges];      // Class
     uint16_t   min_rep;                      // quantifier lower bound
     uint16_t   max_rep;                      // quantifier upper bound (kUnbounded)
-    uint16_t   match_group_end;              // GroupStart only: paired GroupEnd idx
+    uint16_t   match_group_end;              // GroupStart: paired GroupEnd idx; GroupEnd: its GroupStart
 };
+
+// Node::lazy of a quantifier that may take nothing, inside an unbounded group
+// whose body can match "" (RE2 flavor): the group can come back to the same
+// choice at the same position, which RE2 does not follow twice.
+constexpr uint8_t kLazyOnce = 2;
+
+// What can come right after an atom: the bytes a match can go on with, and
+// whether it can go on at the end of the text.
+struct RegexNext {
+    uint64_t ascii[2];
+    uint8_t  high;      // any byte >= 0x80
+    uint8_t  at_end;
+    uint8_t  alone;     // none of these is a byte of the atom: only its longest run can match
+};
+
+constexpr uint8_t kRegexNoNode = 0xFFu;
+
+inline bool regex_is_atom(const Node& n) noexcept {
+    return n.kind == NodeKind::Char || n.kind == NodeKind::Any || n.kind == NodeKind::Class;
+}
 
 struct CompiledPattern {
     Node    nodes[kMaxNodes];
     uint8_t n_nodes;
-    uint8_t n_groups;   // count of CAPTURING groups (group ids 1..n_groups)
+    uint8_t n_groups;    // count of CAPTURING groups (group ids 1..n_groups)
+    uint8_t n_loops;     // groups with a quantifier
+    uint8_t n_repeats;   // of those, the ones that can match more than once
+    uint8_t lazy_once;   // a node has kLazyOnce
+    uint8_t anchored;    // begins with '^'
+    uint8_t direct;      // no choice in it is ever taken back
+    uint8_t first_atom;  // node every match begins with, or kRegexNoNode
+    uint64_t memo_nodes; // the nodes that can have a share of the matcher's memo
+    uint8_t outer[kMaxNodes];    // repeated group around each, or kRegexNoNode; set with a repeated group only
+    RegexNext next[kMaxNodes];   // set for the atoms with min_rep != max_rep only
 };
 
 // ---------------------------------------------------------------------
@@ -352,6 +383,55 @@ inline bool regex_compile_open(const char* pat, uint32_t len, uint32_t* io,
     return true;
 }
 
+// Close the group whose GroupStart is `start` (its GroupEnd is the last node):
+// note whether its body can match "" and, in the RE2 flavor, which lazy
+// choices inside it may recur without consuming text. Bounded: kMaxNodes.
+inline void regex_close_group(CompiledPattern* cp, uint16_t start) noexcept {
+    assert(cp != nullptr);
+    assert(cp->nodes[start].kind == NodeKind::GroupStart);
+    Node* gs = &cp->nodes[start];
+    const uint16_t end = gs->match_group_end;
+    gs->nullable = 1;
+    for (uint16_t i = static_cast<uint16_t>(start + 1); i < end; ++i) {
+        const Node& n = cp->nodes[i];
+        const bool atom = regex_is_atom(n);
+        const bool group = n.kind == NodeKind::GroupStart;
+        if ((atom && n.min_rep > 0) || (group && n.min_rep > 0 && n.nullable == 0)) gs->nullable = 0;
+        if (group) i = n.match_group_end;   // its own body is summed up in `nullable`
+    }
+    if (gs->min_rep != 1 || gs->max_rep != 1) {
+        cp->n_loops++;
+        if (gs->max_rep > 1) cp->n_repeats++;
+    }
+    if (gs->java != 0 || gs->max_rep != kUnbounded || gs->nullable == 0) return;
+    for (uint16_t i = static_cast<uint16_t>(start + 1); i < end; ++i) {
+        Node* n = &cp->nodes[i];
+        if (n->lazy != 0 && n->min_rep == 0) { n->lazy = kLazyOnce; cp->lazy_once = 1; }
+    }
+}
+
+// ')' at `*io` and the quantifier after it: closes the group whose GroupStart
+// is `start`. False on an invalid quantifier or one past kRegexMaxGroupReps.
+inline bool regex_compile_close(const char* pat, uint32_t len, uint32_t* io,
+                                CompiledPattern* cp, uint16_t start) noexcept {
+    assert(pat != nullptr && io != nullptr && cp != nullptr);
+    assert(*io < len && pat[*io] == ')' && start < cp->n_nodes);
+    Node* n = &cp->nodes[cp->n_nodes];
+    Node* gs = &cp->nodes[start];
+    n->kind = NodeKind::GroupEnd;
+    n->group_id = gs->group_id;
+    n->match_group_end = start;
+    gs->match_group_end = cp->n_nodes;
+    *io += 1;
+    if (!regex_compile_quantifier(pat, len, io, gs)) return false;
+    if (gs->min_rep > kRegexMaxGroupReps) return false;
+    regex_close_group(cp, start);
+    cp->n_nodes++;
+    return true;
+}
+
+#include "bolt/kernels/detail/bolt_regex_follow.inc"
+
 // Compile `pat[0..pat_len)` into `out`. Returns false on any unsupported
 // construct or a pattern too large for kMaxNodes/kMaxGroups (the caller
 // treats this as a clean compile-time InvalidInput, never a silent
@@ -361,8 +441,8 @@ inline bool regex_compile_flavor(const char* pat, uint32_t pat_len,
                                  CompiledPattern* out, bool java) noexcept {
     assert(pat != nullptr || pat_len == 0);
     assert(out != nullptr);
-    std::memset(out, 0, sizeof(*out));
-    uint16_t group_stack[8];     // nesting depth cap
+    std::memset(out, 0, offsetof(CompiledPattern, outer));
+    uint16_t group_stack[kRegexMaxGroupDepth];
     uint8_t  stack_n = 0;
     uint8_t  next_group_id = 1;
     uint32_t i = 0;
@@ -385,7 +465,7 @@ inline bool regex_compile_flavor(const char* pat, uint32_t pat_len,
             continue;
         }
         if (c == '(') {
-            if (stack_n >= 8) return false;
+            if (stack_n >= kRegexMaxGroupDepth) return false;
             if (!regex_compile_open(pat, pat_len, &i, n, &next_group_id)) return false;
             group_stack[stack_n++] = out->n_nodes;
             out->n_nodes++;
@@ -394,15 +474,7 @@ inline bool regex_compile_flavor(const char* pat, uint32_t pat_len,
         }
         if (c == ')') {
             if (stack_n == 0) return false;
-            const uint16_t start_idx = group_stack[--stack_n];
-            n->kind = NodeKind::GroupEnd;
-            n->group_id = out->nodes[start_idx].group_id;
-            ++i;
-            Node* gs = &out->nodes[start_idx];
-            gs->match_group_end = static_cast<uint16_t>(out->n_nodes);
-            if (!regex_compile_quantifier(pat, pat_len, &i, gs)) return false;
-            if (gs->min_rep > kRegexMaxGroupReps) return false;
-            out->n_nodes++;
+            if (!regex_compile_close(pat, pat_len, &i, out, group_stack[--stack_n])) return false;
             atom_expected = false;
             continue;
         }
@@ -432,6 +504,7 @@ inline bool regex_compile_flavor(const char* pat, uint32_t pat_len,
     out->n_groups = static_cast<std::uint8_t>(next_group_id - 1);
     assert(out->n_nodes <= kMaxNodes);
     assert(out->n_groups < kMaxGroups);
+    regex_compile_next(out);
     return true;
 }
 
@@ -459,13 +532,6 @@ struct MatchResult {
     bool    exhausted;
     int32_t g_start[kMaxGroups];   // group 0 = whole match; -1 = unset
     int32_t g_end[kMaxGroups];
-};
-
-struct MatchState {
-    const char*  text;
-    int32_t      len;
-    int32_t      steps_left;      // backtracking budget (Tiger Style bound)
-    MatchResult* mr;
 };
 
 inline bool regex_class_matches(const Node& n, std::uint8_t b) noexcept {
@@ -505,16 +571,6 @@ inline bool regex_atom_matches(const Node& n, std::uint8_t b) noexcept {
     }
 }
 
-// Forward decl: try to match nodes[node_i .. node_hi) starting at text
-// position `pos`; on success, matches the REST of the enclosing pattern
-// too (nodes[node_hi .. outer_hi)) via the `cont_hi` parameter — this is
-// the "continuation" that lets a quantifier backtrack against what
-// follows it. Returns true iff the WHOLE remaining pattern up to
-// `outer_hi` matches; on success `*out_pos` holds the final text position.
-bool regex_match_seq(const CompiledPattern* cp, MatchState* st,
-                     uint16_t node_i, uint16_t outer_hi,
-                     int32_t pos, int32_t* out_pos) noexcept;
-
 // Java's '$' (no MULTILINE): `pos` starts the string's final line terminator
 // (\n, \r\n, \r, U+0085, U+2028, U+2029).
 inline bool regex_before_final_terminator(const char* t, int32_t len, int32_t pos) noexcept {
@@ -533,227 +589,7 @@ inline bool regex_before_final_terminator(const char* t, int32_t len, int32_t po
            (static_cast<std::uint8_t>(t[pos + 2]) == 0xA8u || static_cast<std::uint8_t>(t[pos + 2]) == 0xA9u);
 }
 
-// Lazy form of regex_match_atom_rep: fewest repetitions first, adding one
-// at a time while the continuation fails.
-inline bool regex_match_atom_lazy(const CompiledPattern* cp, MatchState* st,
-                                  uint16_t node_i, uint16_t outer_hi,
-                                  int32_t pos, int32_t* out_pos) noexcept {
-    assert(cp != nullptr && st != nullptr && out_pos != nullptr);
-    assert(pos >= 0 && pos <= st->len);
-    const Node& n = cp->nodes[node_i];
-    const bool wide = n.kind != NodeKind::Char;
-    const uint32_t len = static_cast<uint32_t>(st->len);
-    uint32_t k = static_cast<uint32_t>(pos);
-    int32_t reps = 0;
-    for (;;) {
-        if (reps >= n.min_rep) {
-            if (--st->steps_left <= 0) return false;
-            if (regex_match_seq(cp, st, static_cast<uint16_t>(node_i + 1), outer_hi,
-                                static_cast<int32_t>(k), out_pos)) {
-                return true;
-            }
-            if (st->steps_left <= 0) return false;
-        }
-        if (n.max_rep != kUnbounded && reps >= n.max_rep) return false;
-        if (k >= len || !regex_atom_matches(n, static_cast<std::uint8_t>(st->text[k])) ||
-            (n.java != 0 && n.kind == NodeKind::Any && regex_is_wide_terminator(st->text, len, k))) {
-            return false;
-        }
-        k += wide ? utf8::utf8_unit_len(st->text, len, k) : 1u;
-        ++reps;
-    }
-}
-
-// Try `count` in [min_rep, max_rep] repetitions of one atom (Char/Any/Class)
-// at `node_i`, greedy-then-backtrack, then continue matching
-// nodes[node_i+1 .. outer_hi) from the resulting position. Any/Class consume
-// one character (utf8_unit_len) per repetition, Char one byte.
-inline bool regex_match_atom_rep(const CompiledPattern* cp, MatchState* st,
-                                 uint16_t node_i, uint16_t outer_hi,
-                                 int32_t pos, int32_t* out_pos) noexcept {
-    assert(cp != nullptr && st != nullptr && out_pos != nullptr);
-    assert(pos >= 0 && pos <= st->len);
-    const Node& n = cp->nodes[node_i];
-    if (n.lazy != 0) return regex_match_atom_lazy(cp, st, node_i, outer_hi, pos, out_pos);
-    const bool wide = n.kind != NodeKind::Char;
-    const uint32_t len = static_cast<uint32_t>(st->len);
-    uint32_t k = static_cast<uint32_t>(pos);
-    int32_t reps = 0;
-    while (k < len && (n.max_rep == kUnbounded || reps < n.max_rep) &&
-           regex_atom_matches(n, static_cast<std::uint8_t>(st->text[k])) &&
-           !(n.java != 0 && n.kind == NodeKind::Any && regex_is_wide_terminator(st->text, len, k))) {
-        k += wide ? utf8::utf8_unit_len(st->text, len, k) : 1u;
-        ++reps;
-    }
-    if (reps < n.min_rep) return false;
-    for (;;) {
-        if (--st->steps_left <= 0) return false;
-        if (regex_match_seq(cp, st, static_cast<uint16_t>(node_i + 1), outer_hi,
-                            static_cast<int32_t>(k), out_pos)) {
-            return true;
-        }
-        if (reps == n.min_rep) return false;
-        k = wide ? utf8::utf8_unit_back(st->text, static_cast<uint32_t>(pos), k)
-                 : k - 1u;
-        --reps;
-    }
-}
-
-// Collect the end offsets of up to max_rep successive matches of the group
-// body [body_lo, body_hi) from `pos` into positions[0..*n_pos) (positions[0]
-// = pos, zero reps). Running out of the kRegexMaxGroupReps slots while the
-// body still matches exhausts the search (steps_left = 0): a shorter match
-// would be a wrong answer.
-inline void regex_group_positions(const CompiledPattern* cp, MatchState* st,
-                                  const Node& gs, uint16_t body_lo, uint16_t body_hi,
-                                  int32_t pos, int32_t* positions, int32_t* n_pos) noexcept {
-    assert(cp != nullptr && st != nullptr && positions != nullptr && n_pos != nullptr);
-    assert(body_lo <= body_hi);
-    int32_t np = 0;
-    positions[np++] = pos;
-    int32_t cur = pos;
-    while (gs.max_rep == kUnbounded || np <= gs.max_rep) {
-        if (--st->steps_left <= 0) break;
-        int32_t nxt = 0;
-        if (!regex_match_seq(cp, st, body_lo, body_hi, cur, &nxt)) break;
-        if (nxt == cur) break;   // no progress: stop (avoid infinite loop)
-        if (np > kRegexMaxGroupReps) { st->steps_left = 0; break; }
-        cur = nxt;
-        positions[np++] = cur;
-    }
-    *n_pos = np;
-}
-
-// Try `count` repetitions of a GROUP's sub-sequence [body_lo, body_hi) as a
-// unit, greedy-then-backtrack (or fewest-first when lazy), bounded by
-// st->steps_left, recording capture bounds on the LAST successful repetition
-// (SQL/PCRE convention).
-inline bool regex_match_group_rep(const CompiledPattern* cp, MatchState* st,
-                                  uint16_t start_i, uint16_t outer_hi,
-                                  int32_t pos, int32_t* out_pos) noexcept {
-    assert(cp != nullptr && st != nullptr && out_pos != nullptr);
-    const Node& gs = cp->nodes[start_i];
-    const uint16_t body_lo = static_cast<uint16_t>(start_i + 1);
-    const uint16_t body_hi = gs.match_group_end;
-    const uint16_t after   = static_cast<uint16_t>(body_hi + 1);
-    assert(body_hi < outer_hi);
-    int32_t positions[kRegexMaxGroupReps + 1];
-    int32_t n_pos = 0;
-    regex_group_positions(cp, st, gs, body_lo, body_hi, pos, positions, &n_pos);
-    if (st->steps_left <= 0) return false;
-    const int32_t reps_available = n_pos - 1;   // positions[0] = 0 reps
-    if (reps_available < gs.min_rep) return false;
-    const int32_t n_try = reps_available - gs.min_rep + 1;
-    for (int32_t t = 0; t < n_try; ++t) {
-        const int32_t reps = gs.lazy ? gs.min_rep + t : reps_available - t;
-        if (--st->steps_left <= 0) return false;
-        const int32_t at = positions[reps];
-        // Re-run the LAST rep once more to stamp capture-group bounds for
-        // this specific `reps` count (positions[] only stored end offsets).
-        if (reps > 0) {
-            int32_t restamp = 0;
-            (void)regex_match_seq(cp, st, body_lo, body_hi, positions[reps - 1],
-                                  &restamp);
-        }
-        if (gs.group_id > 0) {   // zero repetitions leave the group unset
-            st->mr->g_start[gs.group_id] = reps > 0 ? positions[reps - 1] : -1;
-            st->mr->g_end[gs.group_id]   = reps > 0 ? at : -1;
-        }
-        if (regex_match_seq(cp, st, after, outer_hi, at, out_pos)) return true;
-    }
-    return false;
-}
-
-inline bool regex_match_seq(const CompiledPattern* cp, MatchState* st,
-                            uint16_t node_i, uint16_t outer_hi,
-                            int32_t pos, int32_t* out_pos) noexcept {
-    assert(cp != nullptr && st != nullptr && out_pos != nullptr);
-    assert(node_i <= outer_hi);
-    if (st->steps_left <= 0) return false;
-    if (node_i >= outer_hi) { *out_pos = pos; return true; }
-    const Node& n = cp->nodes[node_i];
-    switch (n.kind) {
-        case NodeKind::AnchorStart:
-            if (pos != 0) return false;
-            return regex_match_seq(cp, st, static_cast<uint16_t>(node_i + 1),
-                                   outer_hi, pos, out_pos);
-        case NodeKind::AnchorEnd:
-            if (pos != st->len && !(n.java != 0 && regex_before_final_terminator(st->text, st->len, pos))) {
-                return false;
-            }
-            return regex_match_seq(cp, st, static_cast<uint16_t>(node_i + 1),
-                                   outer_hi, pos, out_pos);
-        case NodeKind::GroupStart:
-            // An ordinary group is a structural boundary, not an isolated
-            // sub-match. Walking straight through its body lets greedy atoms
-            // backtrack against the sequence after ')' (for example
-            // `^(.*)-value-(.*)$`) and permits an empty `(.*)` capture.
-            if (n.min_rep == 1 && n.max_rep == 1) {
-                if (n.group_id > 0) st->mr->g_start[n.group_id] = pos;
-                return regex_match_seq(cp, st,
-                    static_cast<uint16_t>(node_i + 1), outer_hi, pos, out_pos);
-            }
-            return regex_match_group_rep(cp, st, node_i, outer_hi, pos, out_pos);
-        case NodeKind::GroupEnd:
-            if (n.group_id > 0) st->mr->g_end[n.group_id] = pos;
-            return regex_match_seq(cp, st,
-                static_cast<uint16_t>(node_i + 1), outer_hi, pos, out_pos);
-        case NodeKind::Char:
-        case NodeKind::Any:
-        case NodeKind::Class:
-            return regex_match_atom_rep(cp, st, node_i, outer_hi, pos, out_pos);
-        default:
-            assert(false && "unreachable NodeKind in regex_match_seq");
-            return false;
-    }
-}
-
-// Try to match `cp` anywhere in text[0..n) (unanchored search); if the
-// pattern starts with '^' the match is naturally pinned to position 0 by
-// AnchorStart's own check, so the search loop's later starts just fail
-// fast. Fills `*out` with the first (leftmost) match, or matched=false.
-// Exhausting one start's step budget stops the search with out->exhausted
-// set: a later start's match would not be the leftmost one.
-inline bool regex_search_from(const CompiledPattern* cp, const char* text,
-                              int32_t n, int32_t from, MatchResult* out) noexcept {
-    assert(cp != nullptr && out != nullptr);
-    assert(n >= 0 && from >= 0 && from <= n);
-    std::memset(out, 0, sizeof(*out));
-    for (int g = 0; g < kMaxGroups; ++g) { out->g_start[g] = -1; out->g_end[g] = -1; }
-    const bool anchored = (cp->n_nodes > 0 &&
-                          cp->nodes[0].kind == NodeKind::AnchorStart);
-    if (anchored && from > 0) return false;   // '^' only holds at the string's start
-    const int32_t budget = kRegexMinStepBudget +
-        ((n < (INT32_MAX - kRegexMinStepBudget) / kMaxStepsPerByte - 1)
-             ? kMaxStepsPerByte * (n + 1)
-             : INT32_MAX - kRegexMinStepBudget);
-    for (int32_t start = from; start <= n; ++start) {
-        if (start > 0 && start < n &&
-            utf8::utf8_is_cont(static_cast<std::uint8_t>(text[start]))) {
-            continue;   // never begin a match inside a character
-        }
-        MatchState st{};
-        st.text = text; st.len = n;
-        st.steps_left = budget;
-        st.mr = out;
-        for (int g = 1; g < kMaxGroups; ++g) { out->g_start[g] = -1; out->g_end[g] = -1; }
-        int32_t end_pos = 0;
-        if (regex_match_seq(cp, &st, 0, cp->n_nodes, start, &end_pos)) {
-            out->matched = true;
-            out->g_start[0] = start;
-            out->g_end[0]   = end_pos;
-            return true;
-        }
-        if (st.steps_left <= 0) { out->exhausted = true; return false; }
-        if (anchored) break;   // '^' can only match at position 0
-    }
-    return false;
-}
-
-inline bool regex_search(const CompiledPattern* cp, const char* text,
-                         int32_t n, MatchResult* out) noexcept {
-    return regex_search_from(cp, text, n, 0, out);
-}
+#include "bolt/kernels/detail/bolt_regex_match.inc"
 
 // ---------------------------------------------------------------------
 // Substitute

@@ -420,3 +420,28 @@ and caps one op's range at `caps.max_binding_bytes`, refused at record time. (4)
 device.h and enforced by an atomic busy flag (overlapping calls get BadState) rather than a queue mutex and
 per-stream staging: the layer stays lock-free and a caller that wants sharing serialises or opens a context per
 thread. What would flip (5): a real workload with two producers on one GPU queue.
+
+### Decision: the backtracking regex tries every repetition of a group (G2CHK-1487, 2026-12-27)
+
+**Problem:** `regex_search` ran a repeated group's body as an isolated sub-match and kept its first way through, so
+`([^ab ]+){2}$`, `((?:B?)+)a` and `^a(a{1,2}){2}` missed texts they match, and failed attempts left captures behind.
+
+**Decision:** one matcher for all patterns (`kernels/detail/bolt_regex_match.inc`): a loop over the nodes with an explicit stack
+of choice points in the frame, replacing the recursion. Trying everything makes nested repeats exponential, so failed (group,
+repetition, position) states are remembered in frame memory, as RE2's BitState does. The loop is compiled three times
+(`RegexWay`): no stack when no choice is ever taken back, a small stack without a repeated group, everything with one.
+**Skipping ends that cannot match** (`bolt_regex_follow.inc`): the compiler works out which bytes can follow each atom, and the
+matcher only stops at ends one of them follows. `(\w+)=` pushes nothing, `(.*?)$` runs to the end in one pass. This is what keeps
+patterns without a repeated group no slower than the recursion was (0.05 to 1.0 of its time), and gives a repetition of
+`((\w+)=(\w+)&?)+` 10 stack words instead of 24.
+**Counts:** with (m..n) repetitions done, failing at a position with c of them means failing there with more, so `{m,n}` keeps the
+fewest that failed per position (`kRegexSeenSlots`) and not a bit per count. The m that must match need one state each.
+**Bounds**, all loud (`MatchResult::exhausted`): per start 65,536 + 64 steps per byte; per search another 128 x counts x length,
+at most 2^26 (under a second on an M5); 4,096 stack words; 47 KB of frame, only for patterns with a repeated group. Still
+exhausted: 50 or more mandatory repetitions of a body with several ways to split (`(\w{1,10}\s?){200}` on 1,200 bytes of
+one word), and more than about 300 to 1,300 repetitions, by the choices in one.
+**Captures of an empty repetition** follow the flavor: RE2 drops one after the mandatory copies (`(a*)+` on "aa" captures "aa"),
+Java keeps it (""). RE2 also never repeats a lazy choice at one position (`kLazyOnce`). Oracles: Go regexp, `java.util.regex`,
+Python `re` (`tests/gen_regex_backtrack_cases.py`).
+**Not done:** alternation (G2CHK-1133); Java's stale captures of a fixed-length repeated group inside another repeated group.
+**What would flip it:** a captureless caller should prefer the linear `re2_search`; a capture-tracking NFA would replace this one.
