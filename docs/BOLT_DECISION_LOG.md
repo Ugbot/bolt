@@ -436,6 +436,10 @@ patterns without a repeated group no slower than the recursion was (0.05 to 1.0 
 `((\w+)=(\w+)&?)+` 10 stack words instead of 24.
 **Counts:** with (m..n) repetitions done, failing at a position with c of them means failing there with more, so `{m,n}` keeps the
 fewest that failed per position (`kRegexSeenSlots`) and not a bit per count. The m that must match need one state each.
+**Empty repetitions:** after one empty copy of a counted group, RE2's remaining copies are empty too, with the same captures, when
+the body has no lazy quantifier and no anchor (`kEmptyLast`). The group ends there: walking them took max_rep steps and stack
+entries, and in a group inside another counted group the two counts multiplied (`((a?){0,16}b?){0,17}b$` was exhausted on "a").
+With a lazy quantifier or an anchor in the body the copies differ, so each is walked and keeps its own bit.
 **Bounds**, all loud (`MatchResult::exhausted`): per start 65,536 + 64 steps per byte; per search another 128 x counts x length,
 at most 2^26 (under a second on an M5); 4,096 stack words; 47 KB of frame, only for patterns with a repeated group. Still
 exhausted: 50 or more mandatory repetitions of a body with several ways to split (`(\w{1,10}\s?){200}` on 1,200 bytes of
@@ -443,5 +447,10 @@ one word), and more than about 300 to 1,300 repetitions, by the choices in one.
 **Captures of an empty repetition** follow the flavor: RE2 drops one after the mandatory copies (`(a*)+` on "aa" captures "aa"),
 Java keeps it (""). RE2 also never repeats a lazy choice at one position (`kLazyOnce`). Oracles: Go regexp, `java.util.regex`,
 Python `re` (`tests/gen_regex_backtrack_cases.py`).
+**The compiled blob:** `regex_compile` sets every byte, padding ruled out by a `static_assert`, because chukonu's plan digest hashes it.
+**Accepted costs:** compiling takes 34 ns against 19 for a one-character pattern and 216 against 63 for
+`^((\w+)\s*=\s*([^;]*);?\s*)*$`; it runs once per plan, and per row only in `parse_url` with a key. `^` alone is up to 1 ns slower
+per search (3.8 against 3.0 ns). `^$` was too, until patterns that begin with `$` stopped trying starts further than a line
+terminator from the end: 1.4 ns against 3.3 on 5 to 13 bytes.
 **Not done:** alternation (G2CHK-1133); Java's stale captures of a fixed-length repeated group inside another repeated group.
 **What would flip it:** a captureless caller should prefer the linear `re2_search`; a capture-tracking NFA would replace this one.

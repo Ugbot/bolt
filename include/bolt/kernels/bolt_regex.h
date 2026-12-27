@@ -61,6 +61,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #include "bolt/bolt_port.h"
 #include "bolt/kernels/bolt_regex_limits.h"
@@ -100,7 +101,7 @@ struct Node {
     uint8_t    group_id;                    // GroupStart: 0 = non-capturing
     uint8_t    negate;                      // Class
     uint8_t    n_ranges;                     // Class
-    uint8_t    nullable;                     // GroupStart: the body can match ""
+    uint8_t    nullable;                     // GroupStart: the body can match "" (kEmptyLast: see there)
     uint8_t    lazy;                         // quantifier prefers fewest reps (kLazyOnce: see there)
     uint8_t    java;                         // java.util.regex flavor (regex_compile_java)
     ClassRange ranges[kMaxClassRanges];      // Class
@@ -114,6 +115,10 @@ struct Node {
 // choice at the same position, which RE2 does not follow twice.
 constexpr uint8_t kLazyOnce = 2;
 
+// Node::nullable of a body without lazy quantifiers and anchors: it matches ""
+// at every position, after every way to take text from there has failed.
+constexpr uint8_t kEmptyLast = 2;
+
 // What can come right after an atom: the bytes a match can go on with, and
 // whether it can go on at the end of the text.
 struct RegexNext {
@@ -121,14 +126,18 @@ struct RegexNext {
     uint8_t  high;      // any byte >= 0x80
     uint8_t  at_end;
     uint8_t  alone;     // none of these is a byte of the atom: only its longest run can match
+    uint8_t  zero[5];
 };
 
 constexpr uint8_t kRegexNoNode = 0xFFu;
+constexpr uint8_t kRegexEndFirst = 0xFEu;   // CompiledPattern::first_atom: a match consumes nothing before '$'
 
 inline bool regex_is_atom(const Node& n) noexcept {
     return n.kind == NodeKind::Char || n.kind == NodeKind::Any || n.kind == NodeKind::Class;
 }
 
+// Callers hash and compare it as bytes: regex_compile sets every one of them,
+// so equal patterns give equal bytes whatever *out held.
 struct CompiledPattern {
     Node    nodes[kMaxNodes];
     uint8_t n_nodes;
@@ -138,11 +147,12 @@ struct CompiledPattern {
     uint8_t lazy_once;   // a node has kLazyOnce
     uint8_t anchored;    // begins with '^'
     uint8_t direct;      // no choice in it is ever taken back
-    uint8_t first_atom;  // node every match begins with, or kRegexNoNode
+    uint8_t first_atom;  // node every match begins with, kRegexEndFirst or kRegexNoNode
     uint64_t memo_nodes; // the nodes that can have a share of the matcher's memo
-    uint8_t outer[kMaxNodes];    // repeated group around each, or kRegexNoNode; set with a repeated group only
-    RegexNext next[kMaxNodes];   // set for the atoms with min_rep != max_rep only
+    uint8_t outer[kMaxNodes];    // repeated group around each, or kRegexNoNode; all 0 without a repeated group
+    RegexNext next[kMaxNodes];   // of the atoms with min_rep != max_rep; the others 0
 };
+static_assert(std::has_unique_object_representations_v<CompiledPattern>, "padding would keep the caller's bytes");
 
 // ---------------------------------------------------------------------
 // Compile
@@ -391,14 +401,18 @@ inline void regex_close_group(CompiledPattern* cp, uint16_t start) noexcept {
     assert(cp->nodes[start].kind == NodeKind::GroupStart);
     Node* gs = &cp->nodes[start];
     const uint16_t end = gs->match_group_end;
-    gs->nullable = 1;
+    bool nullable = true, last = true;
+    uint16_t summed = start;   // the end of an inner group, whose `nullable` counts for its nodes
     for (uint16_t i = static_cast<uint16_t>(start + 1); i < end; ++i) {
         const Node& n = cp->nodes[i];
-        const bool atom = regex_is_atom(n);
         const bool group = n.kind == NodeKind::GroupStart;
-        if ((atom && n.min_rep > 0) || (group && n.min_rep > 0 && n.nullable == 0)) gs->nullable = 0;
-        if (group) i = n.match_group_end;   // its own body is summed up in `nullable`
+        const bool anchor = n.kind == NodeKind::AnchorStart || n.kind == NodeKind::AnchorEnd;
+        last = last && n.lazy == 0 && !anchor;
+        if (i <= summed) continue;
+        if ((regex_is_atom(n) || (group && n.nullable == 0)) && n.min_rep > 0) nullable = false;
+        if (group) summed = n.match_group_end;
     }
+    gs->nullable = !nullable ? 0u : last ? kEmptyLast : 1u;
     if (gs->min_rep != 1 || gs->max_rep != 1) {
         cp->n_loops++;
         if (gs->max_rep > 1) cp->n_repeats++;
@@ -441,7 +455,7 @@ inline bool regex_compile_flavor(const char* pat, uint32_t pat_len,
                                  CompiledPattern* out, bool java) noexcept {
     assert(pat != nullptr || pat_len == 0);
     assert(out != nullptr);
-    std::memset(out, 0, offsetof(CompiledPattern, outer));
+    std::memset(out, 0, sizeof(*out));
     uint16_t group_stack[kRegexMaxGroupDepth];
     uint8_t  stack_n = 0;
     uint8_t  next_group_id = 1;
@@ -450,7 +464,7 @@ inline bool regex_compile_flavor(const char* pat, uint32_t pat_len,
     while (i < pat_len) {
         if (out->n_nodes >= kMaxNodes) return false;
         Node* n = &out->nodes[out->n_nodes];
-        std::memset(n, 0, sizeof(*n));
+        assert(n->min_rep == 0 && n->n_ranges == 0);
         n->min_rep = 1; n->max_rep = 1;
         n->java = java ? 1u : 0u;
         const char c = pat[i];

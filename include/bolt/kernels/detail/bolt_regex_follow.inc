@@ -131,8 +131,8 @@ inline void regex_compile_loops(CompiledPattern* cp) noexcept {
 }
 
 // Last pass of the compiler: next[] of each atom with a choice of lengths, the
-// atom every match begins with (kRegexNoNode when it can begin otherwise), and
-// whether a match ever needs a choice point.
+// atom every match begins with (kRegexEndFirst for '$', kRegexNoNode when it
+// can begin otherwise), and whether a match ever needs a choice point.
 inline void regex_compile_next(CompiledPattern* cp) noexcept {
     assert(cp != nullptr);
     assert(cp->n_nodes <= kMaxNodes);
@@ -145,6 +145,7 @@ inline void regex_compile_next(CompiledPattern* cp) noexcept {
         const Node& n = cp->nodes[i];
         const bool atom = regex_is_atom(n);
         if (leading && atom && n.min_rep > 0) cp->first_atom = i;
+        if (leading && n.kind == NodeKind::AnchorEnd) cp->first_atom = kRegexEndFirst;
         leading = leading && (n.kind == NodeKind::AnchorStart || (n.kind == NodeKind::GroupStart && n.min_rep > 0));
         if (!atom || n.min_rep == n.max_rep) continue;
         cp->next[i] = regex_next_of(cp, i);

@@ -303,6 +303,10 @@ inline bool regex_optional_enter(const CompiledPattern* cp, MatchState* st, int3
 // and the engines differ in the captures it leaves. Java: it is kept and ends
 // the group. RE2: each of the counted copies may be empty, but past them x+
 // drops an empty repetition ((a*)+ on "aa" captures "aa" in RE2, "" in Java).
+// With kEmptyLast the copies after an empty one are empty too, with the same
+// captures (whatever takes text here has failed with more copies to go, and
+// copies still owed could be empty anywhere), so the group ends at once
+// instead of passing each of up to max_rep copies.
 inline bool regex_loop_end(const CompiledPattern* cp, MatchState* st, uint16_t loop_i,
                            int32_t pos, uint16_t* pc) noexcept {
     assert(cp != nullptr && st != nullptr && pc != nullptr);
@@ -313,11 +317,10 @@ inline bool regex_loop_end(const CompiledPattern* cp, MatchState* st, uint16_t l
     if ((gs.java == 0 || !empty) && !regex_memo_first(cp, st, loop_i, pos)) return false;
     if (!empty) return regex_loop_choose(cp, st, loop_i, count, pos, pc);
     const uint16_t after = static_cast<uint16_t>(gs.match_group_end + 1);
-    if (gs.java != 0) { *pc = after; return true; }
-    if (gs.max_rep == kUnbounded && count >= regex_loop_floor(gs)) {
-        *pc = after;
-        return count == regex_loop_floor(gs);
-    }
+    *pc = after;
+    if (gs.java != 0) return true;
+    if (gs.max_rep == kUnbounded && count >= regex_loop_floor(gs)) return count == regex_loop_floor(gs);
+    if (gs.nullable == kEmptyLast) return true;
     return regex_loop_choose(cp, st, loop_i, count, pos, pc);
 }
 
@@ -785,7 +788,11 @@ inline uint32_t regex_seen_take(const CompiledPattern* cp, const MatchState* st,
 }
 
 // The memo of the repeated group at `i`: bits, or `seen` when they do not fit
-// or most of its repetition numbers are interchangeable.
+// or most of its repetition numbers are interchangeable. Those of a body that
+// may match "" before it takes text (nullable == 1) are not: repetition c + 1
+// at the position of c starts while c is still being tried, so `seen` lets it
+// pass, and inside another counted group those chains multiply. A bit per
+// repetition number tries each once.
 inline void regex_loop_share(const CompiledPattern* cp, MatchState* st, uint8_t i, uint64_t bits_per_state,
                              uint64_t* used, uint64_t* seen_used) noexcept {
     assert(cp != nullptr && st != nullptr && used != nullptr && seen_used != nullptr);
@@ -799,7 +806,7 @@ inline void regex_loop_share(const CompiledPattern* cp, MatchState* st, uint8_t 
         return;
     }
     const bool may_forget = cp->lazy_once == 0;   // a kLazyOnce mark needs the exact memo of the groups around it
-    const bool alike = n.max_rep != kUnbounded && n.max_rep - n.min_rep >= kRegexSeenMinCounts;
+    const bool alike = n.max_rep != kUnbounded && n.max_rep - n.min_rep >= kRegexSeenMinCounts && n.nullable != 1;
     if (!may_forget || !alike) lp->memo_base = regex_memo_take(st, i, bits_per_state, used);
     if (may_forget && lp->memo_base == kRegexNoMemo) lp->seen_base = regex_seen_take(cp, st, i, seen_used);
 }
@@ -890,19 +897,36 @@ inline int32_t regex_counted_steps(const MatchState* st) noexcept {
     return static_cast<int32_t>(steps < kRegexMaxCountedSteps ? steps : kRegexMaxCountedSteps);
 }
 
+// regex_next_start for a pattern that does not begin with an atom. One that
+// begins with '$' has no start further from the end than the longest line
+// terminator, which Java's '$' also matches before.
+BOLT_FORCE_INLINE int32_t regex_next_start_any(const CompiledPattern* cp, const char* text, int32_t n,
+                                               int32_t from) noexcept {
+    assert(cp->first_atom == kRegexNoNode || cp->first_atom == kRegexEndFirst);
+    assert(cp->anchored == 0 || from == 0);
+    constexpr int32_t kTerminator = 3;   // bytes of U+2028
+    if (cp->first_atom == kRegexEndFirst && n - from > kTerminator) {
+        if (cp->anchored != 0) return -1;
+        from = n - kTerminator;
+    }
+    while (from > 0 && from < n && utf8::utf8_is_cont(static_cast<uint8_t>(text[from]))) ++from;   // bounded: n
+    return from <= n ? from : -1;
+}
+
 // The first start from `from` on where a match can begin, or -1.
 BOLT_FORCE_INLINE int32_t regex_next_start(const CompiledPattern* cp, const char* text, int32_t n,
                                            int32_t from) noexcept {
     assert(cp != nullptr);
     assert(from >= 0);
     if (cp->anchored != 0 && from > 0) return -1;   // '^' can only match at position 0
+    if (cp->first_atom >= kMaxNodes) return regex_next_start_any(cp, text, n, from);
     MatchState at{};
     at.text = text;
     at.len = n;
-    const Node* first = cp->first_atom != kRegexNoNode ? &cp->nodes[cp->first_atom] : nullptr;
+    const Node& first = cp->nodes[cp->first_atom];
     for (int32_t start = from; start <= n; ++start) {
         const bool inside = start > 0 && start < n && utf8::utf8_is_cont(static_cast<uint8_t>(text[start]));
-        if (!inside && (first == nullptr || regex_atom_at(&at, *first, static_cast<uint32_t>(start)))) return start;
+        if (!inside && regex_atom_at(&at, first, static_cast<uint32_t>(start))) return start;
         if (cp->anchored != 0) return -1;
     }
     return -1;

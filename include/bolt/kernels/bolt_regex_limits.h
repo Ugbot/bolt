@@ -37,8 +37,9 @@ constexpr uint32_t kRegexMemoBits = 1u << 16;
 
 // Slots (8 bytes) for the fewest repetitions that failed at a position: the
 // memo of a group whose bits do not fit, or with kRegexSeenMinCounts or more
-// optional repetitions, where one slot does for all of them. Slots are reused,
-// so states further apart than this are matched again within the step budget.
+// optional repetitions, where one slot does for all of them (unless the body
+// can match "" and has a lazy quantifier or an anchor). Slots are reused, so
+// states further apart than this are matched again within the step budget.
 constexpr uint32_t kRegexSeenSlots = 2048;
 constexpr int32_t kRegexSeenMinCounts = 16;
 

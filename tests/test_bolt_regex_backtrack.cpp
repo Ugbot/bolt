@@ -293,6 +293,75 @@ TEST(RegexRepeatedGroup, BoundedCountsAnswerOn64KBOfText) {
     EXPECT_EQ(spans("^(\\w+\\s?){1,200}$", repeat("word", 201, " "), false), "-");
 }
 
+// Chains of empty repetitions of a counted group inside another counted group.
+TEST(RegexRepeatedGroup, NestedCountsOfAGroupThatCanBeEmptyAnswer) {
+    const Spans cases[] = {   // Go regexp
+        {"((a?){0,16}b?){0,17}b$", "a", "-"},
+        {"^(^[a-c]*){2,3}$", "bac", "0 3 0 3"},   // the copies still owed come first: '^' cannot match later
+        {"(^(a?\?)[ab]*){2}$", "ab", "0 2 0 2 0 0"},
+        {"((a?){0,16}b?){0,17}b$", "ab", "0 2 1 1 1 1"},
+        {"((\\w* ?){0,17},?){0,17};", "a", "-"},
+        {"^((\\w*,?){0,20};?){0,17}$", "ab,ba;c!", "-"},
+        {"^((\\w*,?){0,20};?){0,17}$", "ab,ba;c", "0 7 7 7 7 7"},
+        {"(((a?)(b?)){5,40}b?){0,17}$", "", "0 0 0 0 0 0 0 0 0 0"},
+        {"(((a?)(b?)){5,40}b?){0,17}$", "ab", "0 2 2 2 2 2 2 2 2 2"},
+        {"((a?\?){0,16}b?){0,17}b$", "a", "-"},
+        {"((\\w*? ?){0,17},?){0,17};", "a", "-"},
+    };
+    for (const Spans& c : cases) EXPECT_EQ(spans(c.pat, c.text, false), c.want) << c.pat << " on " << c.text;
+    for (const int inner : {15, 16, 17, 50}) {
+        for (const int outer : {2, 8, 17}) {
+            const std::string p = "^((\\w*\\s*){1," + std::to_string(inner) + "}[,;]?){1," + std::to_string(outer) + "}$";
+            EXPECT_EQ(spans(p, "a b, c d; 12.5 x-y", false), "-") << p;
+            EXPECT_EQ(spans(p, "a b, c d; 12.5 x-y", true), "-") << p;
+        }
+    }
+}
+
+// The same bodies on texts too long for a bit per repetition number.
+TEST(RegexRepeatedGroup, CountsOfAGroupThatCanBeEmptyAnswerOn64KBOfText) {
+    const std::string prose = repeat("lorem ipsum dolor sit amet", 2500, " ");
+    ASSERT_GE(prose.size(), 65536u);
+    for (const char* p : {"^(\\w*\\s?){1,200}$", "^(\\w*\\s*){0,50}$", "^(\\w*\\s?){0,400}$"}) {
+        EXPECT_EQ(spans(p, prose.substr(0, 251), false), "0 251 251 251") << p;
+        for (const size_t n : {size_t{252}, size_t{327}, size_t{1300}, prose.size()}) {
+            EXPECT_EQ(spans(p, prose.substr(0, n) + "!", false), "-") << p << " on " << n;
+            EXPECT_EQ(spans(p, prose.substr(0, n) + "!", true), "-") << p << " on " << n;
+        }
+    }
+}
+
+// chukonu's plan digest hashes the blob.
+TEST(RegexBacktrack, CompileSetsEveryByte) {
+    for (const char* p : {"", "a", "^$", "(\\w+)=([^;]*)", "((\\w+)\\s*=\\s*([^;]*);?\\s*)*$", "((a?){0,16}b?){0,17}b$", "(a*?)+$"}) {
+        for (const bool java : {false, true}) {
+            CompiledPattern a, b;
+            std::memset(static_cast<void*>(&a), 0x00, sizeof(a));
+            std::memset(static_cast<void*>(&b), 0xFF, sizeof(b));
+            const uint32_t n = static_cast<uint32_t>(std::strlen(p));
+            ASSERT_TRUE(regex_compile_flavor(p, n, &a, java)) << p;
+            ASSERT_TRUE(regex_compile_flavor(p, n, &b, java)) << p;
+            EXPECT_EQ(std::memcmp(&a, &b, sizeof(a)), 0) << p;
+        }
+    }
+}
+
+// A match that begins with '$' is looked for near the end of the text only.
+TEST(RegexBacktrack, PatternsThatBeginWithTheEndAnchor) {
+    const std::string x(40, 'x');
+    EXPECT_EQ(spans("^$", x, false), "-");
+    EXPECT_EQ(spans("^$", "", false), "0 0");
+    EXPECT_EQ(spans("^$", "\n", false), "-");
+    EXPECT_EQ(spans("$", x, false), "40 40");
+    EXPECT_EQ(spans("$", x + "\n", false), "41 41");
+    EXPECT_EQ(spans("$(a?)", "\xE6\x97\xA5\xE6\x9C\xAC", false), "6 6 6 6");
+    for (const char* end : {"\n", "\r", "\r\n", "\xC2\x85", "\xE2\x80\xA8", "\xE2\x80\xA9"}) {
+        EXPECT_EQ(spans("$", x + end, true), "40 40");
+        EXPECT_EQ(spans("^$", end, true), "0 0");
+        EXPECT_EQ(spans("^$", "x" + std::string(end), true), "-");
+    }
+}
+
 TEST(RegexRepeatedGroup, StackHoldsAFewHundredRepetitions) {
     const size_t n = 300;
     const struct { const char* pat; std::string text; } cases[] = {
@@ -350,6 +419,8 @@ TEST(RegexRepeatedGroup, LargestPatternsStayInBounds) {
     EXPECT_EQ(spans(nested, "aaaa", true), "0 4");
     EXPECT_EQ(spans("(?:" + nested + ")", "aaaa", false), "refused");
     for (size_t at; (at = nested.find(",2}")) != std::string::npos;) nested.replace(at, 3, ",1000}");
+    EXPECT_EQ(spans(nested, "aaaa", false), "0 4");
+    nested.insert(nested.find('a') + 1, "?\?");   // a lazy body passes every empty copy
     EXPECT_EQ(spans(nested, "aaaa", false), "exhausted");
     std::string wide;
     for (int i = 0; i < kMaxNodes / 2; ++i) wide += "(?:){0,2}";   // every node a repeated group
