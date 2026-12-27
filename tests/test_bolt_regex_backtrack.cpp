@@ -103,10 +103,10 @@ TEST(RegexBacktrack, UnsupportedSyntaxIsRefusedNotReadAsLiteral) {
     }
 }
 
-// One stack entry per repetition of (ab)+, one for the capture, and one to see
-// that no further repetition follows.
+// Three stack words per repetition of (ab)+, two for the capture, and three to
+// see that no further repetition follows.
 TEST(RegexBacktrack, GroupRepetitionsPastTheStackAreExhaustionNotNoMatch) {
-    const size_t most = static_cast<size_t>(kRegexMaxChoicePoints) - 2u;
+    const size_t most = (static_cast<size_t>(kRegexStackWords) - 5u) / 3u;
     std::string text;
     for (size_t i = 0; i <= most; ++i) text += "ab";
     CompiledPattern cp;
@@ -264,6 +264,69 @@ TEST(RegexRepeatedGroup, NestedRepeatsWithoutAMatchStayPolynomial) {
         EXPECT_EQ(spans(p, a, false), "-") << p;
         EXPECT_EQ(spans(p, a, true), "-") << p;
     }
+}
+
+std::string repeat(const std::string& unit, size_t n, const std::string& between = "") {
+    std::string out;
+    for (size_t i = 0; i < n; ++i) out += (i > 0 ? between : "") + unit;
+    return out;
+}
+
+// A word limit on a text that breaks it: states x counts x length, not more.
+TEST(RegexRepeatedGroup, BoundedCountsAnswerOn64KBOfText) {
+    std::string prose = repeat("lorem ipsum dolor sit amet", 2500, " ");
+    ASSERT_GE(prose.size(), 65536u);
+    for (const char* p : {"^(\\w+\\s?){1,200}$", "^(\\w+\\s*){1,100}$", "^(\\w{1,10}\\s?){1,200}$", "^(\\w+?\\s?){2,30}$",
+                          "^(\\w+\\s?){200}$", "^((\\w+)\\s?){50,200}$"}) {
+        EXPECT_EQ(spans(p, prose + "!", false), "-") << p;
+        EXPECT_EQ(spans(p, prose + "!", true), "-") << p;
+        EXPECT_EQ(spans(p, prose.substr(0, 252) + "!", false), "-") << p;
+    }
+    const std::string a(65536, 'a');
+    for (const char* p : {"^(a+){2,30}$", "^([0-9a-f]+:?){2,8}$", "^([A-Za-z]+[ -]?){2,5}$", "^(a+){2,1000}$",
+                          "^(\\s*\\w+){1,1000}$", "^(\\w+?\\s?){2,8}$"}) {
+        EXPECT_EQ(spans(p, a + "!", false), "-") << p;
+        EXPECT_EQ(spans(p, a + "!", true), "-") << p;
+    }
+    EXPECT_EQ(spans("^(a+){2,30}$", a, false), "0 65536 65535 65536");
+    EXPECT_EQ(spans("^(\\w+\\s?){1,200}$", repeat("word", 200, " "), false), "0 999 995 999");
+    EXPECT_EQ(spans("^(\\w+\\s?){1,200}$", repeat("word", 201, " "), false), "-");
+}
+
+TEST(RegexRepeatedGroup, StackHoldsAFewHundredRepetitions) {
+    const size_t n = 300;
+    const struct { const char* pat; std::string text; } cases[] = {
+        {"^((\\w+)=(\\w+)&?)+$", repeat("key=val", n, "&")},
+        {"^((\\w+)\\s*=\\s*([^;]*);?\\s*)*$", repeat("k = v;", n, " ")},
+        {"([?&]([^=&]+)=([^&]*))+", "/p?k=v" + repeat("&k=v", n - 1)},
+        {"^(([^:]+):([^;]*);)+$", repeat("k:v;", n)},
+        {"^(\\w+=[^,]*,?)+$", repeat("key=val", n, ",")},
+        {"^(-?\\d+(\\.\\d+)?,?)+$", repeat("1.5", n, ",")},
+        {"^(\\s*at [\\w.$]+\\([^)]*\\)\\n?)+$", repeat("  at a.b.C(F.java:1)", n, "\n")},
+        {"\"([^\"\\\\]*(\\\\.)?)*\"", "\"" + repeat("ab\\n", n) + "\""},
+    };
+    for (const auto& c : cases) {
+        const std::string got = spans(c.pat, c.text, false);
+        EXPECT_NE(got, "-") << c.pat;
+        EXPECT_NE(got.rfind("exhausted", 0), 0u) << c.pat;
+    }
+}
+
+// The three ways to match a pattern (RegexWay) and the byte sets that skip
+// ends: `$`, a literal, a class, a multi-byte character, the end of a group.
+TEST(RegexBacktrack, EndsThatCannotContinueAreSkippedNotLost) {
+    const Spans kEnds[] = {
+        {"^(.*?)$", "a b", "0 3 0 3"},       {"([^.]+)$", "a.b.cd", "4 6 4 6"},   {"(\\w+)$", "a b", "2 3 2 3"},
+        {"^\\s*(.*?)\\s*$", " a b ", "0 5 1 4"}, {"^(.*)/(.*)$", "a/b/c", "0 5 0 3 4 5"},
+        {"(.*)é(.*)", "aébéc", "0 7 0 4 6 7"}, {"(.*?)é", "aéb", "0 3 0 1"},      {"(a*)(a?)$", "aa", "0 2 0 2 2 2"},
+        {"(a*)(a)$", "aaa", "0 3 0 2 2 3"},  {"(\\w*)(\\d+)", "ab12", "0 4 0 3 3 4"}, {"(a?)(b?)c", "abc", "0 3 0 1 1 2"},
+        {"^(x)?(y)?z", "yz", "0 2 -1 -1 0 1"}, {"(a{2,3})(a*?)$", "aaaa", "0 4 0 3 3 4"}, {"([^,]{1,2}),", "abc,", "1 4 1 3"},
+        {"^$", "", "0 0"},                   {"^", "a", "0 0"},                   {"a*$", "ba", "1 2"},
+    };
+    for (const Spans& c : kEnds) EXPECT_EQ(spans(c.pat, c.text, false), c.want) << "/" << c.pat << "/ on '" << c.text << "'";
+    EXPECT_EQ(spans("(\\w+)$", "ab\n", true), "0 2 0 2");   // Java's $ before a final terminator
+    EXPECT_EQ(spans("([^x]*?)$", "ab\n", true), "0 2 0 2");
+    EXPECT_EQ(spans("(.*)$", "ab\xC2\x85", true), "0 2 0 2");
 }
 
 // Past the memo, the stack or the steps, the search says so.

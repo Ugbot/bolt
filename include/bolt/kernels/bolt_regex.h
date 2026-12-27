@@ -58,6 +58,7 @@
 #pragma once
 
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -113,12 +114,34 @@ struct Node {
 // choice at the same position, which RE2 does not follow twice.
 constexpr uint8_t kLazyOnce = 2;
 
+// What can come right after an atom: the bytes a match can go on with, and
+// whether it can go on at the end of the text.
+struct RegexNext {
+    uint64_t ascii[2];
+    uint8_t  high;      // any byte >= 0x80
+    uint8_t  at_end;
+    uint8_t  alone;     // none of these is a byte of the atom: only its longest run can match
+};
+
+constexpr uint8_t kRegexNoNode = 0xFFu;
+
+inline bool regex_is_atom(const Node& n) noexcept {
+    return n.kind == NodeKind::Char || n.kind == NodeKind::Any || n.kind == NodeKind::Class;
+}
+
 struct CompiledPattern {
     Node    nodes[kMaxNodes];
     uint8_t n_nodes;
-    uint8_t n_groups;   // count of CAPTURING groups (group ids 1..n_groups)
-    uint8_t n_loops;    // groups with a quantifier
-    uint8_t n_repeats;  // of those, the ones that can match more than once
+    uint8_t n_groups;    // count of CAPTURING groups (group ids 1..n_groups)
+    uint8_t n_loops;     // groups with a quantifier
+    uint8_t n_repeats;   // of those, the ones that can match more than once
+    uint8_t lazy_once;   // a node has kLazyOnce
+    uint8_t anchored;    // begins with '^'
+    uint8_t direct;      // no choice in it is ever taken back
+    uint8_t first_atom;  // node every match begins with, or kRegexNoNode
+    uint64_t memo_nodes; // the nodes that can have a share of the matcher's memo
+    uint8_t outer[kMaxNodes];    // repeated group around each, or kRegexNoNode; set with a repeated group only
+    RegexNext next[kMaxNodes];   // set for the atoms with min_rep != max_rep only
 };
 
 // ---------------------------------------------------------------------
@@ -371,7 +394,7 @@ inline void regex_close_group(CompiledPattern* cp, uint16_t start) noexcept {
     gs->nullable = 1;
     for (uint16_t i = static_cast<uint16_t>(start + 1); i < end; ++i) {
         const Node& n = cp->nodes[i];
-        const bool atom = n.kind == NodeKind::Char || n.kind == NodeKind::Any || n.kind == NodeKind::Class;
+        const bool atom = regex_is_atom(n);
         const bool group = n.kind == NodeKind::GroupStart;
         if ((atom && n.min_rep > 0) || (group && n.min_rep > 0 && n.nullable == 0)) gs->nullable = 0;
         if (group) i = n.match_group_end;   // its own body is summed up in `nullable`
@@ -383,7 +406,7 @@ inline void regex_close_group(CompiledPattern* cp, uint16_t start) noexcept {
     if (gs->java != 0 || gs->max_rep != kUnbounded || gs->nullable == 0) return;
     for (uint16_t i = static_cast<uint16_t>(start + 1); i < end; ++i) {
         Node* n = &cp->nodes[i];
-        if (n->lazy != 0 && n->min_rep == 0) n->lazy = kLazyOnce;
+        if (n->lazy != 0 && n->min_rep == 0) { n->lazy = kLazyOnce; cp->lazy_once = 1; }
     }
 }
 
@@ -407,6 +430,8 @@ inline bool regex_compile_close(const char* pat, uint32_t len, uint32_t* io,
     return true;
 }
 
+#include "bolt/kernels/detail/bolt_regex_follow.inc"
+
 // Compile `pat[0..pat_len)` into `out`. Returns false on any unsupported
 // construct or a pattern too large for kMaxNodes/kMaxGroups (the caller
 // treats this as a clean compile-time InvalidInput, never a silent
@@ -416,7 +441,7 @@ inline bool regex_compile_flavor(const char* pat, uint32_t pat_len,
                                  CompiledPattern* out, bool java) noexcept {
     assert(pat != nullptr || pat_len == 0);
     assert(out != nullptr);
-    std::memset(out, 0, sizeof(*out));
+    std::memset(out, 0, offsetof(CompiledPattern, outer));
     uint16_t group_stack[kRegexMaxGroupDepth];
     uint8_t  stack_n = 0;
     uint8_t  next_group_id = 1;
@@ -479,6 +504,7 @@ inline bool regex_compile_flavor(const char* pat, uint32_t pat_len,
     out->n_groups = static_cast<std::uint8_t>(next_group_id - 1);
     assert(out->n_nodes <= kMaxNodes);
     assert(out->n_groups < kMaxGroups);
+    regex_compile_next(out);
     return true;
 }
 
