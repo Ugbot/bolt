@@ -387,8 +387,24 @@ BOLT_FORCE_INLINE void merge_sort_run_u32(
     while (j < hi)  dst[k++] = src[j++];
 }
 
-// merge_sort_run_u32 calling `stop(rows)` every kStopCheckRows outputs. False
-// when it said so: dst is then incomplete.
+// Merge every pair of adjacent `width` runs of [from, to).
+template <typename Compare>
+BOLT_FORCE_INLINE void merge_sort_pairs_u32(
+        const uint32_t* BOLT_RESTRICT src, uint32_t* BOLT_RESTRICT dst,
+        int64_t from, int64_t to, int64_t width, Compare less) noexcept {
+    assert(src != nullptr && dst != nullptr);
+    assert(from <= to && width >= 1);
+    for (int64_t lo = from; lo < to; lo += (width << 1)) {
+        const int64_t mid = (lo + width < to) ? (lo + width) : to;
+        const int64_t hi = (lo + (width << 1) < to) ? (lo + (width << 1)) : to;
+        merge_sort_run_u32(src, dst, lo, mid, hi, less);
+    }
+}
+
+// merge_sort_run_u32 calling `stop(rows)` between blocks. A block ends once one
+// run has given kStopCheckRows rows or ended, so there are at most two calls per
+// kStopCheckRows outputs whatever the keys. False when it said so: dst is then
+// incomplete.
 template <typename Compare, typename Stop>
 BOLT_FORCE_INLINE bool merge_sort_run_until_u32(
         const uint32_t* BOLT_RESTRICT src, uint32_t* BOLT_RESTRICT dst,
@@ -397,17 +413,16 @@ BOLT_FORCE_INLINE bool merge_sort_run_until_u32(
     assert(src != nullptr && dst != nullptr);
     int64_t i = lo, j = mid, k = lo;
     while (i < mid && j < hi) {
-        // Neither run can end within `safe` outputs, so they need one test each.
-        const int64_t left = mid - i, right = hi - j;
-        int64_t safe = left < right ? left : right;
-        if (safe > kStopCheckRows) safe = kStopCheckRows;
-        for (const int64_t lim = k + safe; k < lim; ++k) {
+        const int64_t k0 = k;
+        const int64_t i_end = mid - i < kStopCheckRows ? mid : i + kStopCheckRows;
+        const int64_t j_end = hi - j < kStopCheckRows ? hi : j + kStopCheckRows;
+        while (i < i_end && j < j_end) {
             const bool take_left = !less(src[j], src[i]);
-            dst[k] = take_left ? src[i] : src[j];
+            dst[k++] = take_left ? src[i] : src[j];
             i += static_cast<int64_t>(take_left);
             j += static_cast<int64_t>(!take_left);
         }
-        if (stop(safe)) return false;
+        if (stop(k - k0)) return false;
     }
     while (i < mid) dst[k++] = src[i++];
     while (j < hi)  dst[k++] = src[j++];
@@ -432,23 +447,23 @@ BOLT_FORCE_INLINE bool merge_sort_indirect_until_u32(
         merge_sort_insertion_u32(perm, n, less);
         return true;
     }
+    static_assert((kStopCheckRows & (kStopCheckRows - 1)) == 0);
     uint32_t* a = perm;
     uint32_t* b = scratch;
     // Bounded outer loop: width doubles each pass, <= ceil(log2 n) passes.
     for (int64_t width = 1; width < n; width <<= 1) {
-        int64_t since = 0;
-        for (int64_t lo = 0; lo < n; lo += (width << 1)) {
-            const int64_t mid = (lo + width < n) ? (lo + width) : n;
-            const int64_t hi = (lo + (width << 1) < n) ? (lo + (width << 1)) : n;
-            if (hi - lo > kStopCheckRows) {
-                if (!merge_sort_run_until_u32(a, b, lo, mid, hi, less, stop)) return false;
+        const int64_t span = width << 1;
+        // Whole merges per block: spans are powers of two, as the block is.
+        const int64_t block = span < kStopCheckRows ? kStopCheckRows : span;
+        for (int64_t from = 0; from < n; from += block) {
+            const int64_t to = n - from < block ? n : from + block;
+            if (span > kStopCheckRows) {
+                const int64_t mid = from + width < to ? from + width : to;
+                if (!merge_sort_run_until_u32(a, b, from, mid, to, less, stop)) return false;
                 continue;
             }
-            merge_sort_run_u32(a, b, lo, mid, hi, less);
-            since += hi - lo;
-            if (since < kStopCheckRows) continue;
-            if (stop(since)) return false;
-            since = 0;
+            merge_sort_pairs_u32(a, b, from, to, width, less);
+            if (stop(to - from)) return false;
         }
         uint32_t* tmp = a; a = b; b = tmp;  // ping-pong
     }

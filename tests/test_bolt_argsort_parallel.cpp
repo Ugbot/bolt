@@ -245,10 +245,33 @@ TEST(ArgsortStop, SerialStopsWithinTheBoundAndSortsWhenNotStopped) {
     EXPECT_EQ(d.perm, reference_perm(d.keys));
 }
 
+// Keys that run one side of a merge dry early: the calls follow the rows
+// handled, not how evenly the two runs drain.
+TEST(ArgsortStop, OutlierKeysDoNotMakeItAskPerRow) {
+    struct CountsCalls {
+        int64_t* calls;
+        bool operator()(int64_t) const noexcept { ++*calls; return false; }
+    };
+    int64_t passes = 0;
+    for (int64_t w = 1; w < kStopN; w <<= 1) ++passes;
+    for (const int64_t every : {int64_t{0}, int64_t{100'000}, int64_t{1'000}, int64_t{20}}) {
+        StopCase c(kStopN);
+        for (int64_t i = 0; i < kStopN; ++i)
+            c.keys[i] = every != 0 && i % every == 0 ? UINT64_MAX : static_cast<uint64_t>(i);
+        auto less = [&](uint32_t a, uint32_t b) { return c.keys[a] < c.keys[b]; };
+        int64_t calls = 0;
+        ASSERT_TRUE(bolt::kernels::merge_sort_indirect_until_u32(c.perm.data(), c.scratch.data(), kStopN, less,
+                                                                 CountsCalls{&calls}));
+        EXPECT_LE(calls, passes * (2 * kStopN / bolt::kStopCheckRows + 1)) << every;
+        EXPECT_EQ(c.perm, reference_perm(c.keys)) << every;
+    }
+}
+
 TEST(ArgsortStop, ParallelStopsInBlocksAndInMerges) {
     bolt::Scheduler sched;
     ASSERT_TRUE(sched.init(4));
-    for (const int64_t after : {int64_t{1}, 10 * kStopN, 22 * kStopN}) {
+    // Four blocks sort in 20 passes less their copied tails; 21 n is inside the last merge.
+    for (const int64_t after : {int64_t{1}, 10 * kStopN, 21 * kStopN}) {
         StopCase c(kStopN);
         auto less = [&](uint32_t a, uint32_t b) { return c.keys[a] < c.keys[b]; };
         std::atomic<int64_t> seen{0}, widest{0};
@@ -262,6 +285,7 @@ TEST(ArgsortStop, ParallelStopsInBlocksAndInMerges) {
     std::atomic<int64_t> seen{0}, widest{0};
     EXPECT_TRUE(bolt::kernels::parallel_merge_sort_indirect_until_u32(
         d.perm.data(), d.scratch.data(), kStopN, less, &sched, StopAfterRows{&seen, &widest, INT64_MAX}));
+    sched.shutdown();   // its workers outlive the object otherwise
     EXPECT_EQ(d.perm, reference_perm(d.keys));
 }
 
@@ -289,5 +313,6 @@ TEST(ArgsortStop, PlainSortsIgnoreACancelledQuery) {
         bolt::kernels::sort_indirect_i64_scratch(p32.data(), k64.data(), s32.data(), kStopN, true);
         for (int64_t i = 0; i < kStopN; ++i) ASSERT_EQ(static_cast<uint32_t>(p32[i]), want[i]) << i;
     }
+    sched.shutdown();
     bolt::query_ctx_release(q);
 }
