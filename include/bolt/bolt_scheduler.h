@@ -321,7 +321,8 @@ private:
         Node* ptr = reinterpret_cast<Node*>(old);
         while (ptr && !head.compare_exchange_weak(
                 old, reinterpret_cast<uintptr_t>(ptr->next),
-                std::memory_order_release, std::memory_order_relaxed)) {
+                std::memory_order_release, std::memory_order_acquire)) {
+            // Acquire: the retry takes a node another thread has just released.
             ptr = reinterpret_cast<Node*>(old);
         }
         return ptr;
@@ -712,8 +713,15 @@ struct Scheduler {
     // =====================================================================
 
     /// Fire-and-forget task. Safe from any number of threads concurrently.
-    void submit(TaskFn fn, void* arg) noexcept {
-        ring.submit_wait(fn, arg, SpinPolicy::SpinYield, sched_group::enter());
+    void submit(TaskFn fn, void* arg) noexcept { submit_to_group(fn, arg, sched_group::enter()); }
+
+    /// A task the caller's wait_all does not wait for. For a task that waits for its submitter (a scan worker
+    /// blocked until the consumer drains it): in the group, any wait_all by that thread would never return.
+    /// The submitter needs its own way to know the task is over.
+    void submit_detached(TaskFn fn, void* arg) noexcept { submit_to_group(fn, arg, nullptr); }
+
+    void submit_to_group(TaskFn fn, void* arg, sched_group::Slot* group) noexcept {
+        ring.submit_wait(fn, arg, SpinPolicy::SpinYield, group);
         stats.tasks_submitted.fetch_add(1, std::memory_order_relaxed);
         // Wave 18a — wake any ParkWait worker that may be sleeping on
         // `submit_seq_`. Release-order bump ensures the ring push above
@@ -912,6 +920,7 @@ inline void scheduler_worker_loop(Scheduler* sched, uint32_t worker_id) noexcept
         sched->cfg.on_worker_start(sched->cfg.worker_hook_ctx, worker_id);
     }
     tl_arena = sched->worker_arenas[worker_id];
+    (void)tl_arena->bind_owner_thread();
     tl_worker_index = worker_id;   // per-worker task thread_id (see trampolines)
     const SpinPolicy policy = sched->worker_configs[worker_id].spin_policy;
     const uint32_t max_spins = sched->worker_configs[worker_id].spin_count;
@@ -969,6 +978,7 @@ inline void scheduler_worker_loop(Scheduler* sched, uint32_t worker_id) noexcept
     if (sched->cfg.on_worker_stop != nullptr) {
         sched->cfg.on_worker_stop(sched->cfg.worker_hook_ctx, worker_id);
     }
+    tl_arena->restore_owner_thread(nullptr);
     tl_arena = nullptr;
     tl_worker_index = UINT32_MAX;
 }

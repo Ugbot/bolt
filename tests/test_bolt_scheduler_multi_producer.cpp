@@ -179,6 +179,38 @@ TEST(BoltSchedulerMultiProducer, WaitAllWaitsForTheCallersOwnTasks) {
     EXPECT_EQ(early, 0u) << "wait_all returned before the caller's own task finished";
 }
 
+// A task that waits for its submitter must not hold that thread's wait_all (G2CHK-1506).
+struct WaitsForSubmitter {
+    std::atomic<bool> released{false};
+    std::atomic<bool> gave_up{false};
+    std::atomic<bool> done{false};
+};
+
+void waits_for_submitter(void* p) noexcept {
+    auto* w = static_cast<WaitsForSubmitter*>(p);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!w->released.load(std::memory_order_acquire) && !w->gave_up.load()) {
+        if (std::chrono::steady_clock::now() >= until) w->gave_up.store(true);
+        std::this_thread::yield();
+    }
+    w->done.store(true, std::memory_order_release);
+}
+
+TEST(BoltSchedulerMultiProducer, WaitAllLeavesDetachedTasksAlone) {
+    static bolt::Scheduler sched;
+    ASSERT_TRUE(sched.init(kWorkers));
+    static WaitsForSubmitter w;
+    std::atomic<std::uint32_t> ran{0};
+    sched.submit_detached(&waits_for_submitter, &w);
+    sched.submit([](void* p) noexcept { static_cast<std::atomic<std::uint32_t>*>(p)->fetch_add(1); }, &ran);
+    sched.wait_all();
+    EXPECT_EQ(ran.load(), 1u);
+    EXPECT_FALSE(w.gave_up.load()) << "wait_all waited for the detached task";
+    w.released.store(true, std::memory_order_release);
+    while (!w.done.load(std::memory_order_acquire)) std::this_thread::yield();
+    sched.shutdown();
+}
+
 }  // namespace
 
 #if !defined(_WIN32)   // needs a per-thread CPU clock

@@ -2877,6 +2877,14 @@ target_link_libraries(test_bolt_arena_concurrent
 bolt_apply_hardening(test_bolt_arena_concurrent)
 add_test(NAME test_bolt_arena_concurrent COMMAND test_bolt_arena_concurrent)
 
+# G2CHK-1506: links gtest only, so the switch holds for the whole binary.
+add_executable(test_bolt_arena_owner test_bolt_arena_owner.cpp)
+target_include_directories(test_bolt_arena_owner PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_compile_definitions(test_bolt_arena_owner PRIVATE BOLT_ARENA_OWNER_CHECK=1)
+target_link_libraries(test_bolt_arena_owner PRIVATE GTest::gtest_main)
+bolt_apply_hardening(test_bolt_arena_owner)
+add_test(NAME test_bolt_arena_owner COMMAND test_bolt_arena_owner)
+
 add_executable(test_bolt_arena_frozen test_bolt_arena_frozen.cpp)
 target_link_libraries(test_bolt_arena_frozen
     PRIVATE bolt::bolt GTest::gtest GTest::gtest_main)

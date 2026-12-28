@@ -165,6 +165,30 @@ TEST(BoltGroupbyTyped, MinMaxInt64) {
     }
 }
 
+// G2CHK-1506: a caller that does not own the state's arena gets every output
+// buffer from its own.
+TEST(BoltGroupbyTyped, FinalizeAllocatesFromTheCallersArena) {
+    Arena owner, caller;
+    int64_t ks[] = {1, 1, 2, 2};
+    int64_t vs[] = {30, 10, 5, 7};
+    BoltColumn key = BoltColumn::make_flat(ks, nullptr, 4, BoltType::Int64);
+    BoltColumn val = BoltColumn::make_flat(vs, nullptr, 4, BoltType::Int64);
+    const AggSpec spec = make_spec(AggKind::Sum, 0);
+    GroupbyTypedState st{};
+    ASSERT_TRUE(groupby_agg_multi_key_typed_begin(&st, &owner, &key, 1, &val, 1, &spec, 1, 8));
+    groupby_agg_multi_key_typed_ingest(&st, &key, &val, nullptr, 0, 4);
+    const size_t used = owner.total_allocated();
+    BoltColumn ok[1], oa[1];
+    uint32_t ng = 0;
+    ASSERT_TRUE(groupby_agg_multi_key_typed_finalize(&st, ok, oa, &ng, &caller));
+    ASSERT_EQ(ng, 2u);
+    EXPECT_EQ(owner.total_allocated(), used);
+    EXPECT_TRUE(caller.contains_backing(ok[0].data, ng * sizeof(int64_t)));
+    EXPECT_TRUE(caller.contains_backing(oa[0].data, ng * sizeof(int64_t)));
+    const auto* sums = static_cast<const int64_t*>(oa[0].data);
+    EXPECT_EQ(sums[0] + sums[1], 52);
+}
+
 // --- K-AGG-A.2 item 1: NULL masking via BoltColumn::validity ---
 //
 // Build a 6-row column with rows 1 and 4 NULL. Bits set: 0,2,3,5 → byte 0b00101101

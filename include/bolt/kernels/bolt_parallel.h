@@ -2,9 +2,8 @@
 //
 // Design notes (Tiger Style, Wave F+):
 //   - Every function is noexcept; no exceptions, no RTTI, no smart pointers.
-//   - All scratch memory comes from the caller-supplied Arena (or the
-//     scheduler's per-worker arenas for the groupby variant). No heap on the
-//     hot path.
+//   - All scratch memory comes from the caller-supplied Arena, allocated on
+//     the calling thread. No heap on the hot path.
 //   - We cannot rely on scheduler worker-id routing: bolt's submit_range pushes
 //     morsels onto a SPMC ring and every morsel's `thread_id` argument is 0.
 //     Therefore the partial-buffer design here is **per-morsel**, indexed by
@@ -141,9 +140,8 @@ inline int64_t parallel_filter_gt(Scheduler*           sched,
 // parallel_sum
 // ---------------------------------------------------------------------------
 // Per-morsel accumulator, summed serially after wait. No atomics in the inner
-// loop. The caller does not supply an arena: partials live in the scheduler's
-// worker-0 arena (startup-sized, reused every call). This matches the
-// "scheduler owns its scratch" convention.
+// loop. Partials live in the caller's arena, never in a worker's: worker 0 may
+// be running another caller's task and bumping its own (G2CHK-1506).
 
 template <typename T>
 struct ParallelSumCtx {
@@ -166,7 +164,8 @@ inline void parallel_sum_morsel(void* user_data, uint32_t start, uint32_t end,
 template <typename T>
 inline accum_t<T> parallel_sum(Scheduler*           sched,
                                const T* BOLT_RESTRICT data,
-                               int64_t              n) noexcept {
+                               int64_t              n,
+                               Arena*               arena) noexcept {
     assert(data != nullptr || n == 0);
     assert(n >= 0);
 
@@ -181,9 +180,8 @@ inline accum_t<T> parallel_sum(Scheduler*           sched,
     assert(num_morsels64 <= 0xFFFFFFFFu);
     const uint32_t num_morsels = static_cast<uint32_t>(num_morsels64);
 
-    Arena* scratch = sched->worker_arena(0);
-    assert(scratch != nullptr);
-    accum_t<T>* partials = scratch->allocate_array<accum_t<T>>(num_morsels);
+    assert(arena != nullptr);
+    accum_t<T>* partials = arena->allocate_array<accum_t<T>>(num_morsels);
     if (!partials) return sum<T>(data, n);  // Fall back to serial on OOM.
     memset(partials, 0, num_morsels * sizeof(accum_t<T>));
 

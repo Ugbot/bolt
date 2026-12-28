@@ -187,6 +187,23 @@ static_assert(BOLT_CHANNEL_SLOT_ALIGNMENT_BYTES == BOLT_CONFIGURED_CHANNEL_SLOT_
     #define BOLT_PREFETCH_TABLE_CAPACITY_THRESHOLD 2048
 #endif
 
+// 1: an arena bound to a thread (Arena::bind_owner_thread) aborts when another
+// thread allocates from it, so a cross-thread bump fails on every run instead
+// of once in a million. Costs a load and a branch per allocate, so it is on
+// only in sanitizer builds unless set. It does not change Arena's layout.
+#ifndef BOLT_ARENA_OWNER_CHECK
+    #if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+        #define BOLT_ARENA_OWNER_CHECK 1
+    #elif defined(__has_feature)
+        #if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+            #define BOLT_ARENA_OWNER_CHECK 1
+        #endif
+    #endif
+#endif
+#ifndef BOLT_ARENA_OWNER_CHECK
+    #define BOLT_ARENA_OWNER_CHECK 0
+#endif
+
 // ---------------------------------------------------------------------------
 // constexpr mirror — runtime code reads these, not the macros.
 // ---------------------------------------------------------------------------
