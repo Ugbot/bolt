@@ -5,6 +5,11 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace bolt {
+// bolt_stop.h: rows a kernel handles between calls of its caller's stop check
+inline constexpr std::int64_t kStopCheckRows = 1 << 14;
+}  // namespace bolt
+
 namespace bolt::cal {
 // bolt_calendar.h
 inline constexpr std::int64_t kMaxAbsDays = 106751991LL;

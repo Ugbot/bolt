@@ -117,6 +117,7 @@
 #pragma once
 
 #include "bolt/bolt_port.h"
+#include "bolt/bolt_stop.h"
 
 #include <cassert>
 #include <cstdint>
@@ -416,12 +417,16 @@ BOLT_FORCE_INLINE void radix_fill_biased_f64(uint64_t* BOLT_RESTRICT bkeys,
 // LEAST-significant key FIRST, yields full lexicographic multi-key order.
 // Constant byte-passes are skipped; result left in `perm` (copied back if an odd
 // number of scatter passes ran). All scratch caller-owned; no allocation.
-BOLT_FORCE_INLINE void radix_refine_perm_u64(
+//
+// `stop(rows)` runs before each scatter pass; true ends the sort and returns
+// false, `perm` unspecified.
+template <typename Stop>
+BOLT_FORCE_INLINE bool radix_refine_perm_until_u64(
         int32_t* BOLT_RESTRICT perm, const uint64_t* BOLT_RESTRICT bkeys,
-        int32_t* BOLT_RESTRICT perm_scratch, int64_t n) noexcept {
+        int32_t* BOLT_RESTRICT perm_scratch, int64_t n, Stop stop) noexcept {
     assert((perm != nullptr && bkeys != nullptr) || n == 0);
     assert(perm_scratch != nullptr || n < 2);
-    if (n < 2) return;
+    if (n < 2) return true;
     int64_t hists[kRadixPasses * kRadixBuckets] = {0};
     radix_histogram_all(bkeys, n, hists);
     int32_t* pa = perm;
@@ -429,6 +434,7 @@ BOLT_FORCE_INLINE void radix_refine_perm_u64(
     for (int pass = 0; pass < kRadixPasses; ++pass) {
         int64_t* hist = hists + pass * kRadixBuckets;
         if (radix_pass_is_constant(hist, n)) continue;  // identity pass
+        if (stop(n)) return false;
         radix_prefix_sum(hist);
         radix_scatter_indirect(pa, bkeys, pb, n, pass * kRadixBits, hist);
         int32_t* tmp = pa; pa = pb; pb = tmp;
@@ -436,6 +442,16 @@ BOLT_FORCE_INLINE void radix_refine_perm_u64(
     if (pa != perm) {
         for (int64_t i = 0; i < n; ++i) perm[i] = pa[i];
     }
+    return true;
+}
+
+BOLT_FORCE_INLINE void radix_refine_perm_u64(
+        int32_t* BOLT_RESTRICT perm, const uint64_t* BOLT_RESTRICT bkeys,
+        int32_t* BOLT_RESTRICT perm_scratch, int64_t n) noexcept {
+    const bool done = radix_refine_perm_until_u64(
+        perm, bkeys, perm_scratch, n, NeverStops{});
+    assert(done);
+    (void)done;
 }
 
 }  // namespace kernels

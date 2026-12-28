@@ -86,7 +86,7 @@ inline double quantile_f64(const double* BOLT_RESTRICT vals, std::int64_t n,
     if (n == 1) return vals[0];
     assert(key_scratch != nullptr && perm != nullptr && sort_scratch != nullptr);
     for (std::int64_t i = 0; i < n; ++i) key_scratch[i] = f64_sortable_key(vals[i]);
-    sort_indirect_i64_scratch(perm, key_scratch, sort_scratch, n, /*ascending=*/true);
+    sort_indirect_i64_scratch(perm, key_scratch, sort_scratch, n, /*ascending=*/true, StopsWithQuery{});
     const double h  = q * static_cast<double>(n - 1);
     const double hf = std::floor(h);
     std::int64_t lo = static_cast<std::int64_t>(hf);
@@ -123,7 +123,7 @@ inline double quantile_prom_f64(const double* BOLT_RESTRICT vals, std::int64_t n
         key_scratch[i] = f64_sortable_key(vals[i]);   // NaN keys sort last
         nan_count += std::isnan(vals[i]) ? 1 : 0;
     }
-    sort_indirect_i64_scratch(perm, key_scratch, sort_scratch, n, /*ascending=*/true);
+    sort_indirect_i64_scratch(perm, key_scratch, sort_scratch, n, /*ascending=*/true, StopsWithQuery{});
     const double rank = phi * static_cast<double>(n - 1);
     const double fl = std::floor(rank);
     const std::int64_t lo = fl > 0.0 ? static_cast<std::int64_t>(fl) : 0;

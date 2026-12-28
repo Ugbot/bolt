@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -195,4 +196,98 @@ TEST(ArgsortParallel, Benchmark1MSingleVsParallel) {
     if (bolt_test::timing_gate_enabled()) {
         EXPECT_LT(ns_per_elem_par, ns_per_elem_single);
     }
+}
+
+// ---- the *_until forms (bolt_stop.h) --------------------------------------
+
+namespace {
+
+// Says stop once `after` rows were reported, from whichever thread.
+struct StopAfterRows {
+    std::atomic<int64_t>* seen;
+    std::atomic<int64_t>* widest;
+    int64_t after;
+    bool operator()(int64_t rows) const noexcept {
+        int64_t w = widest->load();
+        while (rows > w && !widest->compare_exchange_weak(w, rows)) {}
+        return seen->fetch_add(rows) + rows >= after;
+    }
+};
+
+struct StopCase {
+    std::vector<uint64_t> keys;
+    std::vector<uint32_t> perm, scratch;
+    explicit StopCase(int64_t n) : keys(n), perm(n), scratch(n) {
+        std::mt19937_64 rng(7);
+        for (auto& k : keys) k = rng() % 100000;
+        for (int64_t i = 0; i < n; ++i) perm[i] = static_cast<uint32_t>(i);
+    }
+};
+
+constexpr int64_t kStopN = 3'000'000;
+
+}  // namespace
+
+TEST(ArgsortStop, SerialStopsWithinTheBoundAndSortsWhenNotStopped) {
+    StopCase c(kStopN);
+    auto less = [&](uint32_t a, uint32_t b) { return c.keys[a] < c.keys[b]; };
+    std::atomic<int64_t> seen{0}, widest{0};
+    // Past every small pass, so the stop lands inside one large merge.
+    const int64_t after = 20 * kStopN;
+    EXPECT_FALSE(bolt::kernels::merge_sort_indirect_until_u32(c.perm.data(), c.scratch.data(), kStopN, less,
+                                                              StopAfterRows{&seen, &widest, after}));
+    EXPECT_LT(seen.load(), after + 2 * bolt::kStopCheckRows);
+    EXPECT_LE(widest.load(), 2 * bolt::kStopCheckRows);
+    StopCase d(kStopN);
+    auto less_d = [&](uint32_t a, uint32_t b) { return d.keys[a] < d.keys[b]; };
+    EXPECT_TRUE(bolt::kernels::merge_sort_indirect_until_u32(d.perm.data(), d.scratch.data(), kStopN, less_d,
+                                                             StopAfterRows{&seen, &widest, INT64_MAX}));
+    EXPECT_EQ(d.perm, reference_perm(d.keys));
+}
+
+TEST(ArgsortStop, ParallelStopsInBlocksAndInMerges) {
+    bolt::Scheduler sched;
+    ASSERT_TRUE(sched.init(4));
+    for (const int64_t after : {int64_t{1}, 10 * kStopN, 22 * kStopN}) {
+        StopCase c(kStopN);
+        auto less = [&](uint32_t a, uint32_t b) { return c.keys[a] < c.keys[b]; };
+        std::atomic<int64_t> seen{0}, widest{0};
+        EXPECT_FALSE(bolt::kernels::parallel_merge_sort_indirect_until_u32(
+            c.perm.data(), c.scratch.data(), kStopN, less, &sched, StopAfterRows{&seen, &widest, after}));
+        EXPECT_LT(seen.load(), after + 64 * bolt::kStopCheckRows) << after;
+        for (const uint32_t p : c.perm) ASSERT_LT(p, static_cast<uint32_t>(kStopN));
+    }
+    StopCase d(kStopN);
+    auto less = [&](uint32_t a, uint32_t b) { return d.keys[a] < d.keys[b]; };
+    std::atomic<int64_t> seen{0}, widest{0};
+    EXPECT_TRUE(bolt::kernels::parallel_merge_sort_indirect_until_u32(
+        d.perm.data(), d.scratch.data(), kStopN, less, &sched, StopAfterRows{&seen, &widest, INT64_MAX}));
+    EXPECT_EQ(d.perm, reference_perm(d.keys));
+}
+
+// A sort nobody asked to stop finishes on a cancelled query's thread: a storage
+// flush or a shared index build must never see an unsorted result.
+TEST(ArgsortStop, PlainSortsIgnoreACancelledQuery) {
+    std::atomic<uint32_t> cancel{1};
+    bolt::QueryCtx* q = bolt::query_ctx_acquire(bolt::QueryLimits{}, &cancel);
+    ASSERT_NE(q, nullptr);
+    bolt::Scheduler sched;
+    ASSERT_TRUE(sched.init(4));
+    {
+        bolt::QueryCtxScope scope(q);
+        ASSERT_TRUE(bolt::query_poll_now());
+        StopCase c(kStopN);
+        auto less = [&](uint32_t a, uint32_t b) { return c.keys[a] < c.keys[b]; };
+        const std::vector<uint32_t> want = reference_perm(c.keys);
+        parallel_merge_sort_indirect_u32(c.perm.data(), c.scratch.data(), kStopN, less, &sched);
+        EXPECT_EQ(c.perm, want);
+        for (int64_t i = 0; i < kStopN; ++i) c.perm[i] = static_cast<uint32_t>(i);
+        merge_sort_indirect_u32(c.perm.data(), c.scratch.data(), kStopN, less);
+        EXPECT_EQ(c.perm, want);
+        std::vector<int64_t> k64(c.keys.begin(), c.keys.end());
+        std::vector<int32_t> p32(kStopN), s32(kStopN);
+        bolt::kernels::sort_indirect_i64_scratch(p32.data(), k64.data(), s32.data(), kStopN, true);
+        for (int64_t i = 0; i < kStopN; ++i) ASSERT_EQ(static_cast<uint32_t>(p32[i]), want[i]) << i;
+    }
+    bolt::query_ctx_release(q);
 }

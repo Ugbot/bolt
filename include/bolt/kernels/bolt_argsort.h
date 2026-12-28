@@ -63,7 +63,7 @@
 #pragma once
 
 #include "bolt/bolt_port.h"
-#include "bolt/bolt_query_ctx.h"
+#include "bolt/bolt_stop.h"
 
 #include <cassert>
 #include <cstdint>
@@ -143,17 +143,18 @@ BOLT_FORCE_INLINE void argsort_merge_run_i64(const int32_t* BOLT_RESTRICT src,
 // `perm` must already be initialised to identity [0, n) by the caller's
 // public entry. After return `perm` holds the sorted permutation.
 // ---------------------------------------------------------------------------
+template <typename Stop>
 BOLT_FORCE_INLINE void argsort_mergesort_i64(int32_t* BOLT_RESTRICT perm,
                                              int32_t* BOLT_RESTRICT scratch,
                                              const int64_t* BOLT_RESTRICT keys,
-                                             int64_t n, bool ascending) noexcept {
+                                             int64_t n, bool ascending, Stop stop) noexcept {
     assert(perm != nullptr && keys != nullptr);
     assert(scratch != nullptr || n == 0);
     int32_t* a = perm;
     int32_t* b = scratch;
     // Bounded outer loop: width doubles each pass, <= ceil(log2 n) passes.
     for (int64_t width = 1; width < n; width <<= 1) {
-        if (query_poll_now()) break;   // a permutation still; the query is over
+        if (stop(n)) break;   // a permutation still, in no useful order
         for (int64_t lo = 0; lo < n; lo += (width << 1)) {
             const int64_t mid = (lo + width < n) ? (lo + width) : n;
             const int64_t hi = (lo + (width << 1) < n) ? (lo + (width << 1)) : n;
@@ -174,10 +175,13 @@ BOLT_FORCE_INLINE void argsort_mergesort_i64(int32_t* BOLT_RESTRICT perm,
 // Stable argsort with a caller-provided int32 scratch buffer of n entries.
 // out: perm[0..n) is a permutation of [0,n) such that keys[perm[i]] is
 // ascending (ascending=true) or descending (ascending=false). Ties break
-// by original index (stable). No heap allocation.
+// by original index (stable). No heap allocation. `stop` (bolt_stop.h) is asked
+// between merge passes; once it says so the order is unusable.
+template <typename Stop = NeverStops>
 BOLT_FORCE_INLINE void sort_indirect_i64_scratch(
         int32_t* BOLT_RESTRICT perm, const int64_t* BOLT_RESTRICT keys,
-        int32_t* BOLT_RESTRICT scratch, int64_t n, bool ascending) noexcept {
+        int32_t* BOLT_RESTRICT scratch, int64_t n, bool ascending,
+        Stop stop = {}) noexcept {
     assert(n >= 0);
     assert(perm != nullptr || n == 0);
     assert(keys != nullptr || n == 0);
@@ -187,7 +191,7 @@ BOLT_FORCE_INLINE void sort_indirect_i64_scratch(
         return;
     }
     assert(scratch != nullptr);
-    argsort_mergesort_i64(perm, scratch, keys, n, ascending);
+    argsort_mergesort_i64(perm, scratch, keys, n, ascending, stop);
 }
 
 // Convenience entry: uses a fixed on-stack scratch. Asserts
@@ -383,28 +387,68 @@ BOLT_FORCE_INLINE void merge_sort_run_u32(
     while (j < hi)  dst[k++] = src[j++];
 }
 
+// merge_sort_run_u32 calling `stop(rows)` every kStopCheckRows outputs. False
+// when it said so: dst is then incomplete.
+template <typename Compare, typename Stop>
+BOLT_FORCE_INLINE bool merge_sort_run_until_u32(
+        const uint32_t* BOLT_RESTRICT src, uint32_t* BOLT_RESTRICT dst,
+        int64_t lo, int64_t mid, int64_t hi, Compare less, Stop stop) noexcept {
+    assert(lo <= mid && mid <= hi);
+    assert(src != nullptr && dst != nullptr);
+    int64_t i = lo, j = mid, k = lo;
+    while (i < mid && j < hi) {
+        // Neither run can end within `safe` outputs, so they need one test each.
+        const int64_t left = mid - i, right = hi - j;
+        int64_t safe = left < right ? left : right;
+        if (safe > kStopCheckRows) safe = kStopCheckRows;
+        for (const int64_t lim = k + safe; k < lim; ++k) {
+            const bool take_left = !less(src[j], src[i]);
+            dst[k] = take_left ? src[i] : src[j];
+            i += static_cast<int64_t>(take_left);
+            j += static_cast<int64_t>(!take_left);
+        }
+        if (stop(safe)) return false;
+    }
+    while (i < mid) dst[k++] = src[i++];
+    while (j < hi)  dst[k++] = src[j++];
+    return true;
+}
+
 // Explicit STABLE BOTTOM-UP MERGE SORT of a uint32 permutation by `less`.
 // `perm` is caller-initialised to identity [0,n); `scratch` is a caller-owned
 // uint32 buffer of n entries (only required when n > kArgsortInsertionCap).
 // No allocation; bounded passes; stable. See header comment above.
-template <typename Compare>
-BOLT_FORCE_INLINE void merge_sort_indirect_u32(
+//
+// `stop(rows)` is called with the rows handled since its last call, every
+// kStopCheckRows or so; true ends the sort. Returns false then, `perm`
+// unspecified.
+template <typename Compare, typename Stop>
+BOLT_FORCE_INLINE bool merge_sort_indirect_until_u32(
         uint32_t* BOLT_RESTRICT perm, uint32_t* BOLT_RESTRICT scratch,
-        int64_t n, Compare less) noexcept {
+        int64_t n, Compare less, Stop stop) noexcept {
     assert(perm != nullptr || n == 0);
     assert(scratch != nullptr || n <= kArgsortInsertionCap);
     if (n <= kArgsortInsertionCap) {
         merge_sort_insertion_u32(perm, n, less);
-        return;
+        return true;
     }
     uint32_t* a = perm;
     uint32_t* b = scratch;
     // Bounded outer loop: width doubles each pass, <= ceil(log2 n) passes.
     for (int64_t width = 1; width < n; width <<= 1) {
+        int64_t since = 0;
         for (int64_t lo = 0; lo < n; lo += (width << 1)) {
             const int64_t mid = (lo + width < n) ? (lo + width) : n;
             const int64_t hi = (lo + (width << 1) < n) ? (lo + (width << 1)) : n;
+            if (hi - lo > kStopCheckRows) {
+                if (!merge_sort_run_until_u32(a, b, lo, mid, hi, less, stop)) return false;
+                continue;
+            }
             merge_sort_run_u32(a, b, lo, mid, hi, less);
+            since += hi - lo;
+            if (since < kStopCheckRows) continue;
+            if (stop(since)) return false;
+            since = 0;
         }
         uint32_t* tmp = a; a = b; b = tmp;  // ping-pong
     }
@@ -412,6 +456,16 @@ BOLT_FORCE_INLINE void merge_sort_indirect_u32(
     if (a != perm) {
         for (int64_t i = 0; i < n; ++i) perm[i] = a[i];
     }
+    return true;
+}
+
+template <typename Compare>
+BOLT_FORCE_INLINE void merge_sort_indirect_u32(
+        uint32_t* BOLT_RESTRICT perm, uint32_t* BOLT_RESTRICT scratch,
+        int64_t n, Compare less) noexcept {
+    const bool done = merge_sort_indirect_until_u32(perm, scratch, n, less, NeverStops{});
+    assert(done);
+    (void)done;
 }
 
 }  // namespace kernels
