@@ -1771,3 +1771,40 @@ TEST(BoltGroupbyTypedG2chk1529, SixteenKeysGroupAndMerge) {
 }
 
 }  // namespace g2chk1529
+
+namespace g2chk1527 {
+
+using namespace bolt;
+
+// A merge grows its table before it is full, and one that may not grow still takes every group up to its cap.
+TEST(BoltGroupbyTypedG2chk1527, MergeGrowsAtTheLoadIngestDoes) {
+    constexpr uint32_t n = 100000;
+    std::vector<int64_t> k(n);
+    for (uint32_t i = 0; i < n; ++i) k[i] = int64_t{i} * 7 - 50;
+    BoltColumn key = BoltColumn::make_flat(k.data(), nullptr, n, BoltType::Int64);
+    AggSpec spec = make_spec(AggKind::Sum, 0);
+    Arena arena;
+    GroupbyTypedState src{};
+    ASSERT_TRUE(groupby_agg_multi_key_typed_begin(&src, &arena, &key, 1, &key, 1, &spec, 1, 64, 1u << 20));
+    groupby_agg_multi_key_typed_ingest(&src, &key, &key, nullptr, 0, n);
+    for (const uint64_t grow : {uint64_t{1} << 20, uint64_t{0}}) {
+        GroupbyTypedState dst{};
+        ASSERT_TRUE(groupby_agg_multi_key_typed_begin(&dst, &arena, &key, 1, &key, 1, &spec, 1, grow != 0 ? 64 : n, grow));
+        ASSERT_TRUE(groupby_agg_multi_key_typed_merge(&dst, &src));
+        if (grow != 0) EXPECT_LE(dst.entry_count, dst.cap / 4 * 3);
+        else EXPECT_EQ(dst.cap, 131072u);
+        BoltColumn ok, oa;
+        uint32_t ng = 0;
+        ASSERT_TRUE(groupby_agg_multi_key_typed_finalize(&dst, &ok, &oa, &ng));
+        ASSERT_EQ(ng, n);
+        for (uint32_t r = 0; r < ng; ++r)
+            ASSERT_EQ(static_cast<const int64_t*>(ok.data)[r], static_cast<const int64_t*>(oa.data)[r]);
+    }
+    GroupbyTypedState small{};
+    ASSERT_TRUE(groupby_agg_multi_key_typed_begin(&small, &arena, &key, 1, &key, 1, &spec, 1, 1024, 0));
+    EXPECT_FALSE(groupby_agg_multi_key_typed_merge(&small, &src));
+    EXPECT_TRUE(small.oom);
+    EXPECT_EQ(small.entry_count, small.cap);
+}
+
+}  // namespace g2chk1527

@@ -66,8 +66,11 @@ inline bool gb_merge_insert_group(GroupbyTypedState* dst,
                                   uint32_t* out_slot) noexcept {
     assert(dst != nullptr && src != nullptr && out_slot != nullptr);
     // W-P growth: merge loops read dst state fresh per insert (no cached
-    // pointers), so growing here is safe. Legacy oom-at-cap when disabled.
-    if (dst->entry_count >= dst->cap && !gb_grow(dst)) {
+    // pointers), so growing here is safe. At 3/4 load, as ingest does: the last
+    // inserts into a full table each walk hundreds of slots. Entries come one
+    // at a time, so a failed grow is tried once more at cap, then it is oom.
+    const bool full = dst->entry_count >= dst->cap;
+    if ((full || dst->entry_count == dst->cap / 4u * 3u) && !gb_grow(dst) && full) {
         dst->oom = true;
         return false;
     }
