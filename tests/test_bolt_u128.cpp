@@ -3,6 +3,7 @@
 // integer, CPython round, format_number of a decimal, the try_avg / try_sum fold cells).
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -51,7 +52,41 @@ TEST(U128, MatchesCompilerOracle) {
     EXPECT_FALSE(u::mul(u::pow10(20), u::pow10(19), &q));
     EXPECT_EQ(o(w(o(q))), o(q));
 }
+
+// Exact check: the mean is within half a unit in the last place of sum / cnt, and even on a tie.
+TEST(U128, MeanRoundsOnce) {
+    uint64_t seed = 0xD1B54A32D192ED03ull;
+    auto next = [&] { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed; };
+    int ties = 0;
+    for (int i = 0; i < 200000; ++i) {
+        const uint64_t d = i % 4 == 0 ? uint64_t{1} << (i % 9) : (next() >> (44 + i % 20)) | 1u;
+        const O n = ((static_cast<O>(next()) << 64 | next()) >> (44 + i % 24)) | (static_cast<O>(1) << 58);
+        const u::U128 s = i % 2 == 0 ? w(n) : u::negate(w(n));
+        const double m = u::mean_signed(static_cast<int64_t>(s.lo), static_cast<int64_t>(s.hi), static_cast<int64_t>(d));
+        ASSERT_EQ(m < 0, i % 2 != 0);
+        int e = 0;
+        const double f = std::frexp(m < 0 ? -m : m, &e);   // |m| = mant * 2^(e - 53)
+        const O mant = static_cast<O>(static_cast<uint64_t>(std::ldexp(f, 53)));
+        // In units of half an ulp: |n * 2^(54 - e) - 2 * mant * d| <= d.
+        const O lhs = e <= 54 ? n << (54 - e) : n, rhs = (2 * mant * d) << (e > 54 ? e - 54 : 0);
+        const O off = lhs > rhs ? lhs - rhs : rhs - lhs, half = static_cast<O>(d) << (e > 54 ? e - 54 : 0);
+        ASSERT_TRUE(off <= half) << i;
+        if (off == half) { ++ties; ASSERT_EQ(static_cast<uint64_t>(mant) & 1u, 0u) << i; }
+    }
+    EXPECT_GT(ties, 20);
+}
 #endif
+
+TEST(U128, MeanOfSmallAndLargeSums) {
+    EXPECT_EQ(u::mean_signed(0, 0, 3), 0.0);
+    EXPECT_EQ(u::mean_signed(7, 0, 2), 3.5);
+    EXPECT_EQ(u::mean_signed(-7, -1, 2), -3.5);
+    constexpr int64_t v = (int64_t{1} << 53) + 1;
+    EXPECT_EQ(u::mean_signed(3 * v, 0, 3), 9007199254740992.0);
+    EXPECT_EQ(u::mean_signed(-3 * v, -1, 3), -9007199254740992.0);
+    EXPECT_EQ(u::mean_signed(-2, INT64_MAX >> 1, 2), 0x1p125);   // (2^126 - 2) / 2 rounds up
+    EXPECT_EQ(u::mean_signed(0, INT64_MIN, 1), -0x1p127);
+}
 
 TEST(U128, PortedKernels) {
     namespace ms = bolt::kernels::math_spark;

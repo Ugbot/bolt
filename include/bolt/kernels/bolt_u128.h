@@ -2,7 +2,9 @@
 // few operations decimal text and variant decimals need. Division by a small divisor is decimal::div_u128_u64.
 #pragma once
 
+#include <bit>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 
 #include "bolt/kernels/bolt_decimal.h"
@@ -151,6 +153,43 @@ inline U128 div_small(U128 x, uint64_t d, uint64_t* rem) noexcept {
     U128 q{};
     decimal::div_u128_u64(x.hi, x.lo, d, &q.hi, &q.lo, rem);
     return q;
+}
+
+// mean_signed past 53 bits: m + frac = n / d * 2^-e. m grows to >= 2^54, so the remainder only decides ties, as a sticky bit.
+inline double mean_wide(U128 n, uint64_t d) noexcept {
+    assert(!is_zero(n) && d != 0 && (d >> 63) == 0);
+    uint64_t r = 0;
+    U128 m = div_small(n, d, &r);
+    int e = 0;
+    for (int i = 0; i < 130 && less(m, bit(54)); ++i) {
+        r <<= 1;
+        m = shl(m, 1);
+        if (r >= d) { m.lo |= 1u; r -= d; }
+        ++e;
+    }
+    assert(!less(m, bit(54)));
+    const int msb = m.hi != 0 ? 127 - std::countl_zero(m.hi) : 63 - std::countl_zero(m.lo);
+    const uint32_t shift = static_cast<uint32_t>(msb - 52);
+    uint64_t mant = shr(m, shift).lo;
+    const U128 rem  = sub(m, shl(shr(m, shift), shift));
+    const U128 half = bit(shift - 1u);
+    if (less(half, rem) || (equal(rem, half) && (r != 0 || (mant & 1u) != 0))) ++mant;
+    return std::ldexp(static_cast<double>(mant), static_cast<int>(shift) - e);
+}
+
+// The mean of `cnt` integers with the exact two's-complement sum (lo, hi), rounded once to the nearest double (ties to even).
+// Converting the sum first rounds twice: 3 x (2^53+1) / 3 came back 2^53+2.
+inline double mean_signed(int64_t lo, int64_t hi, int64_t cnt) noexcept {
+    assert(cnt > 0);
+    const bool neg = hi < 0;
+    U128 n{static_cast<uint64_t>(hi), static_cast<uint64_t>(lo)};
+    if (neg) n = negate(n);
+    constexpr uint64_t k53 = uint64_t{1} << 53;
+    const uint64_t d = static_cast<uint64_t>(cnt);
+    // Both sides exact as doubles: the division is the one rounding.
+    const double q = (n.hi == 0 && n.lo < k53 && d < k53)
+                         ? static_cast<double>(n.lo) / static_cast<double>(d) : mean_wide(n, d);
+    return neg ? -q : q;
 }
 
 }  // namespace u128

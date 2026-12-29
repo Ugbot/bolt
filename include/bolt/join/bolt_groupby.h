@@ -1214,24 +1214,6 @@ BOLT_FORCE_INLINE void gb_int_sum_add(GbCell16* slot, GbCell16 v) noexcept {
     slot->a = static_cast<int64_t>(sm);
 }
 
-// G2FEAT-131: double read of a widened integer sum. MAGNITUDE FIRST, sign
-// after. Doing it as `(double)hi * 2^64 + (double)(uint64)lo` cancels to 0 for
-// every small negative total (hi == -1 and (double)(2^64 - k) rounds to 2^64).
-BOLT_FORCE_INLINE double gb_int_sum_to_double(GbCell16 acc) noexcept {
-    constexpr double k2p64 = 18446744073709551616.0;   // 2^64
-    uint64_t ulo = static_cast<uint64_t>(acc.a);
-    uint64_t uhi = static_cast<uint64_t>(acc.b);
-    const bool neg = (acc.b < 0);
-    if (neg) {
-        ulo = ~ulo + 1ull;
-        uhi = ~uhi + ((ulo == 0ull) ? 1ull : 0ull);
-    }
-    const double m = static_cast<double>(uhi) * k2p64 +
-                     static_cast<double>(ulo);
-    assert(m >= 0.0);
-    return neg ? -m : m;
-}
-
 // Arrow-convention validity: validity==nullptr means all-valid; otherwise the
 // bit at (validity_offset + r) is set when the value is non-NULL.
 BOLT_FORCE_INLINE bool cell_valid(const BoltColumn& c, int64_t r) noexcept {
@@ -2376,13 +2358,14 @@ inline bool groupby_agg_multi_key_typed_finalize(
                     std::memcpy(&static_cast<dec::Decimal128*>(buf)[r], &q, 16);
                 } else {
                     // Float AVG: the accumulator holds a double bit pattern;
-                    // int AVG: an EXACT 128-BIT sum (G2FEAT-131).
-                    double sum;
-                    if (gb_detail::is_float_type(state->agg_in_types[j]))
-                        std::memcpy(&sum, &acc.a, 8);
-                    else
-                        sum = gb_detail::gb_int_sum_to_double(acc);
-                    const double d = (cnt > 0) ? (sum / static_cast<double>(cnt)) : 0.0;
+                    // int AVG: an EXACT 128-BIT sum, rounded once.
+                    double d = 0.0;
+                    if (!gb_detail::is_float_type(state->agg_in_types[j])) {
+                        if (cnt > 0) d = kernels::u128::mean_signed(acc.a, acc.b, cnt);
+                    } else if (cnt > 0) {
+                        std::memcpy(&d, &acc.a, 8);
+                        d /= static_cast<double>(cnt);
+                    }
                     static_cast<double*>(buf)[r] = d;
                 }
                 continue;
@@ -2758,13 +2741,14 @@ inline bool groupby_agg_multi_key_typed(
                     std::memcpy(&static_cast<dec::Decimal128*>(buf)[r], &q, 16);
                 } else {
                     // Float AVG: accumulator holds a double bit pattern;
-                    // int AVG: an EXACT 128-BIT sum (G2FEAT-131).
-                    double sum;
-                    if (gb_detail::is_float_type(agg_in_types[j]))
-                        std::memcpy(&sum, &acc.a, 8);
-                    else
-                        sum = gb_detail::gb_int_sum_to_double(acc);
-                    const double d = (cnt > 0) ? (sum / static_cast<double>(cnt)) : 0.0;
+                    // int AVG: an EXACT 128-BIT sum, rounded once.
+                    double d = 0.0;
+                    if (!gb_detail::is_float_type(agg_in_types[j])) {
+                        if (cnt > 0) d = kernels::u128::mean_signed(acc.a, acc.b, cnt);
+                    } else if (cnt > 0) {
+                        std::memcpy(&d, &acc.a, 8);
+                        d /= static_cast<double>(cnt);
+                    }
                     static_cast<double*>(buf)[r] = d;
                 }
                 continue;
