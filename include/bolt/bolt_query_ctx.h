@@ -31,6 +31,7 @@
 
 namespace bolt {
 
+struct WorkerArenaSet;   // bolt_worker_arenas.h: what the query's tasks allocate from on a shared pool
 struct QueryKnobs;   // bolt_query_options.h: the query's Limits-registry overrides
 
 enum class QueryStop : uint32_t {
@@ -69,6 +70,7 @@ struct alignas(64) QueryCtx {
     std::atomic<uint32_t>            generation{0};   // odd while in use
     const std::atomic<uint32_t>*     cancel_flag = nullptr;
     QueryLimits                      limits{};
+    WorkerArenaSet*                  worker_arenas = nullptr;   // leased by whoever opened the query's pool scope
     const QueryKnobs*                knobs = nullptr;   // owned by whoever acquired the slot
     // Why a worker failed the query, in words, for the submitting thread
     // (which reads it after the drivers return). First failure wins.
@@ -153,6 +155,7 @@ inline QueryCtx                g_query_ctx[kQueryCtxSlots];
 inline std::atomic<uint32_t>   g_query_ctx_next{0};
 inline thread_local QueryCtx*  tl_query_ctx = nullptr;
 inline thread_local uint32_t   tl_query_ticks = 0;
+inline thread_local WorkerArenaSet* tl_worker_arenas = nullptr;   // for a context this thread acquires later
 }  // namespace detail
 
 inline QueryCtx* current_query_ctx() noexcept { return detail::tl_query_ctx; }
@@ -177,6 +180,7 @@ inline QueryCtx* query_ctx_acquire(const QueryLimits& limits,
         q->cancel_flag = cancel_flag;
         q->limits = limits;
         q->knobs = nullptr;
+        q->worker_arenas = detail::tl_worker_arenas;
         q->mem_used.store(0u, std::memory_order_relaxed);
         q->mem_peak.store(0u, std::memory_order_relaxed);
         q->rows.store(0u, std::memory_order_relaxed);
@@ -193,6 +197,7 @@ inline QueryCtx* query_ctx_acquire(const QueryLimits& limits,
 inline void query_ctx_release(QueryCtx* q) noexcept {
     q->cancel_flag = nullptr;
     q->knobs = nullptr;
+    q->worker_arenas = nullptr;
     q->generation.fetch_add(1u, std::memory_order_release);
 }
 

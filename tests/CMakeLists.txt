@@ -2885,6 +2885,11 @@ target_link_libraries(test_bolt_arena_owner PRIVATE GTest::gtest_main)
 bolt_apply_hardening(test_bolt_arena_owner)
 add_test(NAME test_bolt_arena_owner COMMAND test_bolt_arena_owner)
 
+add_executable(test_bolt_worker_arenas test_bolt_worker_arenas.cpp)
+target_link_libraries(test_bolt_worker_arenas PRIVATE bolt::bolt GTest::gtest_main)
+bolt_apply_hardening(test_bolt_worker_arenas)
+add_test(NAME test_bolt_worker_arenas COMMAND test_bolt_worker_arenas)
+
 add_executable(test_bolt_arena_frozen test_bolt_arena_frozen.cpp)
 target_link_libraries(test_bolt_arena_frozen
     PRIVATE bolt::bolt GTest::gtest GTest::gtest_main)

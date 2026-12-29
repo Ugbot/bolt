@@ -16,6 +16,7 @@
 #include "bolt/bolt_park.h"
 #include "bolt/bolt_port.h"
 #include "bolt/bolt_topology.h"
+#include "bolt/bolt_worker_arenas.h"
 #include "bolt/api/core/stacked_thread.h"
 
 #include <atomic>
@@ -91,15 +92,6 @@ BOLT_FORCE_INLINE uint32_t bolt_grain_rows(uint32_t grain_bytes, size_t elem_siz
     return g;
 }
 
-// Every scheduler's per-worker arenas, process-wide: the warm query pool and
-// any per-query scheduler. Registered for /metrics on first use.
-inline MemOwner* scheduler_worker_mem_owner() noexcept {
-    static MemOwner owner;
-    static const bool registered = mem_owner_register("bolt.scheduler.worker_arenas", &owner);
-    (void)registered;
-    return &owner;
-}
-
 struct SchedulerConfig {
     TuneProfile tune           = TuneProfile::Balanced;
     uint32_t    num_workers    = 0;              // 0 -> bolt_get_hardware_concurrency()
@@ -107,6 +99,7 @@ struct SchedulerConfig {
     bool        pin_workers    = false;
     bool        numa_bind      = false;
     bool        prefer_p_cores = true;
+    bool        query_arenas   = false;          // for a pool queries share: a task allocates from its query's arenas
     uint32_t    grain_bytes    = 256u * 1024u;   // morsel = 256 KB of column payload
     uint32_t    dispatch_batch = 1;              // reserved for coalesced submit (Wave G)
 
@@ -526,6 +519,7 @@ struct alignas(bolt::config::kCacheIsolationBytes) TaskRing {
 
         if (task.fn) {
             QueryCtxScope query_scope(task.query);
+            const QueryArenaScope arena_scope(task.query);
             task.fn(task.arg);
         }
         if (task.group != nullptr) task.group->done();
@@ -921,6 +915,7 @@ inline void scheduler_worker_loop(Scheduler* sched, uint32_t worker_id) noexcept
     }
     tl_arena = sched->worker_arenas[worker_id];
     (void)tl_arena->bind_owner_thread();
+    if (sched->cfg.query_arenas) tl_query_arena_worker = worker_id;
     tl_worker_index = worker_id;   // per-worker task thread_id (see trampolines)
     const SpinPolicy policy = sched->worker_configs[worker_id].spin_policy;
     const uint32_t max_spins = sched->worker_configs[worker_id].spin_count;
@@ -980,6 +975,7 @@ inline void scheduler_worker_loop(Scheduler* sched, uint32_t worker_id) noexcept
     }
     tl_arena->restore_owner_thread(nullptr);
     tl_arena = nullptr;
+    tl_query_arena_worker = UINT32_MAX;
     tl_worker_index = UINT32_MAX;
 }
 
@@ -1108,18 +1104,7 @@ inline bool Scheduler::init(const SchedulerConfig& in_cfg) noexcept {
     }
 
     for (uint32_t i = 0; i < num_threads; ++i) {
-        // Deliberate config, not the default: a pool worker arena backs whole
-        // OPERATOR states (join builds, aggregate tables) for the process
-        // lifetime, and with the default 64 MB max block the 32-slot table
-        // caps total capacity near ~1.8 GB — measured as spurious allocation
-        // failures on 60M-row aggregates whose memory budget said 51 GiB was
-        // fine. A 512 MB max block raises the ceiling to ~14 GB per worker;
-        // reset_keep() (kWorkerArenaKeepBytes) still trims the warm set back
-        // between queries, so steady-state footprint is unchanged.
-        ArenaConfig wa_cfg{};
-        wa_cfg.max_block_size = 512ull * 1024 * 1024;
-        wa_cfg.owner = scheduler_worker_mem_owner();
-        worker_arenas[i] = new (std::nothrow) Arena(wa_cfg);
+        worker_arenas[i] = new (std::nothrow) Arena(worker_arena_config());
         if (!worker_arenas[i]) {
             scheduler_free_arenas(this);
             scheduler_free_slots(this);
