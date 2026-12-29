@@ -7,8 +7,14 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "bolt_timing_gate.h"
 
 namespace {
 
@@ -107,6 +113,40 @@ TEST(WindowAgg, CenteredFrame) {
     EXPECT_DOUBLE_EQ(out[1], 20.0);  // [10,20,30]
     EXPECT_DOUBLE_EQ(out[2], 30.0);  // [20,30,40]
     EXPECT_DOUBLE_EQ(out[3], 35.0);  // [30,40]
+}
+
+// A caller that may be stopped folds a few rows at a time: same bits, same
+// speed. The timing half is asserted only on a box certified quiet.
+TEST(WindowAgg, RowRangesMatchTheWholeCallInBitsAndSpeed) {
+    constexpr std::int64_t n = 20000;
+    std::vector<double> v(n), whole(n), parts(n);
+    for (std::int64_t i = 0; i < n; ++i) v[i] = static_cast<double>((i * 7919) % 10007) * 0.1;
+    const Frame wide{400, 200, false, false, {}};
+    const Frame suffix{0, 0, false, true, {}};
+    for (const WinAgg kind : {WinAgg::Sum, WinAgg::Mean, WinAgg::Min, WinAgg::Max, WinAgg::Count, WinAgg::StdSamp}) {
+        for (const Frame& fr : {wide, suffix, kCumulative}) {
+            const std::int64_t m = fr.start_unbounded || fr.end_unbounded ? 2000 : n;
+            window_agg_f64(kind, v.data(), m, fr, whole.data());
+            for (std::int64_t i = 0; i < m; i += 28)
+                window_agg_f64_range(kind, v.data(), m, fr, parts.data(), i, i + 28 < m ? i + 28 : m);
+            ASSERT_EQ(std::memcmp(whole.data(), parts.data(), static_cast<std::size_t>(m) * sizeof(double)), 0)
+                << static_cast<int>(kind);
+        }
+    }
+    double best[2] = {1e300, 1e300};
+    for (int r = 0; r < 9; ++r) {
+        for (int k = 0; k < 2; ++k) {
+            const auto t0 = std::chrono::steady_clock::now();
+            if (k == 0) window_agg_f64(WinAgg::Sum, v.data(), n, wide, whole.data());
+            else for (std::int64_t i = 0; i < n; i += 28)
+                window_agg_f64_range(WinAgg::Sum, v.data(), n, wide, parts.data(), i, i + 28 < n ? i + 28 : n);
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            best[k] = s < best[k] ? s : best[k];
+        }
+    }
+    std::printf("[window_agg] whole %.3f ms, 28-row ranges %.3f ms [%s]\n", best[0] * 1e3, best[1] * 1e3,
+                bolt_test::timing_gate_reason());
+    if (bolt_test::timing_gate_enabled()) EXPECT_LT(best[1], best[0] * 1.2);
 }
 
 }  // namespace

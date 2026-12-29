@@ -66,7 +66,7 @@ inline double agg_window(WinAgg kind, const double* BOLT_RESTRICT vals,
     double sum = 0.0;
     double mn  = vals[lo];
     double mx  = vals[lo];
-    for (std::int64_t j = lo; j <= hi; ++j) {
+    BOLT_LOOP_ALIGN for (std::int64_t j = lo; j <= hi; ++j) {
         const double v = vals[j];
         sum += v;
         mn = (v < mn) ? v : mn;
@@ -82,7 +82,7 @@ inline double agg_window(WinAgg kind, const double* BOLT_RESTRICT vals,
     }
     const double mean = sum / static_cast<double>(cnt);
     double ss = 0.0;
-    for (std::int64_t j = lo; j <= hi; ++j) {
+    BOLT_LOOP_ALIGN for (std::int64_t j = lo; j <= hi; ++j) {
         const double d = vals[j] - mean;
         ss += d * d;
     }

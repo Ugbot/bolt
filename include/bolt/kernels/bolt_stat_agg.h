@@ -168,7 +168,7 @@ inline double percentile_spark_f64(const double* BOLT_RESTRICT vals, std::int64_
     if (n == 1) return vals[0];
     assert(key_scratch != nullptr && perm != nullptr && sort_scratch != nullptr);
     for (std::int64_t i = 0; i < n; ++i) key_scratch[i] = group_stats::f64_sortable_key(vals[i]);
-    sort_indirect_i64_scratch(perm, key_scratch, sort_scratch, n, /*ascending=*/true);
+    sort_indirect_i64_scratch(perm, key_scratch, sort_scratch, n, /*ascending=*/true, StopsWithQuery{});
     const double position = static_cast<double>(n - 1) * p;
     const std::int64_t lo = static_cast<std::int64_t>(std::floor(position));
     const std::int64_t hi = static_cast<std::int64_t>(std::ceil(position));

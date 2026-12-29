@@ -47,6 +47,7 @@
 #include "bolt/bolt_arena.h"
 #include "bolt/bolt_column.h"
 #include "bolt/bolt_port.h"
+#include "bolt/bolt_stop.h"
 #include "bolt/bolt_types.h"
 #include "bolt/join/bolt_groupby.h"   // gb_detail::{read_cell16,hash_keys,keys_equal,cell_valid}, GbCell16
 #include "bolt/join/bolt_hashjoin.h"  // kHJNumPartitions, hj_partition_of, HashJoinChainNode, kHJMaxKeys, kHJMaxChainLen
@@ -310,9 +311,13 @@ BOLT_FORCE_INLINE void jk_capture_key_meta(const BoltColumn* key_cols,
 // fast-path agreement test and as the General reference path). The SwissTable
 // "table key" is the RAW value in OneInt64 mode (so the fast-path probe finds
 // it with a plain value compare) and the composite hash in General mode.
+//
+// `stop` (bolt_stop.h) is asked every kStopCheckRows rows of both passes; false
+// is returned when it says so, `out` unusable.
+template <typename Stop>
 inline bool jk_build_core(const BoltColumn* key_cols, uint8_t n_keys,
                           uint64_t build_rows, Arena* arena, bool force_general,
-                          JoinBuildTyped* out) noexcept {
+                          JoinBuildTyped* out, Stop stop) noexcept {
     assert(arena != nullptr && out != nullptr);
     assert(key_cols != nullptr);
     // Caller-supplied: the per-key meta arrays hold kHJMaxKeys entries.
@@ -346,46 +351,54 @@ inline bool jk_build_core(const BoltColumn* key_cols, uint8_t n_keys,
 
     uint32_t counts[kHJNumPartitions];
     std::memset(counts, 0, sizeof(counts));
-    for (uint64_t i = 0; i < n; ++i) {
-        const int64_t r = static_cast<int64_t>(i);
-        if (join_row_has_null(key_cols, n_keys, r)) continue;
-        const uint64_t h = one_int ? swiss_mix(jk_read_int64_key(key_cols[0], r))
-                                   : jk_detail::hash_keys_typed(key_cols, n_keys, r);
-        counts[hj_partition_of(h)]++;
+    for (uint64_t b = 0, e = 0; b < n; b = e) {
+        if (b != 0 && stop(kStopCheckRows)) return false;
+        e = stop_block_end(b, n);
+        for (uint64_t i = b; i < e; ++i) {
+            const int64_t r = static_cast<int64_t>(i);
+            if (join_row_has_null(key_cols, n_keys, r)) continue;
+            const uint64_t h = one_int ? swiss_mix(jk_read_int64_key(key_cols[0], r))
+                                       : jk_detail::hash_keys_typed(key_cols, n_keys, r);
+            counts[hj_partition_of(h)]++;
+        }
     }
     for (uint32_t p = 0; p < kHJNumPartitions; ++p) {
         const uint64_t hint = counts[p] == 0 ? 1 : counts[p];
         if (!SwissTable::create(&out->partitions[p], hint, arena)) return false;
     }
-    for (uint64_t i = 0; i < n; ++i) {
-        const int64_t  r    = static_cast<int64_t>(i);
-        const uint32_t slot = static_cast<uint32_t>(i);  // one node/row, in order
-        GbCell16* krow = out->keys_flat + static_cast<size_t>(slot) * n_keys;
-        for (uint8_t k = 0; k < n_keys; ++k) {
-            krow[k] = jk_detail::read_cell16_canon(key_cols[k], r);
+    for (uint64_t b = 0, e = 0; b < n; b = e) {
+        if (b != 0 && stop(kStopCheckRows)) return false;
+        e = stop_block_end(b, n);
+        for (uint64_t i = b; i < e; ++i) {
+            const int64_t  r    = static_cast<int64_t>(i);
+            const uint32_t slot = static_cast<uint32_t>(i);  // one node/row, in order
+            GbCell16* krow = out->keys_flat + static_cast<size_t>(slot) * n_keys;
+            for (uint8_t k = 0; k < n_keys; ++k) {
+                krow[k] = jk_detail::read_cell16_canon(key_cols[k], r);
+            }
+            out->chain_nodes[slot].build_idx = slot;
+            out->chain_nodes[slot].next      = kJoinNullIndex;
+            if (join_row_has_null(key_cols, n_keys, r)) {
+                continue;  // present (for OUTER/ANTI) but unreachable (NULL != NULL)
+            }
+            const uint64_t tkey = one_int ? jk_read_int64_key(key_cols[0], r)
+                                          : jk_detail::hash_keys_typed(key_cols, n_keys, r);
+            const uint64_t h = one_int ? swiss_mix(tkey) : tkey;
+            const uint32_t p = hj_partition_of(h);
+            if (out->has_bloom != 0) sbbf_add(out->bloom, h);
+            // ONE probe: link to the previous chain head (or -1) and become the
+            // new head. Was a full find() THEN a full insert() — two walks over
+            // the same probe chain per build row, measured at 23% of Q18 self.
+            int32_t prev_head = -1;
+            if (!out->partitions[p].upsert(tkey, static_cast<uint32_t>(slot),
+                                           &prev_head)) {
+                return false;
+            }
+            out->chain_nodes[slot].next = prev_head;
+            // No prior head => this key is new. Counting here is free: the branch
+            // is perfectly predicted for the all-distinct (PK) case.
+            if (prev_head < 0) ++out->distinct_per_part[p];
         }
-        out->chain_nodes[slot].build_idx = slot;
-        out->chain_nodes[slot].next      = kJoinNullIndex;
-        if (join_row_has_null(key_cols, n_keys, r)) {
-            continue;  // present (for OUTER/ANTI) but unreachable (NULL != NULL)
-        }
-        const uint64_t tkey = one_int ? jk_read_int64_key(key_cols[0], r)
-                                      : jk_detail::hash_keys_typed(key_cols, n_keys, r);
-        const uint64_t h = one_int ? swiss_mix(tkey) : tkey;
-        const uint32_t p = hj_partition_of(h);
-        if (out->has_bloom != 0) sbbf_add(out->bloom, h);
-        // ONE probe: link to the previous chain head (or -1) and become the
-        // new head. Was a full find() THEN a full insert() — two walks over
-        // the same probe chain per build row, measured at 23% of Q18 self.
-        int32_t prev_head = -1;
-        if (!out->partitions[p].upsert(tkey, static_cast<uint32_t>(slot),
-                                       &prev_head)) {
-            return false;
-        }
-        out->chain_nodes[slot].next = prev_head;
-        // No prior head => this key is new. Counting here is free: the branch
-        // is perfectly predicted for the all-distinct (PK) case.
-        if (prev_head < 0) ++out->distinct_per_part[p];
     }
     return true;
 }
@@ -400,11 +413,12 @@ inline bool jk_build_core(const BoltColumn* key_cols, uint8_t n_keys,
 // byte-resolved) and stores Float64-canonicalized cells, so a -0.0/+0.0 or
 // NaN build key is reachable and a spilled-Utf8 build key is comparable. For a
 // single integer key the table key is the raw value (OneInt64 fast path).
+template <typename Stop = NeverStops>
 inline bool join_build_typed(const BoltColumn* key_cols, uint8_t n_keys,
                              uint64_t build_rows, Arena* arena,
-                             JoinBuildTyped* out) noexcept {
+                             JoinBuildTyped* out, Stop stop = {}) noexcept {
     return jk_build_core(key_cols, n_keys, build_rows, arena,
-                         /*force_general=*/false, out);
+                         /*force_general=*/false, out, stop);
 }
 
 // Reference / test builder that forces the General (GbCell16 composite-hash)
@@ -415,7 +429,7 @@ inline bool join_build_typed_general(const BoltColumn* key_cols, uint8_t n_keys,
                                      uint64_t build_rows, Arena* arena,
                                      JoinBuildTyped* out) noexcept {
     return jk_build_core(key_cols, n_keys, build_rows, arena,
-                         /*force_general=*/true, out);
+                         /*force_general=*/true, out, NeverStops{});
 }
 
 // ===========================================================================
@@ -648,15 +662,20 @@ inline void jk_build_pass_a(const JkPhase1Ctx* c, uint32_t chunk) noexcept {
 
 // Serial glue — bloom fold + column-major prefix sums + table creates.
 // Returns false on SwissTable OOM (caller falls back to the serial build).
-inline bool jk_build_phase1_glue(JkPhase1Ctx* c, Arena* arena) noexcept {
+template <class Stop = NeverStops>
+inline bool jk_build_phase1_glue(JkPhase1Ctx* c, Arena* arena, Stop stop = {}) noexcept {
     assert(c != nullptr && arena != nullptr);
     assert(c->n_chunks >= 1);
     JoinBuildTyped* out = c->out;
     if (out->has_bloom != 0) {
-        for (uint64_t i = 0; i < c->rows; ++i) {
-            if (join_row_has_null(c->key_cols, c->n_keys,
-                                  static_cast<int64_t>(i))) continue;
-            sbbf_add(out->bloom, c->hashes[i]);
+        for (uint64_t b = 0, e = 0; b < c->rows; b = e) {
+            if (b != 0 && stop(kStopCheckRows)) return false;
+            e = stop_block_end(b, c->rows);
+            for (uint64_t i = b; i < e; ++i) {
+                if (join_row_has_null(c->key_cols, c->n_keys,
+                                      static_cast<int64_t>(i))) continue;
+                sbbf_add(out->bloom, c->hashes[i]);
+            }
         }
     }
     uint32_t acc = 0;
@@ -669,6 +688,7 @@ inline bool jk_build_phase1_glue(JkPhase1Ctx* c, Arena* arena) noexcept {
         }
         const uint32_t count = acc - c->scat->offsets[p];
         const uint64_t hint  = (count == 0u) ? 1u : count;
+        if (stop(count)) return false;
         if (!SwissTable::create(&out->partitions[p], hint, arena)) return false;
     }
     c->scat->offsets[kHJNumPartitions] = acc;
@@ -699,9 +719,10 @@ inline void jk_build_pass_b(const JkPhase1Ctx* c, uint32_t chunk) noexcept {
 // arrive in ascending order within a partition, so the chain order is
 // byte-identical to serial jk_build_core. Disjoint tables + disjoint chain
 // slots across partitions -> no synchronisation. Returns false on table-full.
+template <class Stop = NeverStops>
 inline bool jk_build_partition_range(const BoltColumn* key_cols, uint8_t n_keys,
         const JoinBuildScatterCtx* scat, uint32_t p_lo, uint32_t p_hi,
-        JoinBuildTyped* out) noexcept {
+        JoinBuildTyped* out, Stop stop = {}) noexcept {
     assert(out != nullptr && scat != nullptr);
     assert(p_lo <= p_hi && p_hi <= kHJNumPartitions);
     const bool one_int = (out->key_shape ==
@@ -709,20 +730,25 @@ inline bool jk_build_partition_range(const BoltColumn* key_cols, uint8_t n_keys,
     for (uint32_t p = p_lo; p < p_hi; ++p) {
         const uint32_t lo = scat->offsets[p];
         const uint32_t hi = scat->offsets[p + 1];
-        for (uint32_t idx = lo; idx < hi; ++idx) {
-            const int32_t slot = scat->row_ids[idx];
-            const int64_t r    = slot;
-            const uint64_t tkey = one_int ? jk_read_int64_key(key_cols[0], r)
-                                          : jk_detail::hash_keys_typed(key_cols, n_keys, r);
-            // One-probe upsert: previous head out, new head in (see the
-            // sibling site in jk_build_core for the measured motivation).
-            int32_t prev_head = -1;
-            if (!out->partitions[p].upsert(tkey, static_cast<uint32_t>(slot),
-                                           &prev_head)) {
-                return false;
+        // Few distinct keys put most of the build in one partition.
+        for (uint64_t b = 0, e = 0; b < hi - lo; b = e) {
+            if (b != 0 && stop(kStopCheckRows)) return false;
+            e = stop_block_end(b, hi - lo);
+            for (uint64_t at = b; at < e; ++at) {
+                const int32_t slot = scat->row_ids[lo + at];
+                const int64_t r    = slot;
+                const uint64_t tkey = one_int ? jk_read_int64_key(key_cols[0], r)
+                                              : jk_detail::hash_keys_typed(key_cols, n_keys, r);
+                // One-probe upsert: previous head out, new head in (see the
+                // sibling site in jk_build_core for the measured motivation).
+                int32_t prev_head = -1;
+                if (!out->partitions[p].upsert(tkey, static_cast<uint32_t>(slot),
+                                               &prev_head)) {
+                    return false;
+                }
+                out->chain_nodes[slot].next = prev_head;
+                if (prev_head < 0) ++out->distinct_per_part[p];
             }
-            out->chain_nodes[slot].next = prev_head;
-            if (prev_head < 0) ++out->distinct_per_part[p];
         }
     }
     return true;
