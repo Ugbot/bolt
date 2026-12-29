@@ -314,10 +314,10 @@ BOLT_FORCE_INLINE void jk_capture_key_meta(const BoltColumn* key_cols,
 //
 // `stop` (bolt_stop.h) is asked every kStopCheckRows rows of both passes; false
 // is returned when it says so, `out` unusable.
-template <typename Stop>
+template <typename Stop = NeverStops>
 inline bool jk_build_core(const BoltColumn* key_cols, uint8_t n_keys,
                           uint64_t build_rows, Arena* arena, bool force_general,
-                          JoinBuildTyped* out, Stop stop) noexcept {
+                          JoinBuildTyped* out, Stop stop = {}) noexcept {
     assert(arena != nullptr && out != nullptr);
     assert(key_cols != nullptr);
     // Caller-supplied: the per-key meta arrays hold kHJMaxKeys entries.
@@ -429,7 +429,7 @@ inline bool join_build_typed_general(const BoltColumn* key_cols, uint8_t n_keys,
                                      uint64_t build_rows, Arena* arena,
                                      JoinBuildTyped* out) noexcept {
     return jk_build_core(key_cols, n_keys, build_rows, arena,
-                         /*force_general=*/true, out, NeverStops{});
+                         /*force_general=*/true, out);
 }
 
 // ===========================================================================
