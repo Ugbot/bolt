@@ -682,7 +682,7 @@ struct AggSpec {
 };
 static_assert(sizeof(AggSpec) == 8, "AggSpec must be 8 bytes");
 
-inline constexpr uint32_t kGbMaxKeys  = 8;   // was 4; TPC-H Q10 GROUP BYs 7 cols
+inline constexpr uint32_t kGbMaxKeys  = 16;   // = chukonu k_max_group_keys_op (G2CHK-1529: a 9th typed key aborted)
 inline constexpr uint32_t kGbMaxAggs  = 128;  // G2CHK-971: = chukonu k_max_aggs_per_node (was 16: a 17th typed aggregate aborted)
 inline constexpr uint32_t kGbEntryCap = 1u << 24;   // 16M groups hard cap
 // K-AGG-C: ingest processes rows in windows of this size; the gid
