@@ -15,7 +15,9 @@
 // combined per agg kind:
 //   Sum/Avg   : cell add — d128_add for Decimal128/Decimal64 (exact partial-
 //               sum merge; lane-1 cells are still true d128 by the lane
-//               representation invariant), int64 add otherwise.
+//               representation invariant), a 128-bit add for integers
+//               (gb_int_sum_add; apply() would add one ROW's 64 bits),
+//               double add for floats.
 //   Min/Max   : gb_detail::apply typed compare (d128 / byte-lex / bmin-bmax).
 //   Count/*   : a += a.
 //   counts[]  : += (AVG denominators).
@@ -144,11 +146,14 @@ inline bool gb_merge_combine(GroupbyTypedState* dst, uint32_t dslot,
                                     cand_base, dst->counts[doff] == 0)) {
                 return false;   // dst->oom already set
             }
+        } else if ((k == AggKind::Sum || k == AggKind::Avg) &&
+                   gb_detail::gb_int_sum_cell(dst->agg_in_types[j])) {
+            gb_detail::gb_int_sum_add(&dst->accums[doff], src->accums[soff]);
         } else {
-            // Sum/Avg: apply's add arm over the src PARTIAL cell == exact
-            // partial-sum merge (d128_add is associative two's-complement
-            // i128). Min/Max: typed compare against the src partial — a
-            // src identity cell (zero valid rows) can never win.
+            // Decimal Sum/Avg: apply's d128_add over the src PARTIAL cell is
+            // the exact partial-sum merge; float: a double add. Min/Max: typed
+            // compare against the src partial — a src identity cell (zero
+            // valid rows) can never win.
             gb_detail::apply(k, dst->agg_in_types[j], &dst->accums[doff],
                              src->accums[soff], /*valid=*/true,
                              &dst->dec_sum_wrapped);

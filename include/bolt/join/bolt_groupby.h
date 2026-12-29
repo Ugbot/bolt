@@ -1199,6 +1199,21 @@ BOLT_FORCE_INLINE bool gb_int_sum_fits_i64(GbCell16 acc) noexcept {
     return acc.b == (acc.a >> 63);
 }
 
+// True when a Sum/Avg cell over `t` is the widened integer sum above, not a
+// decimal or a double.
+BOLT_FORCE_INLINE bool gb_int_sum_cell(BoltType t) noexcept {
+    return !gb_agg_cell_is_d128(t) && !is_float_type(t);
+}
+
+// Adds a PARTIAL widened sum: both halves of `v` count (G2CHK-1528).
+BOLT_FORCE_INLINE void gb_int_sum_add(GbCell16* slot, GbCell16 v) noexcept {
+    assert(slot != nullptr);
+    const uint64_t lo = static_cast<uint64_t>(slot->a);
+    const uint64_t sm = lo + static_cast<uint64_t>(v.a);
+    slot->b = static_cast<int64_t>(static_cast<uint64_t>(slot->b) + static_cast<uint64_t>(v.b) + (sm < lo ? 1u : 0u));
+    slot->a = static_cast<int64_t>(sm);
+}
+
 // G2FEAT-131: double read of a widened integer sum. MAGNITUDE FIRST, sign
 // after. Doing it as `(double)hi * 2^64 + (double)(uint64)lo` cancels to 0 for
 // every small negative total (hi == -1 and (double)(2^64 - k) rounds to 2^64).

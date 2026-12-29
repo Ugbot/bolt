@@ -1648,3 +1648,64 @@ TEST(BoltGroupbyTypedG2chk977, LargeValuesTakeTheCheckedPathExactly) {
 }
 
 }  // namespace g2chk977
+
+namespace g2chk1528 {
+
+using namespace bolt;
+
+// An integer partial's sum can pass 64 bits while the total does not, and the
+// other way round. Merging must add all 128 bits, whichever way it is split.
+template <class T>
+bool merged(const std::vector<std::vector<T>>& parts, BoltType type, bool by_class, double* avg, int64_t* sum) {
+    Arena arena;
+    AggSpec specs[2] = {make_spec(AggKind::Avg, 0), make_spec(AggKind::Sum, 0)};
+    const uint32_t n_aggs = sum != nullptr ? 2 : 1;
+    std::vector<int64_t> keys(4096, 7);
+    GroupbyTypedState total{};
+    for (size_t p = 0; p < parts.size(); ++p) {
+        std::vector<T> v = parts[p];
+        const auto n = static_cast<int64_t>(v.size());
+        BoltColumn key = BoltColumn::make_flat(keys.data(), nullptr, n, BoltType::Int64);
+        BoltColumn val = BoltColumn::make_flat(v.data(), nullptr, n, type);
+        GroupbyTypedState part{};
+        if (p == 0) EXPECT_TRUE(groupby_agg_multi_key_typed_begin(&total, &arena, &key, 1, &val, 1, specs, n_aggs, 8));
+        EXPECT_TRUE(groupby_agg_multi_key_typed_begin(&part, &arena, &key, 1, &val, 1, specs, n_aggs, 8));
+        groupby_agg_multi_key_typed_ingest(&part, &key, &val, nullptr, 0, n);
+        if (!by_class) { EXPECT_TRUE(groupby_agg_multi_key_typed_merge(&total, &part)); continue; }
+        for (uint32_t c = 0; c < 4; ++c) EXPECT_TRUE(groupby_agg_multi_key_typed_merge_class(&total, &part, c, 4));
+    }
+    BoltColumn ok[1], oa[2];
+    uint32_t ng = 0;
+    if (!groupby_agg_multi_key_typed_finalize(&total, ok, oa, &ng)) return false;
+    EXPECT_EQ(ng, 1u);
+    *avg = static_cast<const double*>(oa[0].data)[0];
+    if (sum != nullptr) *sum = static_cast<const int64_t*>(oa[1].data)[0];
+    return true;
+}
+
+TEST(BoltGroupbyTypedG2chk1528, PartialIntegerSumsMergeAll128Bits) {
+    constexpr int64_t k62 = int64_t{1} << 62;
+    const std::vector<int64_t> up(4, k62), down(4, -k62);   // +2^64 and -2^64
+    for (const bool by_class : {false, true}) {
+        double avg = 0;
+        int64_t sum = 0;
+        // Only the partials leave 64 bits; the total is 7.
+        ASSERT_TRUE(merged<int64_t>({up, down, {7}}, BoltType::Int64, by_class, &avg, &sum));
+        EXPECT_EQ(sum, 7);
+        EXPECT_EQ(avg, 7.0 / 9.0);
+        // 2^64 + 5 is refused, never answered as 5.
+        EXPECT_FALSE(merged<int64_t>({up, {5}}, BoltType::Int64, by_class, &avg, &sum));
+        EXPECT_FALSE(merged<int64_t>({{5}, down}, BoltType::Int64, by_class, &avg, &sum));
+        ASSERT_TRUE(merged<int64_t>({up, up, up}, BoltType::Int64, by_class, &avg, nullptr));
+        EXPECT_EQ(avg, static_cast<double>(k62));
+        ASSERT_TRUE(merged<int64_t>({down, down}, BoltType::Int64, by_class, &avg, nullptr));
+        EXPECT_EQ(avg, -static_cast<double>(k62));
+        // Partials inside 64 bits still carry into and borrow from the upper half.
+        ASSERT_TRUE(merged<int64_t>({{k62, k62 - 1}, {k62, k62}}, BoltType::Int64, by_class, &avg, nullptr));
+        EXPECT_EQ(avg, static_cast<double>(k62));
+        ASSERT_TRUE(merged<int32_t>({{-5}, {2}, {INT32_MIN}}, BoltType::Int32, by_class, &avg, &sum));
+        EXPECT_EQ(sum, int64_t{INT32_MIN} - 3);
+    }
+}
+
+}  // namespace g2chk1528
