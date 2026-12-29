@@ -97,7 +97,7 @@ IpcReadStatus arrow_ipc_reader_workspace_size(const IpcReadLimits& l,std::uint64
     std::uint64_t n=0;
     if(!add_part(n,1,sizeof(State),64)||!add_part(n,2ull*l.max_fields,sizeof(IpcReadField),alignof(IpcReadField))||
         !add_part(n,2ull*l.max_key_values,sizeof(IpcReadKeyValue),alignof(IpcReadKeyValue))||
-        !add_part(n,l.max_fields,sizeof(Layout),alignof(Layout))||
+        !add_part(n,l.max_fields,sizeof(Layout),alignof(Layout))||!add_part(n,2ull*l.max_fields,sizeof(Extent),alignof(Extent))||
         !add_part(n,3ull*l.max_fields,sizeof(BoltColumn),alignof(BoltColumn))||
         !add_part(n,l.max_fields,sizeof(BoltField),alignof(BoltField))||
         !add_part(n,l.output_bytes,1,64))return Status::InvalidArgument;
@@ -113,6 +113,7 @@ static void init_workspace(State& s,std::uint8_t* base,const IpcReadLimits& l) n
     s.kv=static_cast<IpcReadKeyValue*>(carve(base,at,2ull*l.max_key_values*sizeof(IpcReadKeyValue),alignof(IpcReadKeyValue)));
     s.compare_kv=s.kv+l.max_key_values;
     s.layout=static_cast<Layout*>(carve(base,at,l.max_fields*sizeof(Layout),alignof(Layout)));
+    s.sum=static_cast<Extent*>(carve(base,at,2ull*l.max_fields*sizeof(Extent),alignof(Extent)));s.pos=s.sum+l.max_fields;
     s.cols=static_cast<BoltColumn*>(carve(base,at,3ull*l.max_fields*sizeof(BoltColumn),alignof(BoltColumn)));
     s.other_cols=s.cols+l.max_fields;s.offset_cols=s.other_cols+l.max_fields;
     s.bolt_fields=static_cast<BoltField*>(carve(base,at,l.max_fields*sizeof(BoltField),alignof(BoltField)));
@@ -151,19 +152,58 @@ IpcReadStatus arrow_ipc_reader_schema(const ArrowIpcReader& r,IpcReadSchema& out
         overlap(&out,sizeof(out),&r,sizeof(r)))return Status::InvalidArgument;
     out=s.schema;assert(out.field_count<=s.limits.max_fields);return Status::Ok;
 }
+static Status next_message(const State& s,Message& m) noexcept {
+    if((s.file&&s.batch_index==s.block_count)||s.cursor==s.stream_end)return Status::End;
+    auto st=message(s,s.cursor,m);if(st!=Status::Ok)return st;
+    if(m.eos)return m.next==s.stream_end?Status::End:Status::BadInput;
+    if(m.version!=s.version)return Status::BadInput;
+    if(m.kind!=3)return Status::Unsupported;
+    return s.batch_index==UINT64_MAX?Status::Limit:Status::Ok;
+}
+// Reads every batch left: sums them (`append` false), or puts each after the last in the columns laid out for the sum.
+static Status walk_rest(State& s,bool append) noexcept {
+    const auto cursor=s.cursor,index=s.batch_index;const auto budget=s.limits.output_bytes;
+    s.limits.output_bytes=SIZE_MAX/2;s.checked=append;auto st=Status::Ok;std::uint64_t batches=0;
+    for(;;++batches){Message m{};st=next_message(s,m);if(st!=Status::Ok)break;
+        std::int64_t rows=0;std::uint64_t bytes=0;st=preflight(s,m,rows,bytes);if(st!=Status::Ok)break;
+        if(append)append_batch(s);else if((st=sum_add(s))!=Status::Ok)break;
+        if(!append)s.rest_rows+=rows;
+        s.cursor=m.next;++s.batch_index;}
+    s.limits.output_bytes=budget;s.checked=false;
+    if(!append||st!=Status::End){s.cursor=cursor;s.batch_index=index;}
+    return st==Status::End&&batches?Status::Ok:st;
+}
+IpcReadStatus arrow_ipc_reader_rest_bytes(ArrowIpcReader& r,std::uint64_t& bytes) noexcept {
+    if(!r.state)return Status::Closed;
+    auto& s=*static_cast<State*>(r.state);
+    if(overlap(&bytes,sizeof(bytes),r.state,s.workspace_capacity)||overlap(&bytes,sizeof(bytes),s.input,s.input_bytes)||
+        overlap(&bytes,sizeof(bytes),&r,sizeof(r)))return Status::InvalidArgument;
+    sum_reset(s);s.summed=0;s.rest_rows=0;const auto st=walk_rest(s,false);if(st!=Status::Ok)return st;
+    bytes=sum_bytes(s);s.summed=s.cursor;return Status::Ok;
+}
+IpcReadStatus arrow_ipc_reader_read_rest(ArrowIpcReader& r,void* output,std::uint64_t cap,const BoltBatch*& out) noexcept {
+    if(!r.state)return Status::Closed;
+    auto& s=*static_cast<State*>(r.state);
+    if(s.summed!=s.cursor||s.cursor==0||(!output&&cap)||reinterpret_cast<std::uintptr_t>(output)%64||
+        cap>UINTPTR_MAX-reinterpret_cast<std::uintptr_t>(output)||overlap(output,cap,r.state,s.workspace_capacity)||
+        overlap(output,cap,s.input,s.input_bytes))return Status::InvalidArgument;
+    if(cap<sum_bytes(s))return Status::WorkspaceSmall;
+    const auto rows=s.rest_rows;
+    lay_batch(s,static_cast<std::uint8_t*>(output),rows);s.summed=0;
+    const auto st=walk_rest(s,true);assert(st==Status::Ok);
+    if(st==Status::Ok)out=&s.batch;
+    return st;
+}
 IpcReadStatus arrow_ipc_reader_next(ArrowIpcReader& r,const BoltBatch*& out) noexcept {
     if(!r.state)return Status::Closed;
     auto& s=*static_cast<State*>(r.state);
     if(overlap(&out,sizeof(out),r.state,s.workspace_capacity)||overlap(&out,sizeof(out),s.input,s.input_bytes)||
         overlap(&out,sizeof(out),&r,sizeof(r)))return Status::InvalidArgument;
-    if((s.file&&s.batch_index==s.block_count)||s.cursor==s.stream_end)return Status::End;
-    Message m{};auto st=message(s,s.cursor,m);if(st!=Status::Ok)return st;
-    if(m.eos)return m.next==s.stream_end?Status::End:Status::BadInput;
-    if(m.version!=s.version)return Status::BadInput;
-    if(m.kind!=3)return Status::Unsupported;
-    if(s.batch_index==UINT64_MAX)return Status::Limit;
+    Message m{};auto st=next_message(s,m);if(st!=Status::Ok)return st;
     std::int64_t rows=0;std::uint64_t bytes=0;st=preflight(s,m,rows,bytes);if(st!=Status::Ok)return st;
-    publish(s,rows);s.cursor=m.next;++s.batch_index;out=&s.batch;
+    sum_reset(s);s.summed=0;st=sum_add(s);if(st!=Status::Ok)return st;
+    if(sum_bytes(s)>s.limits.output_bytes)return Status::Limit;
+    lay_batch(s,s.output,rows);append_batch(s);s.cursor=m.next;++s.batch_index;out=&s.batch;
     assert(s.cursor<=s.stream_end);assert(bytes<=s.limits.output_bytes);return Status::Ok;
 }
 void arrow_ipc_reader_close(ArrowIpcReader& r) noexcept {

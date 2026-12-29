@@ -92,5 +92,13 @@ IpcReadStatus arrow_ipc_reader_schema(const ArrowIpcReader&, IpcReadSchema& out)
 // int32 element offsets; a LargeList past INT32_MAX elements is a Limit).
 // V4/V5 metadata admitted.
 IpcReadStatus arrow_ipc_reader_next(ArrowIpcReader&, const BoltBatch*& out) noexcept;
+// Every batch that is left, as one batch with contiguous columns. _rest_bytes validates them all and gives the exact
+// output size (End: none left; max_batch_rows applies to each batch, output_bytes not at all, so a reader opened with
+// output_bytes = 0 can do this for any input; Limit past 4 GiB of text or INT32_MAX binary bytes / list elements in one
+// column). _read_rest, next on the same reader, decodes them into `output` (64-byte aligned, the caller's, kept as long
+// as the batch) and leaves the reader at its end. The batch's descriptors live in the reader's workspace.
+IpcReadStatus arrow_ipc_reader_rest_bytes(ArrowIpcReader&, std::uint64_t& bytes) noexcept;
+IpcReadStatus arrow_ipc_reader_read_rest(ArrowIpcReader&, void* output, std::uint64_t output_bytes,
+                                         const BoltBatch*& out) noexcept;
 void arrow_ipc_reader_close(ArrowIpcReader&) noexcept;
 } // namespace bolt::ingest

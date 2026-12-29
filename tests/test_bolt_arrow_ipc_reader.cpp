@@ -105,6 +105,62 @@ TEST(ArrowIpcReader, IndependentReferenceStreamAndFileExactFlatValues){
         const auto* saved=batch;EXPECT_EQ(arrow_ipc_reader_next(w.reader,batch),Status::End);EXPECT_EQ(batch,saved);values(*batch);
     }
 }
+// Row `x` of `a` and row `y` of `b` hold the same value.
+bool same(const BoltColumn& a,std::int64_t x,const BoltColumn& b,std::int64_t y){
+    if(a.type!=b.type||a.format!=b.format)return false;
+    const auto on=[](const BoltColumn& c,std::int64_t r){return !c.validity||((c.validity[r/8]>>(r%8))&1)!=0;};
+    if(on(a,x)!=on(b,y))return false;
+    if(!on(a,x))return true;
+    if(a.format==ColumnFormat::Nested||a.format==ColumnFormat::VarBinary){
+        std::int32_t oa[2]={0,1},ob[2]={0,1};const auto* ka=static_cast<const BoltColumn*>(a.data);const auto* kb=static_cast<const BoltColumn*>(b.data);
+        if(a.dict_child){std::memcpy(oa,static_cast<const std::int32_t*>(a.dict_child->data)+x,8);std::memcpy(ob,static_cast<const std::int32_t*>(b.dict_child->data)+y,8);}
+        else{oa[0]=static_cast<std::int32_t>(x);ob[0]=static_cast<std::int32_t>(y);}
+        if(a.format==ColumnFormat::VarBinary)return oa[1]-oa[0]==ob[1]-ob[0]&&
+            std::memcmp(static_cast<const char*>(a.data)+oa[0],static_cast<const char*>(b.data)+ob[0],static_cast<std::size_t>(oa[1]-oa[0]))==0;
+        if(!a.dict_child){for(std::uint64_t k=0;k<a.seq_offset;++k)if(!same(ka[k],x,kb[k],y))return false;return true;}
+        if(oa[1]-oa[0]!=ob[1]-ob[0])return false;
+        for(std::int32_t e=0;e<oa[1]-oa[0];++e)for(std::uint64_t k=0;k<a.seq_offset;++k)if(!same(ka[k],oa[0]+e,kb[k],ob[0]+e))return false;
+        return true;
+    }
+    if(a.type==BoltType::Utf8){const auto& u=static_cast<const StringView*>(a.data)[x];const auto& v=static_cast<const StringView*>(b.data)[y];
+        const auto text=[](const BoltColumn& c,const StringView& w){return w.length<=12?std::string(w.prefix,w.length):std::string(static_cast<const char*>(c.str_overflow_base)+w.ref.offset,w.length);};
+        return u.length==v.length&&(u.length<=12?std::memcmp(&u,&v,sizeof u)==0:text(a,u)==text(b,v));}
+    const std::size_t w=a.type_size_bytes;
+    return std::memcmp(static_cast<const char*>(a.data)+static_cast<std::size_t>(x)*w,static_cast<const char*>(b.data)+static_cast<std::size_t>(y)*w,w)==0;
+}
+struct Rest {void* mem=nullptr;const BoltBatch* batch=nullptr;std::uint64_t bytes=0;~Rest(){bolt_aligned_free(mem);}
+    Status read(ArrowIpcReader& r){auto st=arrow_ipc_reader_rest_bytes(r,bytes);if(st!=Status::Ok)return st;
+        mem=bolt_aligned_alloc(64,static_cast<std::size_t>(bytes+64));return arrow_ipc_reader_read_rest(r,mem,bytes,batch);}};
+TEST(ArrowIpcReader, RestIsEveryBatchInOneInOrder){
+    for(const auto* name:{"flat.arrows","flat.arrow","legacy.arrows","v4.arrows","nested.arrows","large_list.arrows"}){SCOPED_TRACE(name);
+        const auto one=load(name);ASSERT_FALSE(one.empty());
+        for(const unsigned copies:{1u,2u,5u}){SCOPED_TRACE(copies);auto bytes=one;
+            if(std::strstr(name,".arrows")){const auto from=next_message(one,0);auto to=from;   // every batch message, `copies` times
+                while(to+8<=one.size()&&u32(one,to+4)!=0&&u32(one,to)!=0)to=next_message(one,to);
+                bytes.assign(one.begin(),one.begin()+static_cast<std::ptrdiff_t>(from));
+                for(unsigned k=0;k<copies;++k)bytes.insert(bytes.end(),one.begin()+static_cast<std::ptrdiff_t>(from),one.begin()+static_cast<std::ptrdiff_t>(to));}
+            Work all(0),step;all.limits.max_batch_rows=step.limits.max_batch_rows=1024;ASSERT_EQ(all.open(bytes),Status::Ok);ASSERT_EQ(step.open(bytes),Status::Ok);
+            Rest rest;ASSERT_EQ(rest.read(all.reader),Status::Ok);const BoltBatch* b=nullptr;std::int64_t at=0;Status st=Status::Ok;
+            while((st=arrow_ipc_reader_next(step.reader,b))==Status::Ok){ASSERT_EQ(b->num_cols,rest.batch->num_cols);
+                for(std::uint32_t c=0;c<b->num_cols;++c)for(std::int64_t r=0;r<b->num_rows;++r)ASSERT_TRUE(same(rest.batch->col(c),at+r,b->col(c),r))<<c<<" "<<at+r;
+                at+=b->num_rows;}
+            EXPECT_EQ(st,Status::End);EXPECT_EQ(rest.batch->num_rows,at);EXPECT_GT(at,0);
+            std::uint64_t n=7;EXPECT_EQ(arrow_ipc_reader_rest_bytes(all.reader,n),Status::End);EXPECT_EQ(n,7u);
+        }
+    }
+}
+TEST(ArrowIpcReader, RestRefusesABadBatchAndStaysPut){
+    auto bytes=load("flat.arrows");const auto first=next_message(bytes,0),second=next_message(bytes,first);
+    const auto p=positions(bytes,second);put64(bytes,p.nodes,4);
+    Work w;ASSERT_EQ(w.open(bytes),Status::Ok);std::uint64_t n=9;EXPECT_EQ(arrow_ipc_reader_rest_bytes(w.reader,n),Status::BadInput);EXPECT_EQ(n,9u);
+    const BoltBatch* out=nullptr;EXPECT_EQ(arrow_ipc_reader_read_rest(w.reader,w.p,0,out),Status::InvalidArgument);EXPECT_EQ(out,nullptr);
+    ASSERT_EQ(arrow_ipc_reader_next(w.reader,out),Status::Ok);values(*out);
+    const auto good=load("flat.arrows");Work g(0);ASSERT_EQ(g.open(good),Status::Ok);ASSERT_EQ(arrow_ipc_reader_rest_bytes(g.reader,n),Status::Ok);
+    void* mem=bolt_aligned_alloc(64,static_cast<std::size_t>(n));
+    EXPECT_EQ(arrow_ipc_reader_read_rest(g.reader,mem,n-1,out),Status::WorkspaceSmall);EXPECT_EQ(arrow_ipc_reader_read_rest(g.reader,mem,n,out),Status::Ok);
+    EXPECT_EQ(out->num_rows,6);bolt_aligned_free(mem);
+    Work rows(0);rows.limits.max_batch_rows=2;ASSERT_EQ(rows.open(good),Status::Ok);EXPECT_EQ(arrow_ipc_reader_rest_bytes(rows.reader,n),Status::Limit);
+}
 TEST(ArrowIpcReader, OrdinaryOwnedMappedFileOpenerAndClose){
     Work w;ASSERT_EQ(arrow_ipc_reader_open_file(path("flat.arrow").c_str(),w.limits,w.p,w.size,w.reader),Status::Ok);
     EXPECT_TRUE(w.reader.owns_mapping);const BoltBatch* batch=nullptr;ASSERT_EQ(arrow_ipc_reader_next(w.reader,batch),Status::Ok);values(*batch);
