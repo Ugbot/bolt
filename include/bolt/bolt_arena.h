@@ -13,6 +13,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -88,6 +89,11 @@ static constexpr uint32_t kArenaMaxBlocks = 256;
 /// Number of 64-bit words backing the oversize-lane usage bitmap below.
 static constexpr uint32_t kArenaOversizeWords = (kArenaMaxBlocks + 63u) / 64u;
 
+#if BOLT_ARENA_OWNER_CHECK
+/// Its address names the calling thread (BOLT_ARENA_OWNER_CHECK).
+inline thread_local char tl_arena_thread_tag = 0;
+#endif
+
 /// Arena: Bump allocator. One per thread. Reset per morsel epoch.
 ///
 /// No exceptions — returns nullptr on OOM.
@@ -144,6 +150,25 @@ public:
     /// caller MUST guarantee no allocate() is in flight when it flips the flag.
     void set_concurrent(bool on) noexcept { concurrent_ = on; }
     bool concurrent() const noexcept { return concurrent_; }
+
+    /// Only the calling thread may allocate until restore_owner_thread() with
+    /// the binding this returns (null: any thread). Checked under
+    /// BOLT_ARENA_OWNER_CHECK, nothing otherwise. Readers and a quiescent
+    /// reset()/reset_keep() from another thread stay legal.
+    const char* bind_owner_thread() noexcept {
+#if BOLT_ARENA_OWNER_CHECK
+        return owner_thread_.exchange(&tl_arena_thread_tag, std::memory_order_relaxed);
+#else
+        return nullptr;
+#endif
+    }
+    void restore_owner_thread(const char* prev) noexcept {
+#if BOLT_ARENA_OWNER_CHECK
+        owner_thread_.store(prev, std::memory_order_relaxed);
+#else
+        (void)prev;
+#endif
+    }
 
     /// Freeze backing after startup preallocation/warming. Existing blocks,
     /// including oversized blocks, remain reusable after reset; exhaustion
@@ -222,7 +247,10 @@ public:
     /// Bump-allocate. Returns nullptr if OOM or block table full.
     /// Cost: ~3ns fast path (pointer arithmetic + branch).
     void* allocate(size_t size, size_t alignment = 0) noexcept {
-        if (!concurrent_) return allocate_unlocked(size, alignment);
+        if (!concurrent_) {
+            check_owner_thread(size);
+            return allocate_unlocked(size, alignment);
+        }
         // Serialize concurrent sharers of ONE arena (see set_concurrent).
         // Short critical section (a bump, occasionally a grow), so a bare
         // test-and-set spin is the right primitive — no OS wait, no fairness
@@ -349,6 +377,18 @@ public:
     }
 
 private:
+    void check_owner_thread(size_t size) const noexcept {
+#if BOLT_ARENA_OWNER_CHECK
+        const char* owner = owner_thread_.load(std::memory_order_relaxed);
+        if (owner == nullptr || owner == &tl_arena_thread_tag) return;
+        std::fprintf(stderr, "bolt::Arena %p: %zu bytes allocated by a thread that does not own it\n",
+                     static_cast<const void*>(this), size);
+        std::abort();
+#else
+        (void)size;
+#endif
+    }
+
     // Large blocks come straight from the OS on POSIX, so freeing one returns
     // its pages at once. Through malloc, macOS's large cache (and glibc's
     // grown mmap threshold) keep freed blocks dirty, and a long-lived process
@@ -596,6 +636,10 @@ private:
     bool concurrent_ = false;
     bool growth_enabled_ = true;
     std::atomic_flag alloc_lock_{};   // C++20: value-init is the clear state
+    // Present whatever BOLT_ARENA_OWNER_CHECK is: a target built with a
+    // sanitizer links libraries built without one, and both must agree on the
+    // layout.
+    std::atomic<const char*> owner_thread_{nullptr};
 };
 
 // Thread-local arena pointer. Set by slot, reset at morsel boundary.

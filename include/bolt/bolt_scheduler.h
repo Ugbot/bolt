@@ -16,6 +16,7 @@
 #include "bolt/bolt_park.h"
 #include "bolt/bolt_port.h"
 #include "bolt/bolt_topology.h"
+#include "bolt/bolt_worker_arenas.h"
 #include "bolt/api/core/stacked_thread.h"
 
 #include <atomic>
@@ -91,15 +92,6 @@ BOLT_FORCE_INLINE uint32_t bolt_grain_rows(uint32_t grain_bytes, size_t elem_siz
     return g;
 }
 
-// Every scheduler's per-worker arenas, process-wide: the warm query pool and
-// any per-query scheduler. Registered for /metrics on first use.
-inline MemOwner* scheduler_worker_mem_owner() noexcept {
-    static MemOwner owner;
-    static const bool registered = mem_owner_register("bolt.scheduler.worker_arenas", &owner);
-    (void)registered;
-    return &owner;
-}
-
 struct SchedulerConfig {
     TuneProfile tune           = TuneProfile::Balanced;
     uint32_t    num_workers    = 0;              // 0 -> bolt_get_hardware_concurrency()
@@ -107,6 +99,7 @@ struct SchedulerConfig {
     bool        pin_workers    = false;
     bool        numa_bind      = false;
     bool        prefer_p_cores = true;
+    bool        query_arenas   = false;          // for a pool queries share: a task allocates from its query's arenas
     uint32_t    grain_bytes    = 256u * 1024u;   // morsel = 256 KB of column payload
     uint32_t    dispatch_batch = 1;              // reserved for coalesced submit (Wave G)
 
@@ -321,7 +314,8 @@ private:
         Node* ptr = reinterpret_cast<Node*>(old);
         while (ptr && !head.compare_exchange_weak(
                 old, reinterpret_cast<uintptr_t>(ptr->next),
-                std::memory_order_release, std::memory_order_relaxed)) {
+                std::memory_order_release, std::memory_order_acquire)) {
+            // Acquire: the retry takes a node another thread has just released.
             ptr = reinterpret_cast<Node*>(old);
         }
         return ptr;
@@ -525,6 +519,7 @@ struct alignas(bolt::config::kCacheIsolationBytes) TaskRing {
 
         if (task.fn) {
             QueryCtxScope query_scope(task.query);
+            const QueryArenaScope arena_scope(task.query);
             task.fn(task.arg);
         }
         if (task.group != nullptr) task.group->done();
@@ -712,8 +707,15 @@ struct Scheduler {
     // =====================================================================
 
     /// Fire-and-forget task. Safe from any number of threads concurrently.
-    void submit(TaskFn fn, void* arg) noexcept {
-        ring.submit_wait(fn, arg, SpinPolicy::SpinYield, sched_group::enter());
+    void submit(TaskFn fn, void* arg) noexcept { submit_to_group(fn, arg, sched_group::enter()); }
+
+    /// A task the caller's wait_all does not wait for. For a task that waits for its submitter (a scan worker
+    /// blocked until the consumer drains it): in the group, any wait_all by that thread would never return.
+    /// The submitter needs its own way to know the task is over.
+    void submit_detached(TaskFn fn, void* arg) noexcept { submit_to_group(fn, arg, nullptr); }
+
+    void submit_to_group(TaskFn fn, void* arg, sched_group::Slot* group) noexcept {
+        ring.submit_wait(fn, arg, SpinPolicy::SpinYield, group);
         stats.tasks_submitted.fetch_add(1, std::memory_order_relaxed);
         // Wave 18a — wake any ParkWait worker that may be sleeping on
         // `submit_seq_`. Release-order bump ensures the ring push above
@@ -912,6 +914,8 @@ inline void scheduler_worker_loop(Scheduler* sched, uint32_t worker_id) noexcept
         sched->cfg.on_worker_start(sched->cfg.worker_hook_ctx, worker_id);
     }
     tl_arena = sched->worker_arenas[worker_id];
+    (void)tl_arena->bind_owner_thread();
+    if (sched->cfg.query_arenas) tl_query_arena_worker = worker_id;
     tl_worker_index = worker_id;   // per-worker task thread_id (see trampolines)
     const SpinPolicy policy = sched->worker_configs[worker_id].spin_policy;
     const uint32_t max_spins = sched->worker_configs[worker_id].spin_count;
@@ -969,7 +973,9 @@ inline void scheduler_worker_loop(Scheduler* sched, uint32_t worker_id) noexcept
     if (sched->cfg.on_worker_stop != nullptr) {
         sched->cfg.on_worker_stop(sched->cfg.worker_hook_ctx, worker_id);
     }
+    tl_arena->restore_owner_thread(nullptr);
     tl_arena = nullptr;
+    tl_query_arena_worker = UINT32_MAX;
     tl_worker_index = UINT32_MAX;
 }
 
@@ -1098,18 +1104,7 @@ inline bool Scheduler::init(const SchedulerConfig& in_cfg) noexcept {
     }
 
     for (uint32_t i = 0; i < num_threads; ++i) {
-        // Deliberate config, not the default: a pool worker arena backs whole
-        // OPERATOR states (join builds, aggregate tables) for the process
-        // lifetime, and with the default 64 MB max block the 32-slot table
-        // caps total capacity near ~1.8 GB — measured as spurious allocation
-        // failures on 60M-row aggregates whose memory budget said 51 GiB was
-        // fine. A 512 MB max block raises the ceiling to ~14 GB per worker;
-        // reset_keep() (kWorkerArenaKeepBytes) still trims the warm set back
-        // between queries, so steady-state footprint is unchanged.
-        ArenaConfig wa_cfg{};
-        wa_cfg.max_block_size = 512ull * 1024 * 1024;
-        wa_cfg.owner = scheduler_worker_mem_owner();
-        worker_arenas[i] = new (std::nothrow) Arena(wa_cfg);
+        worker_arenas[i] = new (std::nothrow) Arena(worker_arena_config());
         if (!worker_arenas[i]) {
             scheduler_free_arenas(this);
             scheduler_free_slots(this);

@@ -172,8 +172,10 @@ static void bench_sum_i64(int64_t N, int iters, bolt::Scheduler* sched) {
 
 #if BOLT_HAS_PARALLEL
     if (sched && sched->thread_count() > 1) {
+        bolt::Arena arena;
         bench("  parallel (4 workers, balanced)", N, iters, [&] {
-            sink = bolt::kernels::parallel_sum<int64_t>(sched, data.data(), N);
+            arena.reset();
+            sink = bolt::kernels::parallel_sum<int64_t>(sched, data.data(), N, &arena);
         });
     } else {
         printf("  parallel row skipped (no scheduler / single core)\n");

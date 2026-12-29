@@ -69,7 +69,7 @@ inline bool gk_flush(GkWork* w, GkState* s, std::uint32_t h) noexcept {
     if (h == 0) return true;
     if (static_cast<std::uint64_t>(s->len) + h > w->cap) return false;
     for (std::uint32_t i = 0; i < h; ++i) w->key[i] = gk_java_sort_key(w->head[i]);
-    if (h > 1) sort_indirect_i64_scratch(w->perm, w->key, w->tmp, h, /*ascending=*/true);
+    if (h > 1) sort_indirect_i64_scratch(w->perm, w->key, w->tmp, h, /*ascending=*/true, StopsWithQuery{});
     else w->perm[0] = 0;
     GkStat* out = (s->cur == w->a) ? w->b : w->a;
     std::uint32_t o = 0, si = 0;

@@ -109,14 +109,14 @@ TEST(BoltParallel, SumSerialFallback) {
     for (int64_t i = 0; i < 1000; ++i) data[i] = i + 1;
     int64_t expected = 1000 * 1001 / 2;
 
-    int64_t s_par = parallel_sum<int64_t>(nullptr, data.data(), 1000);
+    int64_t s_par = parallel_sum<int64_t>(nullptr, data.data(), 1000, nullptr);
     int64_t s_ser = sum<int64_t>(data.data(), 1000);
     EXPECT_EQ(s_par, expected);
     EXPECT_EQ(s_par, s_ser);
 }
 
 TEST(BoltParallel, SumParallelMatchesSerial) {
-    constexpr int64_t N = 20000;
+    constexpr int64_t N = 2 * config::kParallelMinRowsSum;   // below it the sum runs serial
     std::vector<int64_t> data(N);
     for (int64_t i = 0; i < N; ++i) data[i] = (i % 7) - 3;
 
@@ -125,8 +125,13 @@ TEST(BoltParallel, SumParallelMatchesSerial) {
     Scheduler sched{};
     ASSERT_TRUE(sched.init(make_test_cfg()));
 
-    int64_t s_par = parallel_sum<int64_t>(&sched, data.data(), N);
+    // G2CHK-1506: the partials come from the caller's arena, not a worker's.
+    Arena arena;
+    const size_t worker0 = sched.worker_arena(0)->total_allocated();
+    int64_t s_par = parallel_sum<int64_t>(&sched, data.data(), N, &arena);
     EXPECT_EQ(s_par, s_ser);
+    EXPECT_GT(arena.total_allocated(), 0u);
+    EXPECT_EQ(sched.worker_arena(0)->total_allocated(), worker0);
 
     sched.shutdown();
 }

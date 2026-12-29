@@ -2228,13 +2228,17 @@ inline void groupby_agg_multi_key_typed_ingest(
     state->n_rows_in += static_cast<uint32_t>(total);
 }
 
-// Emit accumulated groups into typed output columns. Allocates output
-// buffers from `state->arena`. After `_finalize` the state is consumed.
+// Emit accumulated groups into typed output columns, allocated from
+// `out_arena` (null: `state->arena`). A caller on another thread than the one
+// that owns `state->arena` must pass its own: a pool worker's arena is bumped
+// by whatever that worker runs next (G2CHK-1506). After `_finalize` the state
+// is consumed; string columns still point into it.
 inline bool groupby_agg_multi_key_typed_finalize(
         GroupbyTypedState* state,
         BoltColumn*        out_keys,
         BoltColumn*        out_aggs,
-        uint32_t*          ngroups_out) noexcept {
+        uint32_t*          ngroups_out,
+        Arena*             out_arena = nullptr) noexcept {
     assert(state != nullptr);
     assert(ngroups_out != nullptr);
     // G2COV-30: a state that met a NULL group key holds a PARTIAL fold (ingest
@@ -2244,7 +2248,7 @@ inline bool groupby_agg_multi_key_typed_finalize(
     const uint8_t  n_aggs = state->n_aggs;
     const uint32_t cap    = state->cap;
     const int64_t  out_n  = static_cast<int64_t>(state->entry_count);
-    Arena* arena = state->arena;
+    Arena* arena = out_arena != nullptr ? out_arena : state->arena;
     assert(arena != nullptr);
     assert(n_keys >= 1 && n_aggs >= 1);
 

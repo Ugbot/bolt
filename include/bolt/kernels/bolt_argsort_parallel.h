@@ -45,6 +45,7 @@
 #include "bolt/bolt_scheduler.h"
 #include "bolt/kernels/bolt_argsort.h"
 
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 
@@ -80,23 +81,27 @@ BOLT_FORCE_INLINE bool parallel_argsort_sorted_u32(
 // identity into its perm slice then stable-sorts it with the single-threaded
 // kernel over disjoint perm/scratch ranges (no sharing across tasks).
 // ---------------------------------------------------------------------------
-template <typename Compare>
+template <typename Compare, typename Stop>
 struct ParallelArgsortCtx {
     uint32_t* BOLT_RESTRICT perm;
     uint32_t* BOLT_RESTRICT scratch;
     Compare less;
+    Stop stop;
+    std::atomic<uint32_t>* stopped;
 };
 
-template <typename Compare>
+template <typename Compare, typename Stop>
 inline void parallel_argsort_block_task(void* user_data, uint32_t start,
                                         uint32_t end,
                                         uint32_t /*thread_id*/) noexcept {
     assert(user_data != nullptr);
     assert(end >= start);
-    auto* c = static_cast<ParallelArgsortCtx<Compare>*>(user_data);
+    auto* c = static_cast<ParallelArgsortCtx<Compare, Stop>*>(user_data);
+    if (c->stopped->load(std::memory_order_relaxed) != 0u) return;
     for (uint32_t i = start; i < end; ++i) c->perm[i] = i;
     const int64_t len = static_cast<int64_t>(end) - static_cast<int64_t>(start);
-    merge_sort_indirect_u32(c->perm + start, c->scratch + start, len, c->less);
+    if (!merge_sort_indirect_until_u32(c->perm + start, c->scratch + start, len, c->less, c->stop))
+        c->stopped->store(1u, std::memory_order_relaxed);
 }
 
 // ---------------------------------------------------------------------------
@@ -104,7 +109,7 @@ inline void parallel_argsort_block_task(void* user_data, uint32_t start,
 // tile every block, so [0,n) is fully written into `dst` each pass (a pair
 // with no right run copies its left run through). Reuses merge_sort_run_u32.
 // ---------------------------------------------------------------------------
-template <typename Compare>
+template <typename Compare, typename Stop>
 struct ParallelMergeCtx {
     const uint32_t* BOLT_RESTRICT src;
     uint32_t* BOLT_RESTRICT dst;
@@ -112,23 +117,27 @@ struct ParallelMergeCtx {
     int64_t half_span;  // rows per run  = width_blocks * block_size
     int64_t pair_span;  // rows per pair = 2 * half_span
     int64_t n;
+    Stop stop;
+    std::atomic<uint32_t>* stopped;
 };
 
-template <typename Compare>
+template <typename Compare, typename Stop>
 inline void parallel_argsort_merge_task(void* user_data, uint32_t start,
                                         uint32_t end,
                                         uint32_t /*thread_id*/) noexcept {
     assert(user_data != nullptr);
     assert(end >= start);
-    auto* c = static_cast<ParallelMergeCtx<Compare>*>(user_data);
+    auto* c = static_cast<ParallelMergeCtx<Compare, Stop>*>(user_data);
     for (uint32_t p = start; p < end; ++p) {
+        if (c->stopped->load(std::memory_order_relaxed) != 0u) return;
         const int64_t base = static_cast<int64_t>(p) * c->pair_span;
         const int64_t lo  = base < c->n ? base : c->n;
         const int64_t m0  = base + c->half_span;
         const int64_t mid = m0 < c->n ? m0 : c->n;
         const int64_t h0  = base + c->pair_span;
         const int64_t hi  = h0 < c->n ? h0 : c->n;
-        merge_sort_run_u32(c->src, c->dst, lo, mid, hi, c->less);
+        if (!merge_sort_run_until_u32(c->src, c->dst, lo, mid, hi, c->less, c->stop))
+            c->stopped->store(1u, std::memory_order_relaxed);
     }
 }
 
@@ -142,10 +151,14 @@ inline void parallel_argsort_merge_task(void* user_data, uint32_t start,
 // owned uint32 buffer of n entries. `sched` provides the worker pool. Falls
 // back to the single-threaded kernel for small or degenerate inputs. STABLE,
 // deterministic, byte-identical to merge_sort_indirect_u32. No allocation.
-template <typename Compare>
-inline void parallel_merge_sort_indirect_u32(
+//
+// `stop(rows)` runs on every thread that sorts (see
+// merge_sort_indirect_until_u32); once one call returns true the sort ends and
+// returns false, `perm` unspecified.
+template <typename Compare, typename Stop>
+inline bool parallel_merge_sort_indirect_until_u32(
         uint32_t* BOLT_RESTRICT perm, uint32_t* BOLT_RESTRICT scratch,
-        int64_t n, Compare less, Scheduler* sched) noexcept {
+        int64_t n, Compare less, Scheduler* sched, Stop stop) noexcept {
     assert(perm != nullptr || n == 0);
     assert(n >= 0 && n <= static_cast<int64_t>(UINT32_MAX));
 
@@ -155,18 +168,19 @@ inline void parallel_merge_sort_indirect_u32(
     // Small / single-worker: route straight through the single-threaded kernel.
     if (n < kParallelSortMinRows || k <= 1) {
         for (int64_t i = 0; i < n; ++i) perm[i] = static_cast<uint32_t>(i);
-        merge_sort_indirect_u32(perm, scratch, n, less);
+        if (!merge_sort_indirect_until_u32(perm, scratch, n, less, stop)) return false;
         assert(n <= 1 || parallel_argsort_sorted_u32(perm, n, less));
-        return;
+        return true;
     }
     assert(scratch != nullptr);
 
     const int64_t block_size = (n + k - 1) / k;
     const int64_t num_blocks = (n + block_size - 1) / block_size;
+    std::atomic<uint32_t> stopped{0};
 
     // Phase 1: sort each block in parallel (identity init happens per slice).
-    ParallelArgsortCtx<Compare> sctx{perm, scratch, less};
-    sched->submit_range(&parallel_argsort_block_task<Compare>, &sctx,
+    ParallelArgsortCtx<Compare, Stop> sctx{perm, scratch, less, stop, &stopped};
+    sched->submit_range(&parallel_argsort_block_task<Compare, Stop>, &sctx,
                         static_cast<uint32_t>(n),
                         static_cast<uint32_t>(block_size));
     sched->wait_all();
@@ -176,20 +190,31 @@ inline void parallel_merge_sort_indirect_u32(
     const uint32_t* src = perm;
     uint32_t* dst = scratch;
     for (int64_t width = 1; width < num_blocks; width <<= 1) {
-        if (query_poll_now()) break;   // a permutation still; the query is over
+        if (stopped.load(std::memory_order_relaxed) != 0u) return false;
         const int64_t half_span = width * block_size;
         const int64_t pair_span = half_span << 1;
         const int64_t num_pairs = (num_blocks + (width << 1) - 1) / (width << 1);
-        ParallelMergeCtx<Compare> mctx{src, dst, less, half_span, pair_span, n};
-        sched->submit_range(&parallel_argsort_merge_task<Compare>, &mctx,
+        ParallelMergeCtx<Compare, Stop> mctx{src, dst, less, half_span, pair_span, n, stop, &stopped};
+        sched->submit_range(&parallel_argsort_merge_task<Compare, Stop>, &mctx,
                             static_cast<uint32_t>(num_pairs), 1u);
         sched->wait_all();
         const uint32_t* tmp = src; src = dst; dst = const_cast<uint32_t*>(tmp);
     }
+    if (stopped.load(std::memory_order_relaxed) != 0u) return false;
     if (src != perm) {  // result landed in scratch — copy back into perm.
         for (int64_t i = 0; i < n; ++i) perm[i] = src[i];
     }
-    assert(n <= 1 || query_poll_now() || parallel_argsort_sorted_u32(perm, n, less));
+    assert(n <= 1 || parallel_argsort_sorted_u32(perm, n, less));
+    return true;
+}
+
+template <typename Compare>
+inline void parallel_merge_sort_indirect_u32(
+        uint32_t* BOLT_RESTRICT perm, uint32_t* BOLT_RESTRICT scratch,
+        int64_t n, Compare less, Scheduler* sched) noexcept {
+    const bool done = parallel_merge_sort_indirect_until_u32(perm, scratch, n, less, sched, NeverStops{});
+    assert(done);
+    (void)done;
 }
 
 // Arena overload: allocates the n-entry uint32 scratch from a caller-supplied

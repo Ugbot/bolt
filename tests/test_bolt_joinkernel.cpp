@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace {
 
@@ -624,4 +625,23 @@ TEST(BoltJoinKernel, BinaryKeysJoinByBytes) {
     for (size_t i = 0; i < n; ++i) {
         EXPECT_EQ(0, kernels::utf8::sv_compare(bv[ob[i]], build_pool, pv[op[i]], probe_pool));
     }
+}
+
+// bolt_stop.h: a build stops only for a caller that passed a stop check.
+TEST(BoltJoinKernel, BuildStopsWhenAsked) {
+    constexpr int64_t n = 400000;
+    std::vector<int64_t> k(n);
+    for (int64_t i = 0; i < n; ++i) k[i] = i;
+    const BoltColumn col = BoltColumn::make_flat(k.data(), nullptr, n, BoltType::Int64);
+    int64_t seen = 0;
+    const auto stop_at = [&seen](int64_t limit) {
+        return [&seen, limit](int64_t rows) noexcept { return (seen += rows) >= limit; };
+    };
+    Arena a;
+    JoinBuildTyped jb{};
+    EXPECT_FALSE(join_build_typed(&col, 1, n, &a, &jb, stop_at(n + kStopCheckRows)));
+    EXPECT_LE(seen, n + 2 * kStopCheckRows);
+    seen = 0;
+    EXPECT_TRUE(join_build_typed(&col, 1, n, &a, &jb, stop_at(4 * n)));
+    EXPECT_EQ(jb.build_rows, static_cast<uint64_t>(n));
 }

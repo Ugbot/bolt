@@ -163,7 +163,7 @@ static QueryResult run_q1(bolt::Arena* arena,
         // group-by so the timed region reflects the full row scan.
         const int64_t* qty = static_cast<const int64_t*>(quantity_col->data);
 #if BOLT_HAS_PARALLEL
-        int64_t qty_sum = bolt::kernels::parallel_sum<int64_t>(sched, qty, kQ1Rows);
+        int64_t qty_sum = bolt::kernels::parallel_sum<int64_t>(sched, qty, kQ1Rows, arena);
 #else
         int64_t qty_sum = bolt::kernels::sum<int64_t>(qty, kQ1Rows);
 #endif

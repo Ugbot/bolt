@@ -115,6 +115,18 @@
     #define BOLT_LOOP_IN_PLACE _Pragma("GCC ivdep")
 #endif
 
+// Before a short hot loop: start it on a cache line. Apple's smaller cores take
+// 4 cycles per turn of an 8-instruction fold instead of 2.4 when it straddles
+// one, so its speed would depend on what the linker put in front of it.
+#if defined(__has_cpp_attribute)
+    #if __has_cpp_attribute(clang::code_align)
+        #define BOLT_LOOP_ALIGN [[clang::code_align(64)]]
+    #endif
+#endif
+#ifndef BOLT_LOOP_ALIGN
+    #define BOLT_LOOP_ALIGN
+#endif
+
 // ---------------------------------------------------------------------------
 // CPU pause / prefetch
 // ---------------------------------------------------------------------------
