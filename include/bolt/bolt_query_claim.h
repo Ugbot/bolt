@@ -47,12 +47,12 @@ inline uint64_t query_unclaimed_bytes() noexcept {
     return taken < q->limits.memory_bytes ? q->limits.memory_bytes - taken : 0u;
 }
 
-/// Draw up to `want` bytes from the running query's limit into `c` (which
-/// holds no claim). Returns the bytes granted.
-inline uint64_t query_claim(QueryClaim* c, uint64_t want) noexcept {
-    assert(c != nullptr && c->q == nullptr && c->bytes == 0u);
-    QueryCtx* q = current_query_ctx();
-    if (q == nullptr || q->limits.memory_bytes == 0u) return want;
+namespace query_claim_detail {
+
+/// Moves up to `want` bytes of what `q` has left into its claimed total. False when the race was lost throughout.
+inline bool draw(QueryCtx* q, uint64_t want, uint64_t* granted) noexcept {
+    assert(q != nullptr && granted != nullptr && q->limits.memory_bytes != 0u);
+    *granted = 0u;
     const uint64_t pct = bolt_limits_value(bolt_limits_id::query_claim_share_pct);
     assert(pct >= 1u && pct <= 100u);
     const uint64_t limit = q->limits.memory_bytes;
@@ -65,14 +65,42 @@ inline uint64_t query_claim(QueryClaim* c, uint64_t want) noexcept {
         if (grant > want) grant = want;
         if (q->mem_claimed.compare_exchange_weak(cur, cur + grant,
                                                  std::memory_order_relaxed)) {
-            c->q          = q;
-            c->generation = q->generation.load(std::memory_order_acquire);
-            c->bytes      = grant;
             assert(grant <= want && grant <= limit);
-            return grant;
+            *granted = grant;
+            return true;
         }
     }
-    return 0u;
+    return false;
+}
+
+}  // namespace query_claim_detail
+
+/// Draw up to `want` bytes from the running query's limit into `c` (which
+/// holds no claim). Returns the bytes granted.
+inline uint64_t query_claim(QueryClaim* c, uint64_t want) noexcept {
+    assert(c != nullptr && c->q == nullptr && c->bytes == 0u);
+    QueryCtx* q = current_query_ctx();
+    if (q == nullptr || q->limits.memory_bytes == 0u) return want;
+    uint64_t grant = 0u;
+    if (!query_claim_detail::draw(q, want, &grant)) return 0u;
+    c->q          = q;
+    c->generation = q->generation.load(std::memory_order_acquire);
+    c->bytes      = grant;
+    return grant;
+}
+
+/// Add up to `want` bytes to `c`, for an operator that claims as it grows
+/// rather than for the most it could need. Returns the bytes added: 0 when
+/// the query has no more to give.
+inline uint64_t query_claim_more(QueryClaim* c, uint64_t want) noexcept {
+    assert(c != nullptr);
+    if (c->q == nullptr) return query_claim(c, want);
+    if (c->q != current_query_ctx() || c->q->generation.load(std::memory_order_acquire) != c->generation) return 0u;
+    uint64_t grant = 0u;
+    if (!query_claim_detail::draw(c->q, want, &grant)) return 0u;
+    std::atomic_ref<uint64_t>(c->bytes).fetch_add(grant, std::memory_order_acq_rel);
+    assert(c->bytes >= grant);
+    return grant;
 }
 
 /// Give back all but `keep` bytes of `c` (an operator that claimed before it

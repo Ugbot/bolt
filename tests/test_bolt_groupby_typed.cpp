@@ -1648,3 +1648,163 @@ TEST(BoltGroupbyTypedG2chk977, LargeValuesTakeTheCheckedPathExactly) {
 }
 
 }  // namespace g2chk977
+
+namespace g2chk1528 {
+
+using namespace bolt;
+
+// An integer partial's sum can pass 64 bits while the total does not, and the
+// other way round. Merging must add all 128 bits, whichever way it is split.
+template <class T>
+bool merged(const std::vector<std::vector<T>>& parts, BoltType type, bool by_class, double* avg, int64_t* sum) {
+    Arena arena;
+    AggSpec specs[2] = {make_spec(AggKind::Avg, 0), make_spec(AggKind::Sum, 0)};
+    const uint32_t n_aggs = sum != nullptr ? 2 : 1;
+    std::vector<int64_t> keys(4096, 7);
+    GroupbyTypedState total{};
+    for (size_t p = 0; p < parts.size(); ++p) {
+        std::vector<T> v = parts[p];
+        const auto n = static_cast<int64_t>(v.size());
+        BoltColumn key = BoltColumn::make_flat(keys.data(), nullptr, n, BoltType::Int64);
+        BoltColumn val = BoltColumn::make_flat(v.data(), nullptr, n, type);
+        GroupbyTypedState part{};
+        if (p == 0) EXPECT_TRUE(groupby_agg_multi_key_typed_begin(&total, &arena, &key, 1, &val, 1, specs, n_aggs, 8));
+        EXPECT_TRUE(groupby_agg_multi_key_typed_begin(&part, &arena, &key, 1, &val, 1, specs, n_aggs, 8));
+        groupby_agg_multi_key_typed_ingest(&part, &key, &val, nullptr, 0, n);
+        if (!by_class) { EXPECT_TRUE(groupby_agg_multi_key_typed_merge(&total, &part)); continue; }
+        for (uint32_t c = 0; c < 4; ++c) EXPECT_TRUE(groupby_agg_multi_key_typed_merge_class(&total, &part, c, 4));
+    }
+    BoltColumn ok[1], oa[2];
+    uint32_t ng = 0;
+    if (!groupby_agg_multi_key_typed_finalize(&total, ok, oa, &ng)) return false;
+    EXPECT_EQ(ng, 1u);
+    *avg = static_cast<const double*>(oa[0].data)[0];
+    if (sum != nullptr) *sum = static_cast<const int64_t*>(oa[1].data)[0];
+    return true;
+}
+
+TEST(BoltGroupbyTypedG2chk1528, PartialIntegerSumsMergeAll128Bits) {
+    constexpr int64_t k62 = int64_t{1} << 62;
+    const std::vector<int64_t> up(4, k62), down(4, -k62);   // +2^64 and -2^64
+    for (const bool by_class : {false, true}) {
+        double avg = 0;
+        int64_t sum = 0;
+        // Only the partials leave 64 bits; the total is 7.
+        ASSERT_TRUE(merged<int64_t>({up, down, {7}}, BoltType::Int64, by_class, &avg, &sum));
+        EXPECT_EQ(sum, 7);
+        EXPECT_EQ(avg, 7.0 / 9.0);
+        // 2^64 + 5 is refused, never answered as 5.
+        EXPECT_FALSE(merged<int64_t>({up, {5}}, BoltType::Int64, by_class, &avg, &sum));
+        EXPECT_FALSE(merged<int64_t>({{5}, down}, BoltType::Int64, by_class, &avg, &sum));
+        ASSERT_TRUE(merged<int64_t>({up, up, up}, BoltType::Int64, by_class, &avg, nullptr));
+        EXPECT_EQ(avg, static_cast<double>(k62));
+        ASSERT_TRUE(merged<int64_t>({down, down}, BoltType::Int64, by_class, &avg, nullptr));
+        EXPECT_EQ(avg, -static_cast<double>(k62));
+        // Partials inside 64 bits still carry into and borrow from the upper half.
+        ASSERT_TRUE(merged<int64_t>({{k62, k62 - 1}, {k62, k62}}, BoltType::Int64, by_class, &avg, nullptr));
+        EXPECT_EQ(avg, static_cast<double>(k62));
+        ASSERT_TRUE(merged<int32_t>({{-5}, {2}, {INT32_MIN}}, BoltType::Int32, by_class, &avg, &sum));
+        EXPECT_EQ(sum, int64_t{INT32_MIN} - 3);
+    }
+}
+
+}  // namespace g2chk1528
+
+namespace g2chk1529 {
+
+using namespace bolt;
+
+// Sixteen keys of three types: every one must take part in the grouping, on
+// ingest, on growth and on merge. Key k of group g is bit k of g, so two
+// groups can differ in any single key.
+TEST(BoltGroupbyTypedG2chk1529, SixteenKeysGroupAndMerge) {
+    constexpr uint32_t n = 60000, groups = 20000;
+    std::vector<std::vector<int64_t>> ints(kGbMaxKeys);
+    std::vector<std::vector<double>> dbls(kGbMaxKeys);
+    std::vector<std::vector<StringView>> strs(kGbMaxKeys);
+    std::vector<int64_t> val(n);
+    BoltColumn keys[kGbMaxKeys];
+    for (uint32_t k = 0; k < kGbMaxKeys; ++k) {
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t bit = ((i % groups) >> k) & 1u;
+            if (k % 3 == 0) ints[k].push_back(bit);
+            else if (k % 3 == 1) dbls[k].push_back(bit + 0.5);
+            else strs[k].push_back(StringView::from_cstr(bit != 0 ? "one" : "zero"));
+        }
+        keys[k] = k % 3 == 0 ? BoltColumn::make_flat(ints[k].data(), nullptr, n, BoltType::Int64)
+                : k % 3 == 1 ? BoltColumn::make_flat(dbls[k].data(), nullptr, n, BoltType::Float64)
+                             : BoltColumn::make_flat(strs[k].data(), nullptr, n, BoltType::Utf8);
+    }
+    for (uint32_t i = 0; i < n; ++i) val[i] = i;
+    BoltColumn v = BoltColumn::make_flat(val.data(), nullptr, n, BoltType::Int64);
+    AggSpec specs[2] = {make_spec(AggKind::Sum, 0), make_spec(AggKind::CountStar, 0)};
+    for (const bool merge : {false, true}) {
+        Arena arena;
+        GroupbyTypedState a{}, b{};
+        ASSERT_TRUE(groupby_agg_multi_key_typed_begin(&a, &arena, keys, kGbMaxKeys, &v, 1, specs, 2, 64, /*grow_cap=*/1u << 16));
+        ASSERT_TRUE(groupby_agg_multi_key_typed_begin(&b, &arena, keys, kGbMaxKeys, &v, 1, specs, 2, 64, /*grow_cap=*/1u << 16));
+        groupby_agg_multi_key_typed_ingest(&a, keys, &v, nullptr, 0, n / 2);
+        std::vector<uint32_t> rest(n - n / 2);
+        for (uint32_t i = 0; i < rest.size(); ++i) rest[i] = n / 2 + i;
+        groupby_agg_multi_key_typed_ingest(merge ? &b : &a, keys, &v, rest.data(), static_cast<uint32_t>(rest.size()), n);
+        if (merge) ASSERT_TRUE(groupby_agg_multi_key_typed_merge(&a, &b));
+        ASSERT_FALSE(a.oom);
+        BoltColumn ok[kGbMaxKeys], oa[2];
+        uint32_t ng = 0;
+        ASSERT_TRUE(groupby_agg_multi_key_typed_finalize(&a, ok, oa, &ng));
+        ASSERT_EQ(ng, groups);
+        std::vector<uint8_t> seen(groups, 0);
+        for (uint32_t r = 0; r < ng; ++r) {
+            uint32_t g = 0;
+            for (uint32_t k = 0; k < kGbMaxKeys; ++k) {
+                const bool bit = k % 3 == 0 ? static_cast<const int64_t*>(ok[k].data)[r] == 1
+                               : k % 3 == 1 ? static_cast<const double*>(ok[k].data)[r] == 1.5
+                                            : static_cast<const StringView*>(ok[k].data)[r].length == 3;
+                g |= static_cast<uint32_t>(bit) << k;
+            }
+            ASSERT_LT(g, groups);
+            ASSERT_EQ(seen[g]++, 0);
+            EXPECT_EQ(static_cast<const int64_t*>(oa[1].data)[r], 3);
+            EXPECT_EQ(static_cast<const int64_t*>(oa[0].data)[r], int64_t{3} * g + 3 * int64_t{groups});
+        }
+    }
+}
+
+}  // namespace g2chk1529
+
+namespace g2chk1527 {
+
+using namespace bolt;
+
+// A merge grows its table before it is full, and one that may not grow still takes every group up to its cap.
+TEST(BoltGroupbyTypedG2chk1527, MergeGrowsAtTheLoadIngestDoes) {
+    constexpr uint32_t n = 100000;
+    std::vector<int64_t> k(n);
+    for (uint32_t i = 0; i < n; ++i) k[i] = int64_t{i} * 7 - 50;
+    BoltColumn key = BoltColumn::make_flat(k.data(), nullptr, n, BoltType::Int64);
+    AggSpec spec = make_spec(AggKind::Sum, 0);
+    Arena arena;
+    GroupbyTypedState src{};
+    ASSERT_TRUE(groupby_agg_multi_key_typed_begin(&src, &arena, &key, 1, &key, 1, &spec, 1, 64, 1u << 20));
+    groupby_agg_multi_key_typed_ingest(&src, &key, &key, nullptr, 0, n);
+    for (const uint64_t grow : {uint64_t{1} << 20, uint64_t{0}}) {
+        GroupbyTypedState dst{};
+        ASSERT_TRUE(groupby_agg_multi_key_typed_begin(&dst, &arena, &key, 1, &key, 1, &spec, 1, grow != 0 ? 64 : n, grow));
+        ASSERT_TRUE(groupby_agg_multi_key_typed_merge(&dst, &src));
+        if (grow != 0) EXPECT_LE(dst.entry_count, dst.cap / 4 * 3);
+        else EXPECT_EQ(dst.cap, 131072u);
+        BoltColumn ok, oa;
+        uint32_t ng = 0;
+        ASSERT_TRUE(groupby_agg_multi_key_typed_finalize(&dst, &ok, &oa, &ng));
+        ASSERT_EQ(ng, n);
+        for (uint32_t r = 0; r < ng; ++r)
+            ASSERT_EQ(static_cast<const int64_t*>(ok.data)[r], static_cast<const int64_t*>(oa.data)[r]);
+    }
+    GroupbyTypedState small{};
+    ASSERT_TRUE(groupby_agg_multi_key_typed_begin(&small, &arena, &key, 1, &key, 1, &spec, 1, 1024, 0));
+    EXPECT_FALSE(groupby_agg_multi_key_typed_merge(&small, &src));
+    EXPECT_TRUE(small.oom);
+    EXPECT_EQ(small.entry_count, small.cap);
+}
+
+}  // namespace g2chk1527

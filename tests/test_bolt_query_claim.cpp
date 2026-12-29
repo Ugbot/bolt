@@ -98,6 +98,33 @@ TEST(QueryClaim, TrimAndReleaseAreIdempotentAndScopedToTheQuery) {
     bolt::query_ctx_release(q2);
 }
 
+TEST(QueryClaim, AClaimGrowsWithItsOperator) {
+    constexpr uint64_t kLimit = 1ull << 20;
+    bolt::QueryCtx* q = acquire_limited(kLimit);
+    bolt::QueryClaim a{}, b{};
+    {
+        bolt::QueryCtxScope scope(q);
+        EXPECT_EQ(bolt::query_claim_more(&a, 1000u), 1000u);   // the first one is a plain claim
+        EXPECT_EQ(bolt::query_claim_more(&a, 3000u), 3000u);
+        EXPECT_EQ(a.bytes, 4000u);
+        EXPECT_EQ(q->mem_claimed.load(), 4000u);
+        const uint64_t half = (kLimit - 4000u) / 2;
+        EXPECT_NEAR(static_cast<double>(bolt::query_claim_more(&b, kLimit)), static_cast<double>(half), 2.0);
+        while (bolt::query_claim_more(&a, kLimit) > 1u) {}     // half of what is left, down to nothing
+        EXPECT_LE(q->mem_claimed.load(), kLimit);
+        EXPECT_EQ(q->mem_claimed.load(), a.bytes + b.bytes);
+    }
+    EXPECT_EQ(bolt::query_claim_more(&a, 1u), 0u);             // not this query's thread
+    bolt::query_release(&a);
+    EXPECT_EQ(q->mem_claimed.load(), b.bytes);
+    bolt::query_release(&b);
+    EXPECT_EQ(q->mem_claimed.load(), 0u);
+    bolt::query_ctx_release(q);
+    bolt::QueryClaim none{};
+    EXPECT_EQ(bolt::query_claim_more(&none, 777u), 777u);      // no query: nothing to share
+    EXPECT_EQ(none.q, nullptr);
+}
+
 TEST(QueryClaim, ConcurrentClaimsStayUnderTheLimit) {
     constexpr uint64_t kLimit = 1ull << 32;
     bolt::QueryCtx* q = acquire_limited(kLimit);

@@ -682,7 +682,7 @@ struct AggSpec {
 };
 static_assert(sizeof(AggSpec) == 8, "AggSpec must be 8 bytes");
 
-inline constexpr uint32_t kGbMaxKeys  = 8;   // was 4; TPC-H Q10 GROUP BYs 7 cols
+inline constexpr uint32_t kGbMaxKeys  = 16;   // = chukonu k_max_group_keys_op (G2CHK-1529: a 9th typed key aborted)
 inline constexpr uint32_t kGbMaxAggs  = 128;  // G2CHK-971: = chukonu k_max_aggs_per_node (was 16: a 17th typed aggregate aborted)
 inline constexpr uint32_t kGbEntryCap = 1u << 24;   // 16M groups hard cap
 // K-AGG-C: ingest processes rows in windows of this size; the gid
@@ -1197,6 +1197,21 @@ BOLT_FORCE_INLINE void apply(AggKind k, BoltType t,
 // accumulator never lost information in the first place.
 BOLT_FORCE_INLINE bool gb_int_sum_fits_i64(GbCell16 acc) noexcept {
     return acc.b == (acc.a >> 63);
+}
+
+// True when a Sum/Avg cell over `t` is the widened integer sum above, not a
+// decimal or a double.
+BOLT_FORCE_INLINE bool gb_int_sum_cell(BoltType t) noexcept {
+    return !gb_agg_cell_is_d128(t) && !is_float_type(t);
+}
+
+// Adds a PARTIAL widened sum: both halves of `v` count (G2CHK-1528).
+BOLT_FORCE_INLINE void gb_int_sum_add(GbCell16* slot, GbCell16 v) noexcept {
+    assert(slot != nullptr);
+    const uint64_t lo = static_cast<uint64_t>(slot->a);
+    const uint64_t sm = lo + static_cast<uint64_t>(v.a);
+    slot->b = static_cast<int64_t>(static_cast<uint64_t>(slot->b) + static_cast<uint64_t>(v.b) + (sm < lo ? 1u : 0u));
+    slot->a = static_cast<int64_t>(sm);
 }
 
 // G2FEAT-131: double read of a widened integer sum. MAGNITUDE FIRST, sign

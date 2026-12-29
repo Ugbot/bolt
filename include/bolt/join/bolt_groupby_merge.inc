@@ -15,7 +15,9 @@
 // combined per agg kind:
 //   Sum/Avg   : cell add — d128_add for Decimal128/Decimal64 (exact partial-
 //               sum merge; lane-1 cells are still true d128 by the lane
-//               representation invariant), int64 add otherwise.
+//               representation invariant), a 128-bit add for integers
+//               (gb_int_sum_add; apply() would add one ROW's 64 bits),
+//               double add for floats.
 //   Min/Max   : gb_detail::apply typed compare (d128 / byte-lex / bmin-bmax).
 //   Count/*   : a += a.
 //   counts[]  : += (AVG denominators).
@@ -64,8 +66,11 @@ inline bool gb_merge_insert_group(GroupbyTypedState* dst,
                                   uint32_t* out_slot) noexcept {
     assert(dst != nullptr && src != nullptr && out_slot != nullptr);
     // W-P growth: merge loops read dst state fresh per insert (no cached
-    // pointers), so growing here is safe. Legacy oom-at-cap when disabled.
-    if (dst->entry_count >= dst->cap && !gb_grow(dst)) {
+    // pointers), so growing here is safe. At 3/4 load, as ingest does: the last
+    // inserts into a full table each walk hundreds of slots. Entries come one
+    // at a time, so a failed grow is tried once more at cap, then it is oom.
+    const bool full = dst->entry_count >= dst->cap;
+    if ((full || dst->entry_count == dst->cap / 4u * 3u) && !gb_grow(dst) && full) {
         dst->oom = true;
         return false;
     }
@@ -144,11 +149,14 @@ inline bool gb_merge_combine(GroupbyTypedState* dst, uint32_t dslot,
                                     cand_base, dst->counts[doff] == 0)) {
                 return false;   // dst->oom already set
             }
+        } else if ((k == AggKind::Sum || k == AggKind::Avg) &&
+                   gb_detail::gb_int_sum_cell(dst->agg_in_types[j])) {
+            gb_detail::gb_int_sum_add(&dst->accums[doff], src->accums[soff]);
         } else {
-            // Sum/Avg: apply's add arm over the src PARTIAL cell == exact
-            // partial-sum merge (d128_add is associative two's-complement
-            // i128). Min/Max: typed compare against the src partial — a
-            // src identity cell (zero valid rows) can never win.
+            // Decimal Sum/Avg: apply's d128_add over the src PARTIAL cell is
+            // the exact partial-sum merge; float: a double add. Min/Max: typed
+            // compare against the src partial — a src identity cell (zero
+            // valid rows) can never win.
             gb_detail::apply(k, dst->agg_in_types[j], &dst->accums[doff],
                              src->accums[soff], /*valid=*/true,
                              &dst->dec_sum_wrapped);
