@@ -496,6 +496,32 @@ TEST(BoltGroupbyTypedXMorsel, AvgAccumulatesDenominatorAcrossMorsels) {
     EXPECT_DOUBLE_EQ(static_cast<double*>(oa[0].data)[0], 5.0);
 }
 
+// An integer AVG rounds its exact sum once: 3 x (2^53+1) / 3 is 2^53 (ties to even), not 2^53+2.
+TEST(BoltGroupbyTyped, IntAvgRoundsOnceInBothKernels) {
+    constexpr int64_t v = (int64_t{1} << 53) + 1;
+    int64_t ks[] = {1, 1, 1, 2, 2, 2}, vs[] = {v, v, v, -v, -v, -v};
+    const BoltColumn key = BoltColumn::make_flat(ks, nullptr, 6, BoltType::Int64);
+    const BoltColumn val = BoltColumn::make_flat(vs, nullptr, 6, BoltType::Int64);
+    AggSpec spec = make_spec(AggKind::Avg, 0);
+    for (const bool one_shot : {true, false}) {
+        Arena a;
+        BoltColumn ok[1], oa[1];
+        uint32_t ng = 0;
+        if (one_shot) {
+            ASSERT_TRUE(groupby_agg_multi_key_typed(&key, 1, &val, 1, &spec, 1, 6, ok, oa, &ng, &a, 4));
+        } else {
+            GroupbyTypedState st{};
+            ASSERT_TRUE(groupby_agg_multi_key_typed_begin(&st, &a, &key, 1, &val, 1, &spec, 1, 4));
+            groupby_agg_multi_key_typed_ingest(&st, &key, &val, nullptr, 0, 6);
+            ASSERT_TRUE(groupby_agg_multi_key_typed_finalize(&st, ok, oa, &ng));
+        }
+        ASSERT_EQ(ng, 2u);
+        for (uint32_t r = 0; r < ng; ++r)
+            EXPECT_EQ(static_cast<double*>(oa[0].data)[r],
+                      static_cast<int64_t*>(ok[0].data)[r] == 1 ? 9007199254740992.0 : -9007199254740992.0) << one_shot;
+    }
+}
+
 // --- K-AGG-A.4-PREREQ: Utf8 agg_identity must encode a valid inline StringView.
 //
 // Before the fix `agg_identity(Min, Utf8)` returned {INT64_MAX, 0}, aliased as
