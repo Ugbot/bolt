@@ -86,6 +86,9 @@ struct Message { Fb fb{}; Table header{}; std::uint64_t body=0, next=0; std::uin
     std::int16_t version=0; std::uint8_t kind=0; bool eos=false; };
 struct Layout { const std::uint8_t *validity=nullptr,*values=nullptr,*offsets=nullptr; std::int64_t length=0;
     std::uint64_t value_bytes=0; std::int64_t nulls=0; };
+// Rows and text / binary bytes of one field node: summed over the batches that are read together, and as the place
+// the next batch's part goes.
+struct Extent { std::int64_t rows=0,nulls=0; std::uint64_t bytes=0; bool validity=false; };
 struct State {
     IpcReadLimits limits{}; const std::uint8_t* input=nullptr;
     std::uint64_t input_bytes=0,stream_end=0,cursor=0,workspace_bytes=0,workspace_capacity=0;
@@ -97,6 +100,9 @@ struct State {
     IpcReadField *fields=nullptr,*compare_fields=nullptr;
     IpcReadKeyValue *kv=nullptr,*compare_kv=nullptr;
     Layout* layout=nullptr; BoltField* bolt_fields=nullptr;
+    Extent *sum=nullptr,*pos=nullptr;
+    std::uint64_t summed=0;std::int64_t rest_rows=0;   // the cursor `sum` starts at (0 = none), and the rows from there
+    bool checked=false;   // the input's content was validated by an earlier pass: layouts only
     BoltColumn *cols=nullptr,*other_cols=nullptr,*offset_cols=nullptr;
     std::uint8_t* output=nullptr;
     BoltBatch batch{};
@@ -107,5 +113,9 @@ Status key_values(Table,std::uint32_t,IpcReadKeyValue*,std::uint32_t,std::uint32
                   const IpcReadKeyValue*&,std::uint32_t&) noexcept;
 Status open_input(State&) noexcept;
 Status preflight(State&,const Message&,std::int64_t&,std::uint64_t&) noexcept;
-void publish(State&,std::int64_t rows) noexcept;
+void sum_reset(State&) noexcept;
+Status sum_add(State&) noexcept;                                    // the layouts of the batch preflight just read
+std::uint64_t sum_bytes(const State&) noexcept;                     // output the summed batches take
+void lay_batch(State&,std::uint8_t* output,std::int64_t rows) noexcept;   // s.batch over `output`, columns empty
+void append_batch(State&) noexcept;                                 // the layouts' rows, after those already there
 } // namespace bolt::ingest::ipc_read_detail
