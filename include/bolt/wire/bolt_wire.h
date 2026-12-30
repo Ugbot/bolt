@@ -176,7 +176,7 @@ BOLT_FORCE_INLINE bool is_fixed_v4(BoltType t) noexcept {
 BOLT_FORCE_INLINE bool is_fixed_v5(BoltType t) noexcept {
     return t == BoltType::Date64 || t == BoltType::Duration ||
            t == BoltType::UUID || t == BoltType::IPv4 || t == BoltType::FixedSizeBinary ||
-           t == BoltType::Decimal256;
+           t == BoltType::Decimal256 || t == BoltType::TimestampNtz;
 }
 
 // StringView-shaped string types: b1 = StringView[rows], b2 = overflow.
