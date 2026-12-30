@@ -393,4 +393,19 @@ TEST(Utf8Cp, UnitStartBeforeInvertsForwardUnits) {
     }
 }
 
+// Text cut to a buffer keeps every whole character and loses the rest of the cut one, wherever it stands.
+TEST(Utf8Cp, DropBrokenKeepsWholeCharacters) {
+    const std::string text = "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80z";   // a é € 😀 z
+    const size_t whole[] = {0, 1, 1, 3, 3, 3, 6, 6, 6, 6, 10, 11};
+    ASSERT_EQ(text.size() + 1, sizeof whole / sizeof whole[0]);
+    for (size_t cut = 0; cut <= text.size(); ++cut) {
+        std::string s = text.substr(0, cut) + "' beside";
+        const uint32_t n = ku::utf8_drop_broken(s.data(), static_cast<uint32_t>(s.size()));
+        EXPECT_EQ(s.substr(0, n), text.substr(0, whole[cut]) + "' beside") << cut;
+    }
+    std::string all = "\x80\xFF\xC3";
+    EXPECT_EQ(ku::utf8_drop_broken(all.data(), 3), 0u);
+    EXPECT_EQ(ku::utf8_drop_broken(nullptr, 0), 0u);
+}
+
 }  // namespace

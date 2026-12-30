@@ -140,6 +140,25 @@ BOLT_FORCE_INLINE uint32_t utf8_cp_decode(const char* BOLT_RESTRICT p,
     return u;
 }
 
+// s[0..n) without the bytes that make no character, in place: a message that quotes text cut to a buffer. Returns the
+// new length.
+inline uint32_t utf8_drop_broken(char* s, uint32_t n) noexcept {
+    assert(s != nullptr || n == 0);
+    uint32_t out = 0;
+    for (uint32_t i = 0; i < n;) {
+        uint32_t cp = 0;
+        const uint32_t len = utf8_cp_decode(s, n, i, &cp);
+        assert(len >= 1u && len <= n - i);
+        if (cp != kUtf8Invalid) {
+            std::memmove(s + out, s + i, len);
+            out += len;
+        }
+        i += len;
+    }
+    assert(out <= n);
+    return out;
+}
+
 // Encode a scalar value; returns bytes written (1..4) to out[0..4).
 BOLT_FORCE_INLINE uint32_t utf8_cp_encode(uint32_t cp, char* out) noexcept {
     assert(out != nullptr);
