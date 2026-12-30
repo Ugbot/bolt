@@ -64,6 +64,10 @@ BOLT_FORCE_INLINE double max_of(double m, double v) noexcept { return (v > m || 
 // Aggregate one inclusive window [lo, hi] of `vals`. Helper kept < 70 lines.
 inline double agg_window(WinAgg kind, const double* BOLT_RESTRICT vals,
                          std::int64_t lo, std::int64_t hi) noexcept {
+    // Every inlined copy rounds alike: one that is vectorised has no fused multiply-add, one that is not would.
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
     assert(vals != nullptr);
     assert(lo <= hi);
     const std::int64_t cnt = hi - lo + 1;
