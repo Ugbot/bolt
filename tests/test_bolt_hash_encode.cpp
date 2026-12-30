@@ -200,3 +200,40 @@ TEST(AesSpark, EcbCbcGcmAgainstCryptography) {
     ae::AesKey bad;
     EXPECT_FALSE(ae::key_init(u8(key), 15, &bad));
 }
+
+TEST(BytesSpark, SliceReversePad) {
+    const std::string b("\x01\x02\x03\x04\x05", 5);
+    const auto slice = [&](std::int64_t pos, std::int64_t len) {
+        std::uint64_t at = 99;
+        const std::uint64_t n = ex::bytes_slice(b.size(), pos, len, &at);
+        EXPECT_LE(at + n, b.size());
+        return hex(u8(b) + at, n);
+    };
+    EXPECT_EQ(slice(1, 2), "0102");
+    EXPECT_EQ(slice(0, 2), "0102");
+    EXPECT_EQ(slice(4, 9), "0405");
+    EXPECT_EQ(slice(6, 1), "");
+    EXPECT_EQ(slice(-2, 9), "0405");
+    EXPECT_EQ(slice(-7, 3), "01");   // two of the three positions lie before the first byte
+    EXPECT_EQ(slice(-7, 2), "");
+    EXPECT_EQ(slice(2, 0), "");
+    EXPECT_EQ(slice(2, -1), "");
+    EXPECT_EQ(slice(2, INT64_MAX), "02030405");
+    EXPECT_EQ(slice(INT64_MIN, INT64_MAX), "0102030405");
+    EXPECT_EQ(slice(INT64_MIN, 5), "");
+    EXPECT_EQ(slice(INT64_MAX, INT64_MIN), "");
+    std::uint64_t at = 99;
+    EXPECT_EQ(ex::bytes_slice(0, -1, 4, &at), 0u);
+
+    std::uint8_t o[16];
+    ex::bytes_reverse(u8(b), b.size(), o);
+    EXPECT_EQ(hex(o, 5), "0504030201");
+    ex::bytes_reverse(nullptr, 0, o);
+
+    const std::string pad("\xAA\xBB", 2);
+    EXPECT_EQ(hex(o, ex::bytes_pad(u8(b), 5, u8(pad), 2, 8, false, o)), "aabbaa0102030405");
+    EXPECT_EQ(hex(o, ex::bytes_pad(u8(b), 5, u8(pad), 2, 8, true, o)), "0102030405aabbaa");
+    EXPECT_EQ(hex(o, ex::bytes_pad(u8(b), 5, u8(pad), 2, 3, false, o)), "010203");
+    EXPECT_EQ(hex(o, ex::bytes_pad(u8(b), 5, u8(pad), 0, 8, true, o)), "0102030405");
+    EXPECT_EQ(ex::bytes_pad(u8(b), 5, u8(pad), 2, 0, true, o), 0u);
+}

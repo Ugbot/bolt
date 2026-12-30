@@ -101,25 +101,50 @@ inline void utf8_match_col(const StringView* BOLT_RESTRICT in, const char* base,
     }
 }
 
-// Python str.lower / str.upper (utf8_case_map_python) per row.
-inline bool utf8_case_python_col(const StringView* BOLT_RESTRICT in, const char* base, int64_t n,
-                                 bool upper, SvSink* sink, StringView* BOLT_RESTRICT out) noexcept {
+// Upper or lower case of n views that are all inline and ASCII, as a byte loop over them: a letter flips bit 5, and a
+// length (0..12) is no letter. False, with `out` untouched, when any view is long or not ASCII.
+inline bool utf8_case_inline_ascii_col(const StringView* BOLT_RESTRICT in, int64_t n, bool upper,
+                                       StringView* BOLT_RESTRICT out) noexcept {
+    static_assert(sizeof(StringView) == 16);
+    assert((in != nullptr && out != nullptr) || n == 0);
+    uint32_t longest = 0;
+    for (int64_t i = 0; i < n; ++i) longest = in[i].length > longest ? in[i].length : longest;
+    if (longest > 12u) return false;
+    const auto* BOLT_RESTRICT b = reinterpret_cast<const uint8_t*>(in);
+    auto* BOLT_RESTRICT o = reinterpret_cast<uint8_t*>(out);
+    uint8_t high = 0;
+    for (int64_t i = 0; i < n * 16; ++i) high |= b[i];
+    if (high >= 0x80u) return false;
+    const uint8_t first = upper ? 'a' : 'A';
+    for (int64_t i = 0; i < n * 16; ++i)
+        o[i] = static_cast<uint8_t>(b[i] ^ (static_cast<uint8_t>(static_cast<uint8_t>(b[i] - first) < 26u) << 5));
+    return true;
+}
+
+// SQL upper / lower per row (utf8_case_map, one code point for one), or Python's str.upper / str.lower
+// (utf8_case_map_python).
+inline bool utf8_case_col(const StringView* BOLT_RESTRICT in, const char* base, int64_t n, bool upper, bool python,
+                          SvSink* sink, StringView* BOLT_RESTRICT out) noexcept {
     assert(n >= 0 && sink != nullptr);
+    if (utf8_case_inline_ascii_col(in, n, upper, out)) return true;
+    const auto map = [upper, python](const char* p, uint32_t L, char* dst) noexcept {
+        return python ? utf8_case_map_python(p, L, upper, dst) : utf8_case_map(p, L, upper, dst);
+    };
     char small[12 * 6];
     for (int64_t i = 0; i < n; ++i) {
         const char* p = sv_bytes(in[i], base);
         const uint32_t L = in[i].length;
-        const uint32_t M = utf8_is_ascii(p, L) ? L : utf8_case_map_python(p, L, upper, nullptr);
+        const uint32_t M = utf8_is_ascii(p, L) ? L : map(p, L, nullptr);
         if (M <= 12u) {
             if (L <= 12u) {
-                const uint32_t w = utf8_case_map_python(p, L, upper, small);
+                const uint32_t w = map(p, L, small);
                 out[i] = sv_make_inline(small, w);
                 continue;
             }
         }
         char* dst = M <= 12u ? small : sv_sink_alloc(sink, M);
         if (dst == nullptr) return false;
-        const uint32_t w = utf8_case_map_python(p, L, upper, dst);
+        const uint32_t w = map(p, L, dst);
         assert(w == M);
         if (M <= 12u) { out[i] = sv_make_inline(dst, w); continue; }
         StringView r;

@@ -25,6 +25,41 @@ namespace bolt {
 namespace kernels {
 namespace encx {
 
+// ---- slices (Spark's ByteArray.java) --------------------------------------------------------
+
+// substring(bytes, pos, len): pos counts from 1, a negative one from the end. Returns the length, *begin its start.
+inline std::uint64_t bytes_slice(std::uint64_t n, std::int64_t pos, std::int64_t len, std::uint64_t* begin) noexcept {
+    assert(begin != nullptr && n <= static_cast<std::uint64_t>(INT64_MAX));
+    const std::int64_t size = static_cast<std::int64_t>(n);
+    constexpr std::int64_t k_far = -(std::int64_t{1} << 40);   // before any value's first byte
+    *begin = 0;
+    if (pos > size || len <= 0) return 0;
+    std::int64_t b = pos > 0 ? pos - 1 : pos < 0 ? size + (pos < k_far ? k_far : pos) : 0;
+    const std::int64_t e = size - b < len ? size : b + len;
+    b = b < 0 ? 0 : b;
+    if (b >= e) return 0;
+    *begin = static_cast<std::uint64_t>(b);
+    return static_cast<std::uint64_t>(e - b);
+}
+
+inline void bytes_reverse(const std::uint8_t* p, std::uint64_t n, std::uint8_t* dst) noexcept {
+    assert(n == 0 || (p != nullptr && dst != nullptr));
+    for (std::uint64_t i = 0; i < n; ++i) dst[i] = p[n - 1u - i];
+}
+
+// lpad / rpad(bytes, want, pad) into dst (at least `want` bytes): cut to `want`, or filled with `pad` over and over; an
+// empty pad fills nothing. Returns the length.
+inline std::uint64_t bytes_pad(const std::uint8_t* p, std::uint64_t n, const std::uint8_t* pad, std::uint64_t pn, std::uint64_t want,
+                               bool right, std::uint8_t* dst) noexcept {
+    assert(dst != nullptr);
+    const std::uint64_t keep = n < want ? n : want;
+    const std::uint64_t fill = pn == 0 ? 0 : want - keep;
+    if (keep != 0) std::memcpy(dst + (right ? 0 : fill), p, keep);
+    std::uint8_t* f = dst + (right ? keep : 0);
+    for (std::uint64_t i = 0; i < fill; ++i) f[i] = pad[i % pn];
+    return keep + fill;
+}
+
 // ---- hex ------------------------------------------------------------------------------------
 // Uppercase hex of p[0, n) into dst (2n bytes).
 inline void hex_upper(const std::uint8_t* p, std::uint64_t n, char* dst) noexcept {
