@@ -768,7 +768,7 @@ StringView make_inline_sv(const char* bytes, uint32_t len) {
 // plus one NULL row deliberately holding uninitialized-looking garbage (a
 // bogus huge length + offset) to prove the overflow-sizing walk skips null
 // rows rather than misreading garbage as a real spilled reference.
-TEST(BoltColumn, CloneIntoFlatUtf8SpilledStringsSurviveSourceOverwrite) {
+static void expect_clone_owns_views(BoltType type) {
     const char strA[] = "AAAAAAAAAAAAAAAAAAAA";  // 20 bytes, spilled
     const char strB[] = "BBBBBBBBBBBBBBBBBB";     // 18 bytes, spilled
     ASSERT_EQ(std::strlen(strA), 20u);
@@ -792,7 +792,8 @@ TEST(BoltColumn, CloneIntoFlatUtf8SpilledStringsSurviveSourceOverwrite) {
     // validity: bits 0-3 valid, bit 4 (row4) null.
     uint8_t validity = 0b00001111u;
 
-    BoltColumn col = BoltColumn::make_flat(rows, &validity, kN, BoltType::Utf8);
+    BoltColumn col = BoltColumn::make_flat(rows, &validity, kN, type);
+    col.type_size_bytes = sizeof(StringView);
     col.str_overflow_base = ovf;
 
     Arena dst_arena;
@@ -800,6 +801,7 @@ TEST(BoltColumn, CloneIntoFlatUtf8SpilledStringsSurviveSourceOverwrite) {
 
     ASSERT_EQ(c2.format, ColumnFormat::Flat);
     ASSERT_EQ(c2.length, kN);
+    ASSERT_EQ(c2.type, type);
     ASSERT_NE(c2.data, static_cast<void*>(rows));           // deep-copied
     ASSERT_NE(c2.str_overflow_base, static_cast<void*>(ovf)); // deep-copied
     ASSERT_NE(c2.str_overflow_base, nullptr);
@@ -831,6 +833,17 @@ TEST(BoltColumn, CloneIntoFlatUtf8SpilledStringsSurviveSourceOverwrite) {
 
     delete[] rows;
     delete[] ovf;
+}
+
+TEST(BoltColumn, CloneIntoFlatUtf8SpilledStringsSurviveSourceOverwrite) { expect_clone_owns_views(BoltType::Utf8); }
+
+// G2CHK-1554: BINARY and encoded nested values are views too; the clone of one kept the producer's bytes, and a join
+// that buffers its probe input matched and returned whatever the next batch wrote there.
+TEST(BoltColumn, CloneIntoFlatBytesOfEveryViewTypeSurviveSourceOverwrite) {
+    for (const BoltType t : {BoltType::Binary, BoltType::List, BoltType::Struct, BoltType::Map}) {
+        SCOPED_TRACE(type_name(t));
+        expect_clone_owns_views(t);
+    }
 }
 
 // When every row is inline (or the only spilled rows are null), the clone

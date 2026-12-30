@@ -1873,6 +1873,15 @@ inline bool clone_dictionary_payload(BoltColumn* dst, const BoltColumn& src,
     return true;
 }
 
+// Whether the column's cells are StringViews, so a clone owns the bytes behind them too: text, and a BINARY or an
+// encoded nested value (bolt_nested_row) kept as 16-byte views.
+inline bool clone_has_views(const BoltColumn& c) noexcept {
+    if (c.type == BoltType::Utf8) return true;
+    return c.type_size_bytes == sizeof(StringView) &&
+           (c.type == BoltType::Binary || c.type == BoltType::List || c.type == BoltType::Struct ||
+            c.type == BoltType::Map);
+}
+
 inline bool clone_utf8_preflight(const BoltColumn& src,
                                  Utf8ClonePlan* plan) noexcept {
     assert(plan != nullptr);
@@ -1880,7 +1889,7 @@ inline bool clone_utf8_preflight(const BoltColumn& src,
     const bool direct = src.format == ColumnFormat::Flat ||
                         src.format == ColumnFormat::View ||
                         src.format == ColumnFormat::Constant;
-    if (src.type != BoltType::Utf8 || !direct) return true;
+    if (!clone_has_views(src) || !direct) return true;
     if (src.type_size_bytes != sizeof(StringView)) return false;
     int64_t count = src.length;
     const uint8_t* validity = src.validity;
@@ -1906,7 +1915,7 @@ inline bool clone_utf8_payload(BoltColumn* dst, const BoltColumn& src,
     assert(plan.bytes <= plan.sum);
     const bool direct = dst->format == ColumnFormat::Flat ||
                         dst->format == ColumnFormat::Constant;
-    if (src.type != BoltType::Utf8 || !direct) return true;
+    if (!clone_has_views(src) || !direct) return true;
     dst->str_overflow_base = nullptr;
     if (!plan.any) return true;
     auto* spill = static_cast<char*>(arena->allocate(plan.bytes, 64));

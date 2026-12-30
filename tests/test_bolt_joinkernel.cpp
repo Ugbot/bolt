@@ -627,6 +627,33 @@ TEST(BoltJoinKernel, BinaryKeysJoinByBytes) {
     }
 }
 
+// G2CHK-1554: a List, Struct or Map key is a view over its encoded bytes and joins by them.
+TEST(BoltJoinKernel, NestedKeysJoinByEncodedBytes) {
+    for (const BoltType t : {BoltType::List, BoltType::Struct, BoltType::Map}) {
+        Arena a;
+        char build_pool[256] = {0};
+        char probe_pool[256] = {0};
+        uint32_t bc = 0, pc = 0;
+        // Same length and first four bytes, so only the bytes past the view's prefix tell them apart.
+        StringView bv[] = {spill_view(build_pool, &bc, "nested value no 1"), spill_view(build_pool, &bc, "nested value no 2"),
+                           StringView::from_cstr("short")};
+        StringView pv[] = {spill_view(probe_pool, &pc, "ZZ"), spill_view(probe_pool, &pc, "nested value no 2"),
+                           StringView::from_cstr("short"), spill_view(probe_pool, &pc, "nested value no 3")};
+        BoltColumn b = make_utf8_col(bv, 3, build_pool);
+        BoltColumn p = make_utf8_col(pv, 4, probe_pool);
+        b.type = p.type = t;
+        JoinBuildTyped jb{};
+        ASSERT_TRUE(join_build_typed(&b, 1, 3, &a, &jb));
+        int32_t ob[16], op[16];
+        const size_t n = join_probe_typed(&jb, &p, 4, ob, op, 16);
+        ASSERT_EQ(n, 2u);
+        for (size_t i = 0; i < n; ++i) EXPECT_EQ(ob[i], op[i] == 1 ? 1 : 2);
+        b.format = ColumnFormat::Nested;   // offsets and children: refused, never read as views
+        JoinBuildTyped raw{};
+        EXPECT_FALSE(join_build_typed(&b, 1, 3, &a, &raw));
+    }
+}
+
 // bolt_stop.h: a build stops only for a caller that passed a stop check.
 TEST(BoltJoinKernel, BuildStopsWhenAsked) {
     constexpr int64_t n = 400000;

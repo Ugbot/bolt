@@ -57,29 +57,34 @@ struct Frame {
     std::uint8_t _pad[6];
 };
 
+// NaN is the greatest value: MAX answers it, MIN only when there is nothing else.
+BOLT_FORCE_INLINE double min_of(double m, double v) noexcept { return (v < m || m != m) ? v : m; }
+BOLT_FORCE_INLINE double max_of(double m, double v) noexcept { return (v > m || v != v) ? v : m; }
+
 // Aggregate one inclusive window [lo, hi] of `vals`. Helper kept < 70 lines.
 inline double agg_window(WinAgg kind, const double* BOLT_RESTRICT vals,
                          std::int64_t lo, std::int64_t hi) noexcept {
+    // Every inlined copy rounds alike: one that is vectorised has no fused multiply-add, one that is not would.
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
     assert(vals != nullptr);
     assert(lo <= hi);
     const std::int64_t cnt = hi - lo + 1;
+    if (kind == WinAgg::Count) return static_cast<double>(cnt);
+    if (kind == WinAgg::Min || kind == WinAgg::Max) {
+        double m = vals[lo];
+        if (kind == WinAgg::Min) {
+            BOLT_LOOP_ALIGN for (std::int64_t j = lo; j <= hi; ++j) m = min_of(m, vals[j]);
+        } else {
+            BOLT_LOOP_ALIGN for (std::int64_t j = lo; j <= hi; ++j) m = max_of(m, vals[j]);
+        }
+        return m;
+    }
     double sum = 0.0;
-    double mn  = vals[lo];
-    double mx  = vals[lo];
-    BOLT_LOOP_ALIGN for (std::int64_t j = lo; j <= hi; ++j) {
-        const double v = vals[j];
-        sum += v;
-        mn = (v < mn) ? v : mn;
-        mx = (v > mx) ? v : mx;
-    }
-    switch (kind) {
-        case WinAgg::Sum:   return sum;
-        case WinAgg::Count: return static_cast<double>(cnt);
-        case WinAgg::Mean:  return sum / static_cast<double>(cnt);
-        case WinAgg::Min:   return mn;
-        case WinAgg::Max:   return mx;
-        default: break;     // variance / stddev fall through
-    }
+    BOLT_LOOP_ALIGN for (std::int64_t j = lo; j <= hi; ++j) sum += vals[j];
+    if (kind == WinAgg::Sum) return sum;
+    if (kind == WinAgg::Mean) return sum / static_cast<double>(cnt);
     const double mean = sum / static_cast<double>(cnt);
     double ss = 0.0;
     BOLT_LOOP_ALIGN for (std::int64_t j = lo; j <= hi; ++j) {
@@ -139,7 +144,7 @@ inline void window_agg_f64(WinAgg kind, const double* BOLT_RESTRICT vals,
             case WinAgg::Min: {
                 double m = vals[0];
                 for (std::int64_t i = 0; i < n; ++i) {
-                    if (vals[i] < m) m = vals[i];
+                    m = min_of(m, vals[i]);
                     out[i] = m;
                 }
                 return;
@@ -147,7 +152,7 @@ inline void window_agg_f64(WinAgg kind, const double* BOLT_RESTRICT vals,
             case WinAgg::Max: {
                 double m = vals[0];
                 for (std::int64_t i = 0; i < n; ++i) {
-                    if (vals[i] > m) m = vals[i];
+                    m = max_of(m, vals[i]);
                     out[i] = m;
                 }
                 return;

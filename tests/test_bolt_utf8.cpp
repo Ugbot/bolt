@@ -814,6 +814,44 @@ bool compiled_like(const char* p, uint32_t pl, const char* s, uint32_t sl) {
     return ku::utf8_like_match_one(&cl, s, sl);
 }
 
+// Long values, several literals, '_', characters of two and three bytes and bytes that are no character: after a '%' the
+// compiled matcher jumps to the literal instead of stepping (G2PERF-102). Half the patterns are cut out of the value, so
+// that they match.
+TEST_F(Utf8Test, CompiledLikeSeeksLikeTheGeneralMatcher) {
+    const char* const units[] = {"a", "b", "c", "a", "b", "é", "日", "\xA9", "\xE6", "%", "_"};
+    std::mt19937_64 rng(102);
+    const auto below = [&rng](uint64_t n) { return static_cast<uint32_t>(rng() % n); };
+    int64_t hits = 0, misses = 0;
+    for (int round = 0; round < 400000; ++round) {
+        std::string s, p;
+        const uint32_t alphabet = 2u + below(10), n = below(round % 4 == 0 ? 150 : 30);
+        for (uint32_t i = 0; i < n; ++i) s += units[below(alphabet)];
+        const uint32_t parts = 1u + below(4);
+        uint32_t at = 0;
+        const bool cut = below(2) == 0;
+        if (below(2) == 0) p += '%';
+        for (uint32_t k = 0; k < parts; ++k) {
+            const uint32_t len = 1u + below(5);
+            if (cut && at < s.size()) {
+                at += below(s.size() - at);
+                p += s.substr(at, len);
+                at += len;
+            } else {
+                for (uint32_t i = 0; i < len; ++i) p += units[below(alphabet)];
+            }
+            if (below(6) == 0) p += '_';
+            if (k + 1 < parts || below(2) == 0) p += '%';
+        }
+        const uint32_t sl = static_cast<uint32_t>(s.size()), pl = static_cast<uint32_t>(p.size());
+        const std::vector<char> exact(s.begin(), s.end());   // no byte to spare at either end
+        const bool want = ku::bytes_like(exact.data(), sl, p.data(), pl);
+        ASSERT_EQ(compiled_like(p.data(), pl, exact.data(), sl), want) << "'" << s << "' LIKE '" << p << "' round " << round;
+        ++(want ? hits : misses);
+    }
+    EXPECT_GT(hits, 50000);
+    EXPECT_GT(misses, 50000);
+}
+
 TEST_F(Utf8Test, CompiledLikeAgreesWithGeneralMatcherExhaustively) {
     const char alpha[] = {'a', 'b', '%', '_'};
     constexpr int kA = 4;

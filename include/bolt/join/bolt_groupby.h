@@ -706,11 +706,39 @@ inline constexpr uint32_t kGbBankGroups = 1024u;
 namespace gb_detail {
 
 // Byte-valued keys and aggregates: Utf8 and Binary share the StringView
-// layout and compare / hash by bytes (G2CHK-944).
+// layout and compare / hash by bytes (G2CHK-944). A LIST / STRUCT / MAP key is
+// a StringView over its bolt_nested_row encoding: one type tree, so equal
+// values have equal bytes.
+// Tested for every key of every row, so it is one range check: the five are all the types from 25 to 32, and naming them
+// one by one cost TPC-H Q10 2% more instructions (G2PERF-102).
 BOLT_FORCE_INLINE constexpr bool gb_bytes(BoltType t) noexcept {
-    return t == BoltType::Utf8 || t == BoltType::Binary;
+    return static_cast<uint8_t>(static_cast<uint8_t>(t) - static_cast<uint8_t>(BoltType::Utf8)) <=
+           static_cast<uint8_t>(BoltType::Map) - static_cast<uint8_t>(BoltType::Utf8);
+}
+static_assert(static_cast<int>(BoltType::Utf8) == 25 && static_cast<int>(BoltType::Binary) == 26 &&
+              static_cast<int>(BoltType::List) == 30 && static_cast<int>(BoltType::Struct) == 31 &&
+              static_cast<int>(BoltType::Map) == 32, "27, 28 and 29 are no types");
+
+BOLT_FORCE_INLINE constexpr bool gb_nested(BoltType t) noexcept {
+    return t == BoltType::List || t == BoltType::Struct || t == BoltType::Map;
+}
+// Whether the kernels read `c` as it is stored: an offsets-and-children column
+// (ColumnFormat::Nested) shares the encoded values' type tags and must be encoded first.
+BOLT_FORCE_INLINE bool gb_layout_ok(const BoltColumn& c) noexcept {
+    return !gb_nested(c.type) || !c.is_nested();
+}
+// Whether a kernel folds `k` over `t`: encoded nested bytes have no order.
+BOLT_FORCE_INLINE constexpr bool gb_fold_ok(AggKind k, BoltType t) noexcept {
+    return !gb_nested(t) || (k != AggKind::Min && k != AggKind::Max);
 }
 
+// An output column of `n` cells: a nested key is a view column, as Binary is.
+inline BoltColumn gb_out_column(int64_t n, BoltType t, Arena* arena) noexcept {
+    assert(arena != nullptr && n >= 0);
+    BoltColumn c = BoltColumn::make_flat_alloc(n, gb_bytes(t) ? BoltType::Binary : t, arena);
+    c.type = t;
+    return c;
+}
 
 // True for the IEEE-754 floating column types. Float aggregation accumulates
 // in `double` (the cell's `.a` lane holds the running double's bit pattern),
@@ -766,6 +794,7 @@ BOLT_FORCE_INLINE GbCell16 read_cell16(const BoltColumn& c, int64_t r) noexcept 
             std::memcpy(&out.a, &d, 8);
             break;
         }
+        case BoltType::List: case BoltType::Struct: case BoltType::Map:   // gb_bytes
         case BoltType::Utf8:
         case BoltType::Binary:   std::memcpy(&out, &static_cast<const StringView*>(c.data)[r], 16); break;
         default:                 out.a = static_cast<const int64_t*>(c.data)[r]; break;
@@ -857,9 +886,11 @@ BOLT_FORCE_INLINE bool gb_key_type_can_tag_null(BoltType t) noexcept {
         case BoltType::Int16:     case BoltType::Int8:
         case BoltType::Date32:    case BoltType::Date64:
         case BoltType::Timestamp: case BoltType::Duration:
+        case BoltType::TimestampNtz:
         case BoltType::Float64:   case BoltType::Float32:
         case BoltType::Decimal64: case BoltType::Decimal128:
         case BoltType::Utf8:      case BoltType::Binary:
+        case BoltType::List:      case BoltType::Struct:   case BoltType::Map:
             return true;
         default:
             return false;
@@ -929,6 +960,7 @@ BOLT_FORCE_INLINE void gb_store_key(void* buf, int64_t r, BoltType t, GbCell16 k
             static_cast<uint8_t*>(buf)[r] = static_cast<uint8_t>(kc.a); break;
         case BoltType::Decimal128:
             std::memcpy(&static_cast<kernels::decimal::Decimal128*>(buf)[r], &kc, 16); break;
+        case BoltType::List: case BoltType::Struct: case BoltType::Map:
         case BoltType::Utf8:
         case BoltType::Binary:
             std::memcpy(&static_cast<StringView*>(buf)[r], &kc, 16); break;
@@ -1492,6 +1524,7 @@ inline bool gb_begin_with_scratch(
         state->distinct16_idx[i] = 0xFFFFu;
     }
     for (uint8_t k = 0; k < n_keys; ++k) {
+        if (!gb_detail::gb_layout_ok(key_descs[k])) return false;
         state->key_types[k]  = key_descs[k].type;
         state->key_scales[k] = key_descs[k].decimal_scale;
     }
@@ -1503,6 +1536,8 @@ inline bool gb_begin_with_scratch(
             continue;
         }
         if (specs[j].in_col >= n_payload || payload_descs == nullptr) return false;
+        const BoltColumn& in = payload_descs[specs[j].in_col];
+        if (!gb_detail::gb_layout_ok(in) || !gb_detail::gb_fold_ok(specs[j].kind, in.type)) return false;
         state->agg_in_types[j]  = payload_descs[specs[j].in_col].type;
         state->agg_in_scales[j] = payload_descs[specs[j].in_col].decimal_scale;
     }
@@ -2250,7 +2285,7 @@ inline bool groupby_agg_multi_key_typed_finalize(
     assert(n_keys >= 1 && n_aggs >= 1);
 
     for (uint8_t k = 0; k < n_keys; ++k) {
-        out_keys[k] = BoltColumn::make_flat_alloc(out_n, state->key_types[k], arena);
+        out_keys[k] = gb_detail::gb_out_column(out_n, state->key_types[k], arena);
         out_keys[k].decimal_scale = state->key_scales[k];
         // Card S: spilled Utf8 group keys point into our deep-copy buffer; hand
         // the base to the output column so the sink/sort resolves them (nullptr
@@ -2261,7 +2296,7 @@ inline bool groupby_agg_multi_key_typed_finalize(
     for (uint8_t j = 0; j < n_aggs; ++j) {
         const BoltType ot = gb_detail::out_type(state->specs[j].kind,
                                                 state->agg_in_types[j]);
-        out_aggs[j] = BoltColumn::make_flat_alloc(out_n, ot, arena);
+        out_aggs[j] = gb_detail::gb_out_column(out_n, ot, arena);
         if (ot == BoltType::Decimal128 || ot == BoltType::Decimal64) {
             out_aggs[j].decimal_scale = (state->specs[j].kind == AggKind::Avg ||
                                          state->specs[j].kind == AggKind::TryAvg)
@@ -2454,7 +2489,7 @@ inline bool groupby_agg_multi_key_typed(
     for (uint32_t k = 0; k < n_keys; ++k) {
         key_types[k]  = keys[k].type;
         key_scales[k] = keys[k].decimal_scale;
-        if (keys[k].length != n_rows) return false;
+        if (keys[k].length != n_rows || !gb_detail::gb_layout_ok(keys[k])) return false;
     }
     // Capture per-agg input types from payload (ignored for CountStar).
     BoltType agg_in_types[kGbMaxAggs];
@@ -2467,7 +2502,7 @@ inline bool groupby_agg_multi_key_typed(
         }
         if (aggs[j].in_col >= n_payload || payload == nullptr) return false;
         const BoltColumn& c = payload[aggs[j].in_col];
-        if (c.length != n_rows) return false;
+        if (c.length != n_rows || !gb_detail::gb_layout_ok(c) || !gb_detail::gb_fold_ok(aggs[j].kind, c.type)) return false;
         agg_in_types[j]  = c.type;
         agg_in_scales[j] = c.decimal_scale;
     }
@@ -2624,13 +2659,13 @@ inline bool groupby_agg_multi_key_typed(
     // ---- Emit output columns ----
     const int64_t out_n = static_cast<int64_t>(entry_count);
     for (uint32_t k = 0; k < n_keys; ++k) {
-        out_keys[k] = BoltColumn::make_flat_alloc(out_n, key_types[k], arena);
+        out_keys[k] = gb_detail::gb_out_column(out_n, key_types[k], arena);
         out_keys[k].decimal_scale = key_scales[k];
         if (out_n > 0 && out_keys[k].data == nullptr) return false;
     }
     for (uint32_t j = 0; j < n_aggs; ++j) {
         const BoltType ot = gb_detail::out_type(aggs[j].kind, agg_in_types[j]);
-        out_aggs[j] = BoltColumn::make_flat_alloc(out_n, ot, arena);
+        out_aggs[j] = gb_detail::gb_out_column(out_n, ot, arena);
         if (ot == BoltType::Decimal128 || ot == BoltType::Decimal64) {
             // AVG retains up to four extra fractional digits, capped at scale 38;
             // SUM/MIN/MAX preserve input scale.

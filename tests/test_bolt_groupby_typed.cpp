@@ -11,6 +11,7 @@
 //   - K-AGG-A.2 item 3: Utf8 byte-lex MIN / MAX
 
 #include "bolt/join/bolt_groupby.h"
+#include "bolt/kernels/numeric_key.h"
 
 #include <gtest/gtest.h>
 
@@ -1033,6 +1034,31 @@ TEST(BoltGroupbyTyped, NullDecimalGroupKeyIsItsOwnGroup) {
 // while still printing green. G2CHK-311 answers Decimal64 too, so the sweep
 // uses FixedSizeBinary, a type the kernel still refuses (G2CHK-944 answers
 // Binary); only the type tag moves.
+// Every type an eight-byte key slot holds groups NULL apart from its own zero: a type added to the enum and not to the
+// key lists (TIMESTAMP_NTZ was) fails here.
+TEST(BoltGroupbyTyped, NullKeyIsItsOwnGroupForEveryNarrowType) {
+    int seen = 0;
+    for (int t = 0; t < static_cast<int>(BoltType::NUM_TYPES); ++t) {
+        const auto type = static_cast<BoltType>(t);
+        if (!kernels::numeric_key::slot8_type_ok(type)) continue;
+        ++seen;
+        ASSERT_TRUE(gb_detail::gb_key_type_can_tag_null(type)) << "type " << t;
+        Arena arena;
+        alignas(8) uint8_t data[8 * 8] = {};
+        uint8_t validity = 0xaf;                                    // rows 4 and 6 are NULL, over a zero
+        BoltColumn key = BoltColumn::make_flat(data, &validity, 8, type);
+        AggSpec spec{};
+        spec.kind = AggKind::CountStar;
+        BoltColumn out[1]{}, counts[1]{};
+        uint32_t n = 0;
+        ASSERT_TRUE(groupby_agg_multi_key_typed(&key, 1, nullptr, 0, &spec, 1, 8, out, counts, &n, &arena, 8)) << "type " << t;
+        ASSERT_EQ(n, 2u) << "type " << t;
+        for (uint32_t i = 0; i < n; ++i)
+            EXPECT_EQ(static_cast<const int64_t*>(counts[0].data)[i], out[0].is_null(i) ? 2 : 6) << "type " << t;
+    }
+    EXPECT_GE(seen, 17);
+}
+
 TEST(BoltGroupbyTyped, WindowHasNullKeyCoversEveryBitPosition) {
     constexpr int64_t kN = 40;                 // 5 bytes of bitmap
     int64_t ks[kN];
@@ -1385,6 +1411,52 @@ TEST(BoltGroupbyTypedG2chk736, DecimalAvgEmptyGrouped) {
         EXPECT_EQ(ng,0u);
         EXPECT_EQ(oa[0].type,BoltType::Decimal128);
         EXPECT_EQ(oa[0].decimal_scale,38);
+    }
+}
+
+// G2CHK-1554: a List, Struct or Map key is a view over its encoded bytes: it groups and counts distinct by them, comes
+// back as a view column, has no MIN / MAX, and an offsets-and-children column is refused.
+TEST(BoltGroupbyTyped, NestedKeysGroupByEncodedBytes) {
+    for (const BoltType t : {BoltType::List, BoltType::Struct, BoltType::Map}) {
+        Arena a;
+        StringView keys[6] = {sv_inline("one", 3), sv_inline("two", 3), sv_inline("one", 3),
+                              sv_inline("three", 5), sv_inline("two", 3), sv_inline("one", 3)};
+        int64_t one[6] = {1, 1, 1, 1, 1, 1};
+        BoltColumn key = BoltColumn::make_flat(keys, nullptr, 6, BoltType::Binary);
+        key.type = t;
+        const BoltColumn group = BoltColumn::make_flat(one, nullptr, 6, BoltType::Int64);
+        const AggSpec count = make_spec(AggKind::CountStar, 0);
+        BoltColumn ok[1], oa[1];
+        uint32_t ng = 0;
+        ASSERT_TRUE(groupby_agg_multi_key_typed(&key, 1, nullptr, 0, &count, 1, 6, ok, oa, &ng, &a, 0));
+        ASSERT_EQ(ng, 3u);
+        EXPECT_EQ(ok[0].type, t);
+        EXPECT_EQ(ok[0].type_size_bytes, sizeof(StringView));
+        int64_t seen = 0;
+        for (uint32_t i = 0; i < ng; ++i) {
+            const StringView v = static_cast<const StringView*>(ok[0].data)[i];
+            const std::string g(v.prefix, v.prefix + v.length);
+            const int64_t n = static_cast<const int64_t*>(oa[0].data)[i];
+            EXPECT_EQ(n, g == "one" ? 3 : g == "two" ? 2 : 1) << g;
+            seen += n;
+        }
+        EXPECT_EQ(seen, 6);
+
+        const AggSpec distinct = make_spec(AggKind::Count, 0, /*distinct=*/1);
+        ASSERT_TRUE(groupby_agg_multi_key_typed(&group, 1, &key, 1, &distinct, 1, 6, ok, oa, &ng, &a, 0));
+        ASSERT_EQ(ng, 1u);
+        EXPECT_EQ(static_cast<const int64_t*>(oa[0].data)[0], 3);
+
+        for (const AggKind k : {AggKind::Min, AggKind::Max}) {
+            const AggSpec order = make_spec(k, 0);
+            EXPECT_FALSE(groupby_agg_multi_key_typed(&group, 1, &key, 1, &order, 1, 6, ok, oa, &ng, &a, 0));
+            GroupbyTypedState st{};
+            EXPECT_FALSE(groupby_agg_multi_key_typed_begin(&st, &a, &group, 1, &key, 1, &order, 1, 8));
+        }
+        key.format = ColumnFormat::Nested;
+        EXPECT_FALSE(groupby_agg_multi_key_typed(&key, 1, nullptr, 0, &count, 1, 6, ok, oa, &ng, &a, 0));
+        GroupbyTypedState st{};
+        EXPECT_FALSE(groupby_agg_multi_key_typed_begin(&st, &a, &key, 1, nullptr, 0, &count, 1, 8));
     }
 }
 

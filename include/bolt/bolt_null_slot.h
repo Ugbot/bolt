@@ -40,7 +40,7 @@ inline uint8_t null_slot_byte() noexcept {
 }
 
 /// Fill one NULL row's payload slot of `width` bytes; `string_view` marks a
-/// 16-byte StringView slot (Utf8 / Binary Flat layout).
+/// 16-byte StringView slot (Utf8 / Binary / encoded nested value, Flat layout).
 inline void null_slot_fill(void* slot, size_t width, bool string_view) noexcept {
     assert(slot != nullptr || width == 0);
     assert(width <= 64 && (!string_view || width == sizeof(StringView)));
@@ -51,7 +51,8 @@ inline void null_slot_fill(void* slot, size_t width, bool string_view) noexcept 
 }
 
 inline bool is_string_view_slot(const BoltColumn& c) noexcept {
-    return (c.type == BoltType::Utf8 || c.type == BoltType::Binary) &&
+    return (c.type == BoltType::Utf8 || c.type == BoltType::Binary || c.type == BoltType::List ||
+            c.type == BoltType::Struct || c.type == BoltType::Map) &&
            c.type_size_bytes == sizeof(StringView);
 }
 

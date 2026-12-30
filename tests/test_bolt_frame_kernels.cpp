@@ -5,6 +5,8 @@
 
 #include "bolt/kernels/bolt_frame_agg.h"
 #include "bolt/kernels/bolt_frame_bounds.h"
+#include "bolt/kernels/bolt_frame_fold.h"
+#include "bolt/kernels/bolt_frame_slide.h"
 #include "bolt/kernels/bolt_run_bounds.h"
 
 #include <algorithm>
@@ -373,6 +375,251 @@ TEST(FrameAgg, GatherFixed) {
     std::int64_t o2[3] = {0, 0, 0};
     frame::gather_i64(ts, idx + 1, present + 1, 2, o2);
     EXPECT_EQ(o2[0], 0); EXPECT_EQ(o2[1], 7);
+}
+
+// ---- OVER (...) frames ------------------------------------------------------------------------------------
+
+struct OverFrame { std::vector<std::uint32_t> lo, hi; };
+
+// Row j is in the frame of row i, from the SQL definition.
+bool in_frame(const frame::RowFrame& f, const std::vector<std::int64_t>& peer, std::int64_t i, std::int64_t j) {
+    std::int64_t at = j, cur = i;
+    if (f.peers != 0) {
+        const auto group = [&](std::int64_t r) {
+            std::int64_t g = 0;
+            for (std::int64_t k = 1; k <= r; ++k) g += peer[U(k)] != peer[U(k - 1)] ? 1 : 0;
+            return g;
+        };
+        at = group(j); cur = group(i);
+    }
+    const bool after = f.start_unbounded != 0 || static_cast<__int128>(at) - cur >= f.start;
+    const bool before = f.end_unbounded != 0 || static_cast<__int128>(at) - cur <= f.end;
+    return after && before;
+}
+
+frame::RowFrame random_frame(std::mt19937_64& g) {
+    frame::RowFrame f{};
+    f.start_unbounded = g() % 4 == 0;
+    f.end_unbounded = g() % 4 == 0;
+    f.peers = g() % 2;
+    const auto off = [&g]() -> std::int64_t {
+        const auto k = g() % 20;
+        return k == 0 ? INT64_MAX : k == 1 ? INT64_MIN : static_cast<std::int64_t>(g() % 9) - 4;
+    };
+    f.start = off();
+    f.end = off();
+    return f;
+}
+
+TEST(FrameBounds, OverFramesAgainstNaive) {
+    std::mt19937_64 g(1562);
+    for (int round = 0; round < 3000; ++round) {
+        const std::uint32_t n = static_cast<std::uint32_t>(g() % 24);
+        std::vector<std::int64_t> peer(n);
+        std::int64_t id = 5;
+        for (auto& p : peer) { id += g() % 3 == 0 ? 1 : 0; p = id; }
+        const frame::RowFrame f = random_frame(g);
+        std::vector<std::uint32_t> lo(n + 1u), hi(n + 1u);
+        frame::frame_bounds_between(f, peer.data(), n, lo.data(), hi.data());
+        for (std::uint32_t i = 0; i < n; ++i) {
+            ASSERT_LE(lo[i], hi[i]);
+            ASSERT_LE(hi[i], n);
+            if (i > 0) { ASSERT_LE(lo[i - 1], lo[i]); ASSERT_LE(hi[i - 1], hi[i]); }
+            for (std::uint32_t j = 0; j < n; ++j) {
+                ASSERT_EQ(j >= lo[i] && j < hi[i], in_frame(f, peer, i, j))
+                    << "round " << round << " row " << i << " other " << j;
+            }
+        }
+    }
+}
+
+TEST(FrameFold, FoldsPicksAndDistinctAgainstNaive) {
+    using K = window_agg::WinAgg;
+    std::mt19937_64 g(15620);
+    for (int round = 0; round < 2000; ++round) {
+        const std::uint32_t n = 1 + static_cast<std::uint32_t>(g() % 40);
+        frame::RowFrame f = random_frame(g);
+        std::vector<std::int64_t> peer(n);
+        for (std::uint32_t i = 0; i < n; ++i) peer[i] = i / 3;
+        std::vector<std::uint32_t> lo(n), hi(n), id(n), seen(8), pc(n + 1u), rows(n), pick(n);
+        std::vector<double> v(n), out(n);
+        std::vector<std::uint8_t> valid(n), present(n);
+        std::vector<std::int64_t> distinct(n);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            v[i] = static_cast<double>(static_cast<std::int64_t>(g() % 41) - 20) / 4.0;
+            valid[i] = g() % 4 != 0;
+            id[i] = static_cast<std::uint32_t>(g() % 8);
+        }
+        const std::uint8_t* vp = round % 3 == 0 ? nullptr : valid.data();
+        frame::frame_bounds_between(f, peer.data(), n, lo.data(), hi.data());
+        const auto live = [&](std::uint32_t i) {
+            std::vector<std::uint32_t> r;
+            for (std::uint32_t j = lo[i]; j < hi[i]; ++j) if (vp == nullptr || vp[j] != 0) r.push_back(j);
+            return r;
+        };
+        const bool from_end = f.end_unbounded != 0 && f.start_unbounded == 0;
+        for (K k : {K::Sum, K::Mean, K::VarSamp, K::VarPop, K::StdSamp, K::StdPop}) {
+            // Any split into calls answers the same bits, with the state carried or not.
+            const std::uint32_t cut = static_cast<std::uint32_t>(g() % (n + 1u));
+            std::vector<double> split(n);
+            frame::FrameFold whole, a;
+            frame::frame_fold_f64(k, v.data(), vp, lo.data(), hi.data(), 0, n, from_end, &whole, out.data());
+            frame::frame_fold_f64(k, v.data(), vp, lo.data(), hi.data(), from_end ? cut : 0, from_end ? n : cut, from_end, &a, split.data());
+            if (g() % 2 == 0) a = frame::FrameFold{};
+            frame::frame_fold_f64(k, v.data(), vp, lo.data(), hi.data(), from_end ? 0 : cut, from_end ? cut : n, from_end, &a, split.data());
+            ASSERT_EQ(std::memcmp(out.data(), split.data(), n * sizeof(double)), 0) << "round " << round;
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const auto r = live(i);
+                const double c = static_cast<double>(r.size());
+                double sum = 0, ss = 0;
+                for (auto j : r) sum += v[j];
+                for (auto j : r) ss += (v[j] - sum / c) * (v[j] - sum / c);
+                const bool samp = k == K::VarSamp || k == K::StdSamp;
+                double want = 0;
+                if (!r.empty() && k == K::Sum) want = sum;
+                else if (!r.empty() && k == K::Mean) want = sum / c;
+                else if (r.size() > (samp ? 1u : 0u)) {
+                    want = ss / (samp ? c - 1 : c);
+                    if (k == K::StdSamp || k == K::StdPop) want = std::sqrt(want);
+                }
+                ASSERT_NEAR(out[i], want, 1e-9) << "round " << round << " row " << i << " kind " << int(k);
+            }
+        }
+        frame::valid_prefix_count(vp, n, pc.data());
+        const std::uint32_t live_rows = vp != nullptr ? frame::valid_rows(vp, n, rows.data()) : 0u;
+        if (vp != nullptr) ASSERT_EQ(live_rows, pc[n]);
+        frame::frame_count_distinct(id.data(), vp, lo.data(), hi.data(), n, 8, seen.data(), distinct.data());
+        const std::uint32_t nth = 1 + static_cast<std::uint32_t>(g() % 4);
+        for (int last = 0; last < 2; ++last) {
+            frame::frame_nth(vp, lo.data(), hi.data(), n, nth, last != 0, pick.data(), present.data());
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const bool any = hi[i] - lo[i] >= nth;
+                const std::uint32_t at = last != 0 ? hi[i] - nth : lo[i] + nth - 1;
+                ASSERT_EQ(present[i] != 0, any && (vp == nullptr || vp[at] != 0));
+                if (any) ASSERT_EQ(pick[i], at);
+            }
+            if (vp == nullptr) continue;
+            frame::frame_nth_valid(pc.data(), rows.data(), lo.data(), hi.data(), n, nth, last != 0, pick.data(), present.data());
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const auto r = live(i);
+                ASSERT_EQ(present[i] != 0, r.size() >= nth);
+                if (r.size() >= nth) ASSERT_EQ(pick[i], last != 0 ? r[r.size() - nth] : r[nth - 1]);
+            }
+        }
+        for (std::uint32_t i = 0; i < n; ++i) {
+            std::vector<std::uint32_t> ids;
+            for (auto j : live(i)) ids.push_back(id[j]);
+            std::sort(ids.begin(), ids.end());
+            ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+            ASSERT_EQ(distinct[i], static_cast<std::int64_t>(ids.size())) << "round " << round << " row " << i;
+        }
+    }
+}
+
+// ---- sliding folds ----------------------------------------------------------------------------------------
+
+// Every value is base + q / 1024, exactly, so the reference is integer arithmetic.
+struct Slide {
+    double base = 0.0;
+    std::vector<std::int64_t> q;
+    std::vector<double> v, nn;
+    std::vector<std::uint8_t> ok;
+    std::vector<std::uint32_t> lo, hi;
+};
+
+// Frames with both ends non-decreasing: widths around the direct limit, empty ones and very wide ones.
+Slide slide_case(std::mt19937_64& g, std::uint32_t n, int shape, bool nulls) {
+    Slide c;
+    c.base = shape == 1 ? 1e9 : 0.0;
+    const std::uint32_t widths[] = {1, 7, 100, 127, 128, 129, 1000, n};
+    const std::uint32_t before = widths[g() % 8], after = widths[g() % 8] - 1u;
+    for (std::uint32_t i = 0; i < n; ++i) {
+        const std::int64_t u = static_cast<std::int64_t>(g() % 2049) - 1024;
+        c.q.push_back(shape == 0 ? u * 100 : shape == 1 ? std::int64_t{i} * 512 + u : shape == 2 ? 777 : i % 97 == 0 ? 1'000'000'000'000 * 1024 : u);
+        c.v.push_back(c.base + static_cast<double>(c.q.back()) / 1024.0);
+        c.ok.push_back(nulls && (g() % 3 == 0 || (i / 200) % 4 == 1) ? 0 : 1);
+        if (c.ok.back() == 0) c.v.back() = std::numeric_limits<double>::quiet_NaN();   // never read
+        c.lo.push_back(i < before ? 0u : i - before);
+        c.hi.push_back(std::min<std::uint64_t>(n, std::uint64_t{i} + after));
+        if (c.lo.back() > c.hi.back()) c.lo.back() = c.hi.back();
+    }
+    for (std::uint32_t i = 0; i < n; ++i) {
+        double k = 0;
+        for (std::uint32_t r = c.lo[i]; r < c.hi[i]; ++r) k += c.ok[r];
+        c.nn.push_back(k);
+    }
+    return c;
+}
+
+double exact_slide(const Slide& c, std::uint32_t i, window_agg::WinAgg kind) {
+    using K = window_agg::WinAgg;
+    __int128 sum = 0, sq = 0;
+    const auto n = static_cast<std::int64_t>(c.nn[i]);
+    for (std::uint32_t r = c.lo[i]; r < c.hi[i]; ++r) if (c.ok[r]) { sum += c.q[r]; sq += static_cast<__int128>(c.q[r]) * c.q[r]; }
+    if (n == 0) return 0;
+    const double total = static_cast<double>(sum) / 1024.0;
+    if (kind == K::Sum) return static_cast<double>(n) * c.base + total;
+    if (kind == K::Mean) return c.base + total / static_cast<double>(n);
+    const bool samp = kind == K::VarSamp || kind == K::StdSamp;
+    if (samp && n < 2) return 0;
+    const double var = static_cast<double>(n * sq - sum * sum) / static_cast<double>(n) / static_cast<double>(samp ? n - 1 : n) / 1048576.0;
+    return kind == K::StdSamp || kind == K::StdPop ? std::sqrt(var) : var;
+}
+
+TEST(FrameSlide, EveryWidthAgainstNaive) {
+    using K = window_agg::WinAgg;
+    std::mt19937_64 g(92);
+    for (int round = 0; round < 160; ++round) {
+        const std::uint32_t n = 1 + static_cast<std::uint32_t>(g() % (round % 8 == 0 ? 5000 : 700));
+        const int shape = round % 4;
+        const Slide c = slide_case(g, n, shape, round % 3 == 0);
+        const std::uint8_t* ok = round % 3 == 0 ? c.ok.data() : nullptr;
+        for (const K kind : {K::Sum, K::Mean, K::VarSamp, K::VarPop, K::StdSamp, K::StdPop}) {
+            const std::uint32_t need = frame::slide_tree_doubles(kind, n);
+            ASSERT_LE(need, n);
+            std::vector<double> mem(need + 1u, -7.0), whole(n), cut(n);
+            frame::SlideTree t;
+            frame::slide_tree_build(kind, c.v.data(), ok, n, mem.data(), &t);
+            ASSERT_EQ(mem[need], -7.0) << "wrote past slide_tree_doubles";
+            const bool wide = frame::frame_widest(c.lo.data(), c.hi.data(), n) >= frame::kSlideDirect;
+            const frame::SlideTree* tree = wide ? &t : nullptr;
+            frame::frame_slide_f64(kind, c.v.data(), ok, c.nn.data(), c.lo.data(), c.hi.data(), 0, n, tree, whole.data());
+            for (std::uint32_t a = 0; a < n;) {
+                const std::uint32_t b = std::min<std::uint32_t>(n, a + 1u + static_cast<std::uint32_t>(g() % 90));
+                frame::frame_slide_f64(kind, c.v.data(), ok, c.nn.data(), c.lo.data(), c.hi.data(), a, b, tree, cut.data());
+                a = b;
+            }
+            for (std::uint32_t i = 0; i < n; ++i) {
+                ASSERT_EQ(std::memcmp(&whole[i], &cut[i], sizeof(double)), 0) << "the cut changed frame " << i;
+                const double want = exact_slide(c, i, kind);
+                double scale = std::fabs(want);   // a sum may cancel, a moment may not
+                if (kind == K::Sum || kind == K::Mean) scale += shape == 1 ? 1e9 * n : shape == 3 ? 1e12 * n : 1e2 * n;
+                if (shape == 2 && kind != K::Sum && kind != K::Mean) ASSERT_EQ(whole[i], 0.0) << "equal values vary by nothing";
+                ASSERT_LE(std::fabs(whole[i] - want), 1e-12 * scale)
+                    << "round " << round << " kind " << static_cast<int>(kind) << " frame " << i << " [" << c.lo[i] << ", " << c.hi[i] << ")";
+            }
+        }
+    }
+}
+
+TEST(FrameSlide, InfinitiesStayInTheirFrames) {
+    using K = window_agg::WinAgg;
+    constexpr std::uint32_t n = 600;
+    std::vector<double> v(n, 2.0), nn(n), out(n), mem(n);
+    std::vector<std::uint32_t> lo(n), hi(n);
+    v[300] = std::numeric_limits<double>::infinity();
+    for (std::uint32_t i = 0; i < n; ++i) { lo[i] = i < 150 ? 0 : i - 150; hi[i] = i + 1; nn[i] = hi[i] - lo[i]; }
+    for (const K kind : {K::Sum, K::VarPop}) {
+        frame::SlideTree t;
+        frame::slide_tree_build(kind, v.data(), nullptr, n, mem.data(), &t);
+        frame::frame_slide_f64(kind, v.data(), nullptr, nn.data(), lo.data(), hi.data(), 0, n, &t, out.data());
+        for (std::uint32_t i = 0; i < n; ++i) {
+            const bool in = lo[i] <= 300 && 300 < hi[i];
+            if (!in) ASSERT_EQ(out[i], kind == K::Sum ? 2.0 * nn[i] : 0.0) << i;
+            else if (kind == K::Sum) ASSERT_TRUE(std::isinf(out[i])) << i;
+            else ASSERT_TRUE(std::isnan(out[i])) << i;
+        }
+    }
 }
 
 }  // namespace

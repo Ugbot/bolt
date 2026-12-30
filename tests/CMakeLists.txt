@@ -603,6 +603,11 @@ bolt_apply_hardening(test_bolt_frame_kernels)
 
 add_test(NAME test_bolt_frame_kernels COMMAND test_bolt_frame_kernels)
 
+add_executable(test_bolt_window_agg test_bolt_window_agg.cpp)
+target_link_libraries(test_bolt_window_agg PRIVATE bolt::bolt GTest::gtest GTest::gtest_main)
+bolt_apply_hardening(test_bolt_window_agg)
+add_test(NAME test_bolt_window_agg COMMAND test_bolt_window_agg)
+
 add_executable(test_promql_time_fn test_promql_time_fn.cpp)
 
 target_link_libraries(test_promql_time_fn
