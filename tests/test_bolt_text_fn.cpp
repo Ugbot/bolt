@@ -129,3 +129,11 @@ TEST(BoltNestedValue, StructFieldAndCompare) {
     nr::LeafView la{false, reinterpret_cast<const uint8_t*>(&a), 8}, lb{false, reinterpret_cast<const uint8_t*>(&b), 8};
     EXPECT_LT(nr::leaf_compare(t.nodes[2], la, lb), 0);
 }
+
+TEST(TextFormat, FloatPrintsItsOwnTextUnderPercentS) {
+    const auto named = [](double d, const char* t) { return tx::FormatArg{tx::FormatKind::Float, 0, d, t, static_cast<uint32_t>(std::strlen(t))}; };
+    EXPECT_EQ(fmt("%s", {named(1e10, "1.0E10")}), "1.0E10");
+    EXPECT_EQ(fmt("%8s|%-8s|", {named(2, "2.0"), named(2, "2.0")}), "     2.0|2.0     |");
+    EXPECT_EQ(fmt("%.2f", {named(2.345, "2.345")}), fmt("%.2f", {D(2.345)}));   // a number verb reads the value
+    EXPECT_EQ(fmt("%s", {D(0.5)}), "0.5");
+}

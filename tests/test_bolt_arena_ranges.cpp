@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "bolt/bolt_arena.h"
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace {
@@ -79,4 +80,38 @@ TEST(BoltArenaRanges, ContainsRequiresWholeRangeInOneBlockWithoutWraparound) {
     EXPECT_FALSE(arena.contains_backing(reinterpret_cast<void*>(start-1),2));
     arena.reset();
     EXPECT_TRUE(arena.contains_backing(bytes,4096));
+}
+
+// Blocks past kArenaNearBlocks are recorded outside the arena: every block must stay reachable, reusable and freed.
+TEST(BoltArenaRanges, EveryBlockIsKeptPastTheInlineTable) {
+    static_assert(sizeof(bolt::Arena) <= 512, "an arena must stay small: threads and stack frames hold many");
+    constexpr std::uint32_t n = bolt::kArenaMaxBlocks;
+    bolt::Arena arena({64, 64});
+    std::uint8_t* at[n];   // the first fills the eager block, every later one is a block of its own
+    for (std::uint32_t i = 0; i < n; ++i) {
+        at[i] = static_cast<std::uint8_t*>(arena.allocate(64, 64));
+        ASSERT_NE(at[i], nullptr) << i;
+        ASSERT_EQ(arena.num_blocks(), i + 1u);
+        std::memset(at[i], static_cast<int>(i & 0xFFu), 64);
+    }
+    EXPECT_EQ(arena.allocate(64, 64), nullptr);   // the table is full
+    std::size_t sum = 0;
+    for (std::uint32_t i = 0; i < n; ++i) {
+        EXPECT_EQ(at[i][0], i & 0xFFu);
+        EXPECT_EQ(at[i][63], i & 0xFFu);
+        EXPECT_TRUE(arena.contains_backing(at[i], 64)) << i;
+    }
+    for (std::uint32_t i = 0; i < arena.num_blocks(); ++i) sum += arena.block_size(i);
+    const std::size_t reserved = arena.total_reserved();
+    EXPECT_EQ(sum, reserved);
+    arena.reset();
+    for (std::uint32_t i = 0; i < n; ++i) ASSERT_NE(arena.allocate(64, 64), nullptr) << i;
+    EXPECT_EQ(arena.total_reserved(), reserved);   // the same blocks again
+    arena.reset_keep(20u * 128u);
+    EXPECT_LE(arena.num_blocks(), 21u);
+    for (std::uint32_t i = 0; i < 60; ++i) ASSERT_NE(arena.allocate(64, 64), nullptr) << i;
+    arena.compact();
+    EXPECT_EQ(arena.num_blocks(), 1u);
+    for (std::uint32_t i = 0; i < 40; ++i) ASSERT_NE(arena.allocate(64, 64), nullptr) << i;   // past the inline table again
+    EXPECT_EQ(arena.num_blocks(), 40u);
 }

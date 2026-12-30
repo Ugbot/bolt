@@ -85,6 +85,10 @@ inline constexpr size_t kArenaOsBlockMaxAlign = 4096;
 /// slots per column at that width, plus headroom for the normal-lane
 /// growing blocks and the reader's small fixed-size metadata allocations.
 static constexpr uint32_t kArenaMaxBlocks = 256;
+/// The first blocks' addresses and sizes live in the arena; the rest go to a table allocated with block number
+/// kArenaNearBlocks. Most arenas hold one or two blocks, and the whole table in each of them was 4 KiB of every
+/// thread's static storage and of every stack frame with an arena in it (G2CHK-1464).
+static constexpr uint32_t kArenaNearBlocks = 8;
 
 /// Number of 64-bit words backing the oversize-lane usage bitmap below.
 static constexpr uint32_t kArenaOversizeWords = (kArenaMaxBlocks + 63u) / 64u;
@@ -112,8 +116,6 @@ public:
         , end_(0)
         , total_allocated_(0)
         , peak_usage_(0) {
-        memset(blocks_, 0, sizeof(blocks_));
-        memset(block_sizes_, 0, sizeof(block_sizes_));
         if (config_.owner != nullptr) {
             config_.owner->arenas.fetch_add(1u, std::memory_order_relaxed);
         }
@@ -126,8 +128,9 @@ public:
 
     ~Arena() noexcept {
         for (uint32_t i = 0; i < num_blocks_; ++i) {
-            aligned_free(blocks_[i], block_sizes_[i]);
+            aligned_free(block_at(i).p, block_at(i).bytes);
         }
+        std::free(far_);
         if (config_.owner != nullptr) {
             config_.owner->arenas.fetch_sub(1u, std::memory_order_relaxed);
         }
@@ -204,13 +207,13 @@ public:
     /// this is not concurrent-growth-safe arena introspection.
     bool overlaps_backing(const void* address, size_t size) const noexcept {
         assert(num_blocks_ <= kArenaMaxBlocks);
-        assert(num_blocks_ <= sizeof(blocks_) / sizeof(blocks_[0]));
+        assert(num_blocks_ <= kArenaNearBlocks || far_ != nullptr);
         if (address == nullptr || size == 0) return false;
         const auto begin = reinterpret_cast<uintptr_t>(address);
         for (uint32_t i = 0; i < num_blocks_; ++i) {
-            const auto block = reinterpret_cast<uintptr_t>(blocks_[i]);
-            if (blocks_[i] == nullptr || block_sizes_[i] == 0) continue;
-            if (begin <= block ? block - begin < size : begin - block < block_sizes_[i]) return true;
+            const auto block = reinterpret_cast<uintptr_t>(block_at(i).p);
+            if (block_at(i).p == nullptr || block_at(i).bytes == 0) continue;
+            if (begin <= block ? block - begin < size : begin - block < block_at(i).bytes) return true;
         }
         return false;
     }
@@ -223,7 +226,7 @@ public:
         assert(num_blocks_ <= kArenaMaxBlocks);
         assert(other.num_blocks_ <= kArenaMaxBlocks);
         for (uint32_t i = 0; i < other.num_blocks_; ++i) {
-            if (overlaps_backing(other.blocks_[i], other.block_sizes_[i])) return true;
+            if (overlaps_backing(other.block_at(i).p, other.block_at(i).bytes)) return true;
         }
         return false;
     }
@@ -232,14 +235,14 @@ public:
     /// Same quiescence requirement as overlaps_backing(); no pointer dereference.
     bool contains_backing(const void* address, size_t size) const noexcept {
         assert(num_blocks_ <= kArenaMaxBlocks);
-        assert(num_blocks_ <= sizeof(blocks_) / sizeof(blocks_[0]));
+        assert(num_blocks_ <= kArenaNearBlocks || far_ != nullptr);
         if (address == nullptr || size == 0) return false;
         const auto begin = reinterpret_cast<uintptr_t>(address);
         for (uint32_t i = 0; i < num_blocks_; ++i) {
-            const auto block = reinterpret_cast<uintptr_t>(blocks_[i]);
-            if (blocks_[i] == nullptr || begin < block) continue;
+            const auto block = reinterpret_cast<uintptr_t>(block_at(i).p);
+            if (block_at(i).p == nullptr || begin < block) continue;
             const auto offset = begin - block;
-            if (offset < block_sizes_[i] && size <= block_sizes_[i] - offset) return true;
+            if (offset < block_at(i).bytes && size <= block_at(i).bytes - offset) return true;
         }
         return false;
     }
@@ -282,18 +285,18 @@ public:
     void reset() noexcept {
         if (config_.poison_on_reset) {
             for (uint32_t i = 0; i < num_blocks_; ++i) {
-                const uintptr_t base = reinterpret_cast<uintptr_t>(blocks_[i]);
-                size_t used = (i < current_idx_) ? block_sizes_[i]
-                    : (i == current_idx_ && cursor_ >= base && cursor_ - base <= block_sizes_[i])
+                const uintptr_t base = reinterpret_cast<uintptr_t>(block_at(i).p);
+                size_t used = (i < current_idx_) ? block_at(i).bytes
+                    : (i == current_idx_ && cursor_ >= base && cursor_ - base <= block_at(i).bytes)
                         ? (cursor_ - base)
                     : 0;
-                if (used > 0) memset(blocks_[i], 0xDE, used);
+                if (used > 0) memset(block_at(i).p, 0xDE, used);
             }
         }
         if (num_blocks_ > 0) {
             current_idx_ = 0;
-            cursor_ = reinterpret_cast<uintptr_t>(blocks_[0]);
-            end_ = cursor_ + block_sizes_[0];
+            cursor_ = reinterpret_cast<uintptr_t>(block_at(0).p);
+            end_ = cursor_ + block_at(0).bytes;
         }
         // New epoch: blocks the oversize lane consumed become plain empty
         // blocks again, visible to the normal lane's forward scan.
@@ -304,15 +307,14 @@ public:
     /// Release all blocks except the first.
     void compact() noexcept {
         for (uint32_t i = 1; i < num_blocks_; ++i) {
-            aligned_free(blocks_[i], block_sizes_[i]);
-            blocks_[i] = nullptr;
-            block_sizes_[i] = 0;
+            aligned_free(block_at(i).p, block_at(i).bytes);
+            block_at(i) = Block{};
         }
         if (num_blocks_ > 1) num_blocks_ = 1;
         if (num_blocks_ > 0) {
             current_idx_ = 0;
-            cursor_ = reinterpret_cast<uintptr_t>(blocks_[0]);
-            end_ = cursor_ + block_sizes_[0];
+            cursor_ = reinterpret_cast<uintptr_t>(block_at(0).p);
+            end_ = cursor_ + block_at(0).bytes;
         }
         oversize_clear_all();
         total_allocated_ = 0;
@@ -331,10 +333,9 @@ public:
         size_t reserved = total_reserved();
         while (num_blocks_ > 1 && reserved > keep_bytes) {
             num_blocks_--;
-            reserved -= block_sizes_[num_blocks_];
-            aligned_free(blocks_[num_blocks_], block_sizes_[num_blocks_]);
-            blocks_[num_blocks_] = nullptr;
-            block_sizes_[num_blocks_] = 0;
+            reserved -= block_at(num_blocks_).bytes;
+            aligned_free(block_at(num_blocks_).p, block_at(num_blocks_).bytes);
+            block_at(num_blocks_) = Block{};
         }
         assert(num_blocks_ <= 1 || reserved <= keep_bytes);
         reset();
@@ -355,23 +356,23 @@ public:
     /// for page prefault/lock (bolt/thread/bolt_thread_realtime.h).
     void* block_base(uint32_t i) const noexcept {
         assert(i < num_blocks_);
-        return i < num_blocks_ ? blocks_[i] : nullptr;
+        return i < num_blocks_ ? block_at(i).p : nullptr;
     }
     size_t block_size(uint32_t i) const noexcept {
         assert(i < num_blocks_);
-        return i < num_blocks_ ? block_sizes_[i] : 0;
+        return i < num_blocks_ ? block_at(i).bytes : 0;
     }
 
     size_t total_reserved() const noexcept {
         size_t t = 0;
-        for (uint32_t i = 0; i < num_blocks_; ++i) t += block_sizes_[i];
+        for (uint32_t i = 0; i < num_blocks_; ++i) t += block_at(i).bytes;
         return t;
     }
 
     size_t largest_block() const noexcept {
         size_t m = 0;
         for (uint32_t i = 0; i < num_blocks_; ++i) {
-            if (block_sizes_[i] > m) m = block_sizes_[i];
+            if (block_at(i).bytes > m) m = block_at(i).bytes;
         }
         return m;
     }
@@ -475,8 +476,28 @@ private:
         bolt_aligned_free(p);
     }
 
+    struct Block { void* p = nullptr; size_t bytes = 0; };
+
+    Block& block_at(uint32_t i) noexcept {
+        assert(i < kArenaNearBlocks || (i < kArenaMaxBlocks && far_ != nullptr));
+        return i < kArenaNearBlocks ? near_[i] : far_[i - kArenaNearBlocks];
+    }
+    const Block& block_at(uint32_t i) const noexcept {
+        assert(i < kArenaNearBlocks || (i < kArenaMaxBlocks && far_ != nullptr));
+        return i < kArenaNearBlocks ? near_[i] : far_[i - kArenaNearBlocks];
+    }
+
+    // Is there a place to record one more block?
+    bool block_slot_ready() noexcept {
+        assert(num_blocks_ <= kArenaMaxBlocks);
+        if (num_blocks_ < kArenaNearBlocks || (far_ != nullptr && num_blocks_ < kArenaMaxBlocks)) return true;
+        if (num_blocks_ >= kArenaMaxBlocks) return false;
+        far_ = static_cast<Block*>(std::calloc(kArenaMaxBlocks - kArenaNearBlocks, sizeof(Block)));
+        return far_ != nullptr;
+    }
+
     bool grow(size_t min_size) noexcept {
-        if (!growth_enabled_ || num_blocks_ >= kArenaMaxBlocks) return false;
+        if (!growth_enabled_ || !block_slot_ready()) return false;
 
         size_t sz = config_.initial_block_size;
         if (sz == 0) {
@@ -484,7 +505,7 @@ private:
                 ? kArenaLazyFirstBlockBytes : config_.max_block_size;
         }
         if (num_blocks_ > 0) {
-            sz = block_sizes_[num_blocks_ - 1] * 2;
+            sz = block_at(num_blocks_ - 1).bytes * 2;
             if (sz > config_.max_block_size) sz = config_.max_block_size;
         }
         if (sz < min_size) sz = min_size;
@@ -492,8 +513,7 @@ private:
         void* block = aligned_alloc_impl(config_.alignment, sz);
         if (!block) return false;
 
-        blocks_[num_blocks_] = block;
-        block_sizes_[num_blocks_] = sz;
+        block_at(num_blocks_) = Block{block, sz};
         current_idx_ = num_blocks_;
         num_blocks_++;
         cursor_ = reinterpret_cast<uintptr_t>(block);
@@ -539,9 +559,9 @@ private:
             // fits is taken whole.
             for (uint32_t i = current_idx_ + 1; i < num_blocks_; ++i) {
                 if (oversize_test(i)) continue;
-                const uintptr_t base = reinterpret_cast<uintptr_t>(blocks_[i]);
+                const uintptr_t base = reinterpret_cast<uintptr_t>(block_at(i).p);
                 const uintptr_t aligned = (base + alignment - 1) & ~(alignment - 1);
-                const uintptr_t block_end = base + block_sizes_[i];
+                const uintptr_t block_end = base + block_at(i).bytes;
                 if (aligned <= block_end && size <= block_end - aligned) {
                     oversize_set(i);
                     total_allocated_ += size;
@@ -549,12 +569,11 @@ private:
                     return reinterpret_cast<void*>(aligned);
                 }
             }
-            if (!growth_enabled_ || num_blocks_ >= kArenaMaxBlocks) return nullptr;
+            if (!growth_enabled_ || !block_slot_ready()) return nullptr;
             const size_t sz = size + alignment;
             void* block = aligned_alloc_impl(config_.alignment, sz);
             if (block == nullptr) return nullptr;
-            blocks_[num_blocks_] = block;
-            block_sizes_[num_blocks_] = sz;
+            block_at(num_blocks_) = Block{block, sz};
             // The bespoke block sits PAST the cursor while fully in use, so it
             // must be excluded from the forward scan below for the rest of
             // this epoch — otherwise its memory would be handed out twice.
@@ -574,12 +593,12 @@ private:
         // request — bounded early-progression blocks, not the big tail ones.
         for (uint32_t i = current_idx_ + 1; i < num_blocks_; ++i) {
             if (oversize_test(i)) continue;   // in use this epoch
-            const uintptr_t base = reinterpret_cast<uintptr_t>(blocks_[i]);
+            const uintptr_t base = reinterpret_cast<uintptr_t>(block_at(i).p);
             const uintptr_t aligned = (base + alignment - 1) & ~(alignment - 1);
-            const uintptr_t block_end = base + block_sizes_[i];
+            const uintptr_t block_end = base + block_at(i).bytes;
             if (aligned <= block_end && size <= block_end - aligned) {
                 current_idx_ = i;
-                end_ = base + block_sizes_[i];
+                end_ = base + block_at(i).bytes;
                 cursor_ = aligned + size;
                 total_allocated_ += size;
                 if (total_allocated_ > peak_usage_) peak_usage_ = total_allocated_;
@@ -612,8 +631,8 @@ private:
     }
 
     ArenaConfig config_;
-    void*    blocks_[kArenaMaxBlocks];
-    size_t   block_sizes_[kArenaMaxBlocks];
+    Block    near_[kArenaNearBlocks];
+    Block*   far_ = nullptr;   // blocks kArenaNearBlocks..kArenaMaxBlocks-1; kept until the arena dies
     uint32_t num_blocks_;
     uint32_t current_idx_;
     uintptr_t cursor_;
@@ -623,7 +642,7 @@ private:
     QueryCtx* query_ = nullptr;      // last query charged for a block
     uint32_t  query_gen_ = 0;
     uint64_t  query_charged_ = 0;
-    // Bit array over blocks_ (one bit per block index, kArenaOversizeWords
+    // Bit array over the blocks (one bit per block index, kArenaOversizeWords
     // 64-bit words): blocks consumed whole by the oversize lane THIS epoch,
     // so the normal lane's forward scan must not reuse them until the next
     // reset(). G2PQ-36: was a single uint32_t (32 blocks max) -- widened

@@ -10,7 +10,10 @@
 // tls_scratch<Tag, T, N>() returns a value-initialised T[N] owned by the
 // calling thread, or nullptr if that one allocation fails (callers fail their
 // operation). Tag keeps two call sites with the same T and N apart.
-// Same contract as chukonu::util::tls_scratch (G2ICE-165 / G2CHK-143).
+// chukonu::util::tls_scratch is this function (G2ICE-165 / G2CHK-143).
+//
+// A trivial T is zero pages the kernel commits as entries are first touched:
+// a table sized for the largest plan costs a small one nothing.
 
 #include <cassert>
 #include <cstddef>
@@ -19,7 +22,26 @@
 #include <new>
 #include <type_traits>
 
+#include "bolt/io/bolt_vmem.h"
+
 namespace bolt {
+
+// A trivial table of at least this size is mapped from the OS, not calloc'd: calloc may hand out a freed block, which it
+// has to clear, and the thread then holds every page of it for life (G2CHK-1514).
+inline constexpr std::size_t k_tls_scratch_map_bytes = std::size_t{1} << 20;
+
+inline void* tls_scratch_map(std::size_t bytes) noexcept {
+    assert(bytes >= k_tls_scratch_map_bytes);
+    const std::size_t page = io::vm_page_bytes();
+    const std::size_t whole = (bytes + page - 1u) / page * page;
+    assert(whole >= bytes);
+    void* p = io::vm_reserve(whole);
+    if (p != nullptr && !io::vm_commit(p, 0u, whole)) {
+        io::vm_release(p, whole);
+        return nullptr;
+    }
+    return p;
+}
 
 template <class Tag, class T, std::size_t N = 1>
 T* tls_scratch() noexcept {
@@ -28,17 +50,30 @@ T* tls_scratch() noexcept {
                   "tls_scratch: T is freed without running destructors");
     static_assert(alignof(T) <= alignof(std::max_align_t),
                   "tls_scratch: over-aligned T needs aligned_alloc");
+    constexpr bool zero = std::is_trivially_default_constructible_v<T>;
+    constexpr bool mapped = zero && sizeof(T) * N >= k_tls_scratch_map_bytes;
     struct Holder {
         T* p = nullptr;
-        ~Holder() { std::free(p); }
+        ~Holder() {
+            if constexpr (mapped) io::vm_release(p, sizeof(T) * N);
+            else std::free(p);
+        }
     };
     thread_local Holder h;
     if (h.p != nullptr) return h.p;
-    void* mem = std::malloc(sizeof(T) * N);
-    if (mem == nullptr) return nullptr;
-    T* arr = static_cast<T*>(mem);
-    for (std::size_t i = 0; i < N; ++i) ::new (static_cast<void*>(&arr[i])) T();
-    h.p = arr;
+    if constexpr (mapped) {
+        h.p = static_cast<T*>(tls_scratch_map(sizeof(T) * N));
+        if (h.p == nullptr) return nullptr;
+    } else if constexpr (zero) {
+        h.p = static_cast<T*>(std::calloc(N, sizeof(T)));
+        if (h.p == nullptr) return nullptr;
+    } else {
+        void* mem = std::malloc(sizeof(T) * N);
+        if (mem == nullptr) return nullptr;
+        T* arr = static_cast<T*>(mem);
+        for (std::size_t i = 0; i < N; ++i) ::new (static_cast<void*>(&arr[i])) T();
+        h.p = arr;
+    }
     assert(h.p != nullptr);
     assert(reinterpret_cast<std::uintptr_t>(h.p) % alignof(T) == 0u);
     return h.p;

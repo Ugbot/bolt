@@ -180,6 +180,24 @@ BOLT_FORCE_INLINE void corr_moments_update(CorrMoments* BOLT_RESTRICT m,
     m->syy += y * y;
 }
 
+// fold(&cells[gid[i]], i) for i in [0, n), in row order. Rows land on groups at random, so each cell is asked for a few
+// rows ahead: past the caches a grouped fold is otherwise one miss a row.
+template <typename Cell, typename Fold>
+BOLT_FORCE_INLINE void grouped_fold(Cell* BOLT_RESTRICT cells, const int32_t* BOLT_RESTRICT gid, int64_t n,
+                                    Fold&& fold) noexcept {
+    assert(n >= 0);
+    assert(n == 0 || (cells != nullptr && gid != nullptr));
+    constexpr int64_t k_ahead = 16;
+    int64_t i = 0;
+    for (; i + k_ahead < n; ++i) {
+        const Cell* next = cells + gid[i + k_ahead];
+        BOLT_PREFETCH_WRITE(next);
+        if constexpr (sizeof(Cell) > 16) BOLT_PREFETCH_WRITE(reinterpret_cast<const char*>(next) + sizeof(Cell) - 1);
+        fold(cells + gid[i], i);
+    }
+    for (; i < n; ++i) fold(cells + gid[i], i);
+}
+
 // COVAR_POP = (Sxy - Sx*Sy/n) / n. Returns 0.0 for n<1.
 inline double covar_pop_finalize(const CorrMoments* BOLT_RESTRICT m) noexcept {
     assert(m != nullptr);

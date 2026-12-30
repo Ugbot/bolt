@@ -40,6 +40,9 @@ struct CoroTcpListenerConfig {
     std::string host = "0.0.0.0";     // Bind address
     uint16_t port = 8080;             // Bind port
     int backlog = 1024;               // Listen backlog
+    // >= 0: accept on this socket, already bound and listening (a Unix socket, an ephemeral port), instead of binding
+    // host:port. The listener owns it from start_background() on, also when that fails.
+    int listen_fd = -1;
     size_t num_io_threads = 1;        // Number of I/O dispatch threads (1-2 recommended)
     size_t num_workers = 0;           // Worker threads (0 = auto)
 

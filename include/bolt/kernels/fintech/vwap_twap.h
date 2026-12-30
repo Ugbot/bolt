@@ -1,11 +1,14 @@
 // bolt/kernels/fintech/vwap_twap.h — Phase 5.R.5 Tier 2 kernels.
 //
-// Two rolling-window kernels in one header:
+// Rolling-window kernels, and the running VWAP:
 //
 //   VWAPState<kCap> / execute_vwap_rolling   — volume-weighted avg price.
 //       Σ(price·vol) / Σ(vol) over last `window` samples. NaN warm-up.
 //       NaN if Σ(vol) == 0 inside the window (guards against all-zero
 //       volume windows without propagating inf/NaN via div-by-zero).
+//
+//   VWAPRunning / execute_vwap_running       — the same over every sample so
+//       far (no window, no warm-up), O(1) state for a series of any length.
 //
 //   TWAPState<kCap> / execute_twap_rolling   — time-weighted avg price.
 //       Simple mean of price over last `window`. Wrapper around the same
@@ -98,6 +101,34 @@ inline void execute_vwap_rolling(VWAPState<kCap>* state,
         const double div    = sum_pv / safe_v;
         out[i] = (sum_v != 0.0) ? div : nan;
     }
+}
+
+// ------------------------------------------------------------------
+// VWAP (running): the sums over every sample so far, carried between calls.
+// ------------------------------------------------------------------
+struct VWAPRunning {
+    ::bolt::kernels::accum_t<double> sum_pv;
+    ::bolt::kernels::accum_t<double> sum_v;
+
+    inline void init() noexcept { sum_pv = 0; sum_v = 0; }
+};
+
+// out[i] = Σ(p·v)/Σ(v) over the rows up to i, NaN while Σ(v) == 0.
+inline void execute_vwap_running(VWAPRunning* state, const double* BOLT_RESTRICT price,
+                                 const double* BOLT_RESTRICT volume, int64_t n,
+                                 double* BOLT_RESTRICT out) noexcept {
+    assert(state != nullptr && n >= 0);
+    assert((price != nullptr && volume != nullptr && out != nullptr) || n == 0);
+    auto pv = state->sum_pv;
+    auto v  = state->sum_v;
+    for (int64_t i = 0; i < n; ++i) {
+        pv += price[i] * volume[i];
+        v  += volume[i];
+        const double sum_v = static_cast<double>(v);
+        out[i] = sum_v != 0.0 ? static_cast<double>(pv) / sum_v : std::numeric_limits<double>::quiet_NaN();
+    }
+    state->sum_pv = pv;
+    state->sum_v  = v;
 }
 
 // ------------------------------------------------------------------

@@ -198,6 +198,14 @@ struct BoltColumn;
 /// Forward declaration — full definition further below (post-BoltColumn).
 struct BitmapIndex;
 
+/// Which rows of `data` (and `validity`) a column's producer has set. An operator that computes a column window by
+/// window, in place, hands the column out before the later windows exist; a reader must not touch the other rows.
+enum class RowsSet : uint8_t {
+    Every    = 0,   // the whole column; what a zeroed BoltColumn says
+    OfMorsel = 1,   // only the rows selected by the morsels emitted so far
+    OfSpan   = 2,   // every row between a morsel's lowest and highest selected one
+};
+
 /// A single column. Fixed-size struct. Arena-owned data. No heap.
 ///
 /// Supports zero-copy export to Arrow via fill_arrow_array().
@@ -228,7 +236,7 @@ struct BoltColumn {
     // zeroed, so this is metadata for a caller that wants to strip padding,
     // not something decode correctness depends on (G2PQ-16).
     uint8_t      fixed_width;
-    uint8_t      _scale_pad1;     // keep stats alignment explicit
+    RowsSet      rows_set;        // see RowsSet; copies of the struct keep it
 
     // --- Inline stats (always present) ---
     ColumnStats stats;

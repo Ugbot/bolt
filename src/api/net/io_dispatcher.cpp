@@ -5,6 +5,7 @@
 
 #include "bolt/api/net/io_dispatcher.h"
 #include "bolt/api/net/event_loop_limits.h"
+#include "bolt/api/core/logger.h"
 #include "io_cork.h"
 #include "bolt/bolt_channel.h"
 #include "bolt/bolt_port.h"        // bolt_pin_current_thread
@@ -14,7 +15,6 @@
 #include <cerrno>
 #include <cstdint>
 #include <mutex>
-#include <iostream>
 #include <thread>
 #include <utility>
 
@@ -377,10 +377,8 @@ void IODispatcher::start() {
                                   &IODispatcher::io_thread_loop, this, i);
     }
 
-    std::cout << "IODispatcher started with " << config_.num_io_threads
-              << " I/O thread(s) and "
-              << (worker_pool_ ? worker_pool_->num_workers() : 0)
-              << " worker threads" << std::endl;
+    LOG_INFO("IO", "dispatcher started: %zu I/O thread(s), %zu worker threads", config_.num_io_threads,
+             static_cast<size_t>(worker_pool_ ? worker_pool_->num_workers() : 0));
 }
 
 void IODispatcher::stop() {
@@ -416,7 +414,7 @@ void IODispatcher::stop() {
         worker_pool_->stop();
     }
 
-    std::cout << "IODispatcher stopped" << std::endl;
+    LOG_INFO("IO", "dispatcher stopped");
 }
 
 void IODispatcher::io_thread_loop(size_t thread_id) {
@@ -427,12 +425,11 @@ void IODispatcher::io_thread_loop(size_t thread_id) {
         // bolt_pin_current_thread is at GLOBAL scope (bolt_port.h declares it
         // outside namespace bolt — see line 321 of bolt_port.h).
         const bool pinned = ::bolt_pin_current_thread(planned_cpus_[thread_id]);
-        std::cout << "IODispatcher I/O thread " << thread_id
-                  << (pinned ? " pinned to CPU " : " pin FAILED for CPU ")
-                  << planned_cpus_[thread_id] << std::endl;
+        (void)pinned;
+        LOG_INFO("IO", "I/O thread %zu %s CPU %u", thread_id, pinned ? "pinned to" : "could not be pinned to",
+                 static_cast<unsigned>(planned_cpus_[thread_id]));
     } else {
-        std::cout << "IODispatcher I/O thread " << thread_id
-                  << " started (no CPU pin)" << std::endl;
+        LOG_INFO("IO", "I/O thread %zu started (no CPU pin)", thread_id);
     }
 
     // Pick THIS thread's engine. Per-core backends have one engine per IO thread
@@ -473,7 +470,7 @@ void IODispatcher::io_thread_loop(size_t thread_id) {
     t_current_owner = nullptr;
     t_current_index = SIZE_MAX;
 
-    std::cout << "IODispatcher I/O thread " << thread_id << " stopped" << std::endl;
+    LOG_INFO("IO", "I/O thread %zu stopped", thread_id);
 }
 
 ssize_t* IODispatcher::inline_slot(ssize_t* result) noexcept {

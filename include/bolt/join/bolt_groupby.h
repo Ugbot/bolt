@@ -1372,6 +1372,9 @@ struct GroupbyTypedState {
     GbCell16*       accums;             // [n_aggs * cap]
     int64_t*        counts;             // [n_aggs * cap] - AVG denominators
     int32_t*        gid_scratch;        // K-AGG-C: [kGbIngestWindow] pass-1 gids
+    // Set by a caller that folds more per group than the kernel has cells for: the next _ingest writes the group of its
+    // i-th row to row_gids[i]. A gid is stable for the life of the state. nullptr = not wanted.
+    int32_t*        row_gids;
     // K-AGG-C: bank-split accumulator scratch for low-cardinality windows
     // (entry_count <= kGbBankGroups). Rows cycle 4 banks so consecutive
     // same-group rows never serialize on the same accumulator; banks merge
@@ -1905,6 +1908,7 @@ inline void gb_ingest_fallback(
                 state->counts[off] = 0;
             }
         }
+        if (state->row_gids != nullptr) state->row_gids[start + i] = static_cast<int32_t>(slot);
         for (uint32_t j = 0; j < n_aggs; ++j) {
             const AggKind kj = state->specs[j].kind;
             if (kj == AggKind::ByOrd) continue;   // written by its MaxBy / MinBy

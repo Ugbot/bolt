@@ -1110,7 +1110,7 @@ inline bool gb_try_twopass(GroupbyTypedState* st, const BoltColumn* keys,
     if (st->gid_scratch == nullptr) return false;
     const GbShape shape = gb_classify(st, keys, sel, start, count);
     if (shape == GbShape::Fallback) return false;
-    int32_t* gid = st->gid_scratch;
+    int32_t* gid = st->row_gids != nullptr ? st->row_gids + start : st->gid_scratch;
     const bool mru = (st->entry_count <= kGbMruWindowMax);
     bool ok;
     // W-P dense fast path: a single int-like key with a certified gid

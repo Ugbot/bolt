@@ -110,7 +110,7 @@ struct FormatArg {
     FormatKind  kind;
     int64_t     i;
     double      d;
-    const char* s;
+    const char* s;      // Str: the text. Float: how %s prints the value, or null for the shortest C form
     uint32_t    len;
 };
 
@@ -307,7 +307,9 @@ inline int64_t emit_text(FormatOut* o, const FormatSpec& s, const FormatArg& a) 
         case FormatKind::Bool:  body = a.i ? "true" : "false"; bl = a.i ? 4u : 5u; break;
         case FormatKind::Int:   bl = static_cast<uint32_t>(std::snprintf(tmp, sizeof(tmp), "%lld",
                                                                          static_cast<long long>(a.i))); break;
-        case FormatKind::Float: bl = static_cast<uint32_t>(std::snprintf(tmp, sizeof(tmp), "%.17g", a.d)); break;
+        case FormatKind::Float:
+            if (a.s != nullptr) { body = a.s; bl = a.len; break; }
+            bl = static_cast<uint32_t>(std::snprintf(tmp, sizeof(tmp), "%.17g", a.d)); break;
     }
     if (s.conv == 'b' || s.conv == 'B') {
         const bool t = a.kind == FormatKind::Null ? false : a.kind == FormatKind::Bool ? a.i != 0 : true;
