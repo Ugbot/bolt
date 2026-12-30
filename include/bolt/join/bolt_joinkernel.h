@@ -322,6 +322,7 @@ inline bool jk_build_core(const BoltColumn* key_cols, uint8_t n_keys,
     assert(key_cols != nullptr);
     // Caller-supplied: the per-key meta arrays hold kHJMaxKeys entries.
     if (n_keys < 1 || n_keys > kHJMaxKeys) return false;
+    for (uint8_t k = 0; k < n_keys; ++k) if (!gb_detail::gb_layout_ok(key_cols[k])) return false;
     const uint64_t n = build_rows;
     // Past kJkMaxBuildRows the int32 chain/scatter carriers alias the -1
     // sentinel and the probe loses matches SILENTLY. Refuse, never truncate.
@@ -470,6 +471,7 @@ inline bool jk_build_scatter_and_alloc(const BoltColumn* key_cols,
     assert(arena != nullptr && out != nullptr && scat != nullptr);
     assert(key_cols != nullptr);
     if (n_keys < 1 || n_keys > kHJMaxKeys) return false;   // see jk_build_core
+    for (uint8_t k = 0; k < n_keys; ++k) if (!gb_detail::gb_layout_ok(key_cols[k])) return false;
     const uint64_t n = build_rows;
     if (n > kJkMaxBuildRows) return false;     // see kJkMaxBuildRows
     const size_t   n_alloc = (n == 0 ? 1 : static_cast<size_t>(n));
@@ -586,6 +588,7 @@ inline bool jk_build_phase1_prepare(const BoltColumn* key_cols, uint8_t n_keys,
     assert(arena != nullptr && out != nullptr && scat != nullptr);
     assert(c != nullptr && key_cols != nullptr);
     if (n_keys < 1 || n_keys > kHJMaxKeys) return false;   // see jk_build_core
+    for (uint8_t k = 0; k < n_keys; ++k) if (!gb_detail::gb_layout_ok(key_cols[k])) return false;
     const uint64_t n = build_rows;
     if (n < kJkP1MinChunkRows * 2u) return false;      // not worth chunking
     if (n > kJkMaxBuildRows) return false;             // see kJkMaxBuildRows

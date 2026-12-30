@@ -1388,6 +1388,52 @@ TEST(BoltGroupbyTypedG2chk736, DecimalAvgEmptyGrouped) {
     }
 }
 
+// G2CHK-1554: a List, Struct or Map key is a view over its encoded bytes: it groups and counts distinct by them, comes
+// back as a view column, has no MIN / MAX, and an offsets-and-children column is refused.
+TEST(BoltGroupbyTyped, NestedKeysGroupByEncodedBytes) {
+    for (const BoltType t : {BoltType::List, BoltType::Struct, BoltType::Map}) {
+        Arena a;
+        StringView keys[6] = {sv_inline("one", 3), sv_inline("two", 3), sv_inline("one", 3),
+                              sv_inline("three", 5), sv_inline("two", 3), sv_inline("one", 3)};
+        int64_t one[6] = {1, 1, 1, 1, 1, 1};
+        BoltColumn key = BoltColumn::make_flat(keys, nullptr, 6, BoltType::Binary);
+        key.type = t;
+        const BoltColumn group = BoltColumn::make_flat(one, nullptr, 6, BoltType::Int64);
+        const AggSpec count = make_spec(AggKind::CountStar, 0);
+        BoltColumn ok[1], oa[1];
+        uint32_t ng = 0;
+        ASSERT_TRUE(groupby_agg_multi_key_typed(&key, 1, nullptr, 0, &count, 1, 6, ok, oa, &ng, &a, 0));
+        ASSERT_EQ(ng, 3u);
+        EXPECT_EQ(ok[0].type, t);
+        EXPECT_EQ(ok[0].type_size_bytes, sizeof(StringView));
+        int64_t seen = 0;
+        for (uint32_t i = 0; i < ng; ++i) {
+            const StringView v = static_cast<const StringView*>(ok[0].data)[i];
+            const std::string g(v.prefix, v.prefix + v.length);
+            const int64_t n = static_cast<const int64_t*>(oa[0].data)[i];
+            EXPECT_EQ(n, g == "one" ? 3 : g == "two" ? 2 : 1) << g;
+            seen += n;
+        }
+        EXPECT_EQ(seen, 6);
+
+        const AggSpec distinct = make_spec(AggKind::Count, 0, /*distinct=*/1);
+        ASSERT_TRUE(groupby_agg_multi_key_typed(&group, 1, &key, 1, &distinct, 1, 6, ok, oa, &ng, &a, 0));
+        ASSERT_EQ(ng, 1u);
+        EXPECT_EQ(static_cast<const int64_t*>(oa[0].data)[0], 3);
+
+        for (const AggKind k : {AggKind::Min, AggKind::Max}) {
+            const AggSpec order = make_spec(k, 0);
+            EXPECT_FALSE(groupby_agg_multi_key_typed(&group, 1, &key, 1, &order, 1, 6, ok, oa, &ng, &a, 0));
+            GroupbyTypedState st{};
+            EXPECT_FALSE(groupby_agg_multi_key_typed_begin(&st, &a, &group, 1, &key, 1, &order, 1, 8));
+        }
+        key.format = ColumnFormat::Nested;
+        EXPECT_FALSE(groupby_agg_multi_key_typed(&key, 1, nullptr, 0, &count, 1, 6, ok, oa, &ng, &a, 0));
+        GroupbyTypedState st{};
+        EXPECT_FALSE(groupby_agg_multi_key_typed_begin(&st, &a, &key, 1, nullptr, 0, &count, 1, 8));
+    }
+}
+
 // G2CHK-944: Binary group keys and MIN/MAX over Binary are bytewise, like Utf8.
 TEST(BoltGroupbyTyped, BinaryKeysAndMinMaxAreBytewise) {
     Arena a;
