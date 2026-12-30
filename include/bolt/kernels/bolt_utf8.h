@@ -399,6 +399,12 @@ inline int32_t bytes_find_simd(
 // common case keeps the vector win. Searching the suffix from `k+1` is exact:
 // position `k` is tested here and every position before it was proven to have
 // the wrong first byte by memchr.
+//
+// A SHORT value (up to kFindShortSpan start positions) goes straight to the vector loop: a common first byte ends the
+// memchr at once and only its call is left. TPC-H o_comment '%special%' 22 -> 14 ns, p_name '%green%' 10.6 -> 4.7; a
+// rare first byte loses about 1 ns, and longer values keep the memchr (G2PERF-102).
+constexpr uint32_t kFindShortSpan = 64;
+
 BOLT_FORCE_INLINE int32_t bytes_find(
         const char* BOLT_RESTRICT hay, uint32_t hlen,
         const char* BOLT_RESTRICT ndl, uint32_t nlen) noexcept {
@@ -413,6 +419,7 @@ BOLT_FORCE_INLINE int32_t bytes_find(
                    : static_cast<int32_t>(static_cast<const char*>(h1) - hay);
     }
 #if BOLT_SIMD_NEON || BOLT_SIMD_AVX2 || BOLT_SIMD_SSE42
+    if (span >= 16u && span <= kFindShortSpan) return bytes_find_simd(hay, hlen, ndl, nlen);
     const void* hit = memchr(hay, static_cast<unsigned char>(ndl[0]),
                              static_cast<size_t>(span));
     if (hit == nullptr) return -1;
@@ -875,9 +882,9 @@ BOLT_FORCE_INLINE bool utf8_like_compile_escaped(
     if (simple) {
         LikeKind k = LikeKind::General;
         if (npct == 0) k = LikeKind::Exact;
-        else if (npct == 1 && lead_pct && has_lit) k = LikeKind::Suffix;
+        else if (npct == 1 && lead_pct && has_lit && !utf8_is_cont(t[lit_start + 2])) k = LikeKind::Suffix;
         else if (npct == 1 && trail_pct) k = LikeKind::Prefix;
-        else if (npct == 2 && lead_pct && trail_pct) k = LikeKind::Contains;
+        else if (npct == 2 && lead_pct && trail_pct && !(has_lit && utf8_is_cont(t[lit_start + 2]))) k = LikeKind::Contains;
         if (k != LikeKind::General) {
             out->kind = k;
             out->literal_len = lit_len;
@@ -925,8 +932,10 @@ BOLT_FORCE_INLINE bool utf8_like_compile(
         memcpy(out->literal, p, n);
         return true;
     }
+    // Suffix and Contains compare bytes, which is the characters' answer unless the literal starts inside one.
+    const bool inside = n > 1 && p[0] == '%' && utf8_is_cont(static_cast<uint8_t>(p[1]));
     if (und == 0 && pct == 1) {
-        if (p[0] == '%') {
+        if (p[0] == '%' && !inside) {
             const uint32_t L = n - 1;
             if (L > sizeof(out->literal)) return false;
             out->kind = LikeKind::Suffix;
@@ -943,7 +952,7 @@ BOLT_FORCE_INLINE bool utf8_like_compile(
             return true;
         }
     }
-    if (und == 0 && pct == 2 && p[0] == '%' && p[n - 1] == '%') {
+    if (und == 0 && pct == 2 && p[0] == '%' && p[n - 1] == '%' && !inside) {
         const uint32_t L = n - 2;
         if (L > sizeof(out->literal)) return false;
         out->kind = LikeKind::Contains;
@@ -981,10 +990,40 @@ BOLT_FORCE_INLINE bool utf8_like_compile(
     return true;
 }
 
+// Where a '%' ends: at the next place the literal after it occurs. No = nowhere, Yes = the whole pattern matches.
+enum class LikeSeek : uint8_t { No = 0, Yes = 1, On = 2 };
+
+// `star` is the token after the '%', `*from` the first byte it may end at. On: *ti and *hi are past the literal found.
+// A literal that starts with a continuation byte can sit inside a character, so that one is left to the caller's steps.
+BOLT_FORCE_INLINE LikeSeek like_seek(
+        const uint8_t* BOLT_RESTRICT tok, uint16_t toklen, uint16_t star,
+        const char* BOLT_RESTRICT hay, uint32_t hlen,
+        uint32_t* from, uint16_t* ti, uint32_t* hi) noexcept {
+    assert(star <= toklen);
+    assert(*from <= hlen);
+    *ti = star;
+    *hi = *from;
+    if (star == toklen) return LikeSeek::Yes;
+    if (tok[star] != kLikeTokLit || utf8_is_cont(tok[star + 2])) return LikeSeek::On;
+    const char*    lit  = reinterpret_cast<const char*>(tok + star + 2);
+    const uint32_t len  = tok[star + 1];
+    const uint32_t left = hlen - *from;
+    if (left < len) return LikeSeek::No;
+    if (star + 2u + len == toklen) {   // the last token: only the end of the value will do
+        return memcmp(hay + (hlen - len), lit, len) == 0 ? LikeSeek::Yes : LikeSeek::No;
+    }
+    const int32_t at = bytes_find(hay + *from, left, lit, len);
+    if (at < 0) return LikeSeek::No;
+    *from += static_cast<uint32_t>(at);
+    *ti = static_cast<uint16_t>(star + 2u + len);
+    *hi = *from + len;
+    return LikeSeek::On;
+}
+
 // General-case LIKE matcher.  Bounded by dfa_len + hlen.  Iterative
 // backtracking — no recursion.  Returns true iff the entire haystack
-// matches the tokenized pattern.
-BOLT_FORCE_INLINE bool like_match_general(
+// matches the tokenized pattern.  Not force-inlined: see bytes_find_simd.
+inline bool like_match_general(
         const uint8_t* BOLT_RESTRICT tok, uint16_t toklen,
         const char* BOLT_RESTRICT hay, uint32_t hlen) noexcept {
     assert(tok != nullptr || toklen == 0);
@@ -1013,19 +1052,17 @@ BOLT_FORCE_INLINE bool like_match_general(
             } else { // kLikeTokPct
                 star_ti = static_cast<uint16_t>(ti + 1u);
                 star_hi = hi;
-                ti += 1u;
+                const LikeSeek r = like_seek(tok, toklen, star_ti, hay, hlen, &star_hi, &ti, &hi);
+                if (r != LikeSeek::On) return r == LikeSeek::Yes;
                 continue;
             }
         } else if (hi == hlen) {
             return true;
         }
-        if (star_ti != 0xFFFFu && star_hi < hlen) {
-            ti = star_ti;
-            star_hi += utf8_unit_len(hay, hlen, star_hi);
-            hi = star_hi;
-            continue;
-        }
-        return false;
+        if (star_ti == 0xFFFFu || star_hi >= hlen) return false;
+        star_hi += utf8_unit_len(hay, hlen, star_hi);
+        const LikeSeek r = like_seek(tok, toklen, star_ti, hay, hlen, &star_hi, &ti, &hi);
+        if (r != LikeSeek::On) return r == LikeSeek::Yes;
     }
     return false;
 }
