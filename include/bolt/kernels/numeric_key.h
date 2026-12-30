@@ -127,8 +127,8 @@ BOLT_FORCE_INLINE bool slot8_type_ok(BoltType t) noexcept {
         case BoltType::UInt32: case BoltType::UInt64:
         case BoltType::Float32: case BoltType::Float64:
         case BoltType::Date32: case BoltType::Date64:
-        case BoltType::Timestamp: case BoltType::Duration:
-        case BoltType::Decimal64:
+        case BoltType::Timestamp: case BoltType::TimestampNtz:
+        case BoltType::Duration:  case BoltType::Decimal64:
             return true;
         default:
             return false;

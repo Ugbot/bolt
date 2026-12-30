@@ -56,7 +56,7 @@ enum class KeyCellKind : uint8_t { kNone = 0, kSigned, kUnsigned, kBool, kFloat,
 BOLT_FORCE_INLINE KeyCellKind key_cell_kind(BoltType t) noexcept {
     switch (t) {
         case BoltType::Int8: case BoltType::Int16: case BoltType::Int32: case BoltType::Int64:
-        case BoltType::Date32: case BoltType::Date64: case BoltType::Timestamp:
+        case BoltType::Date32: case BoltType::Date64: case BoltType::Timestamp: case BoltType::TimestampNtz:
         case BoltType::Duration: case BoltType::Decimal64: case BoltType::Decimal128:
         case BoltType::Decimal256:
             return KeyCellKind::kSigned;

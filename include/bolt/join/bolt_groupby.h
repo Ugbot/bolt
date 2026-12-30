@@ -881,6 +881,7 @@ BOLT_FORCE_INLINE bool gb_key_type_can_tag_null(BoltType t) noexcept {
         case BoltType::Int16:     case BoltType::Int8:
         case BoltType::Date32:    case BoltType::Date64:
         case BoltType::Timestamp: case BoltType::Duration:
+        case BoltType::TimestampNtz:
         case BoltType::Float64:   case BoltType::Float32:
         case BoltType::Decimal64: case BoltType::Decimal128:
         case BoltType::Utf8:      case BoltType::Binary:

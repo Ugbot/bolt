@@ -11,6 +11,7 @@
 //   - K-AGG-A.2 item 3: Utf8 byte-lex MIN / MAX
 
 #include "bolt/join/bolt_groupby.h"
+#include "bolt/kernels/numeric_key.h"
 
 #include <gtest/gtest.h>
 
@@ -1033,6 +1034,31 @@ TEST(BoltGroupbyTyped, NullDecimalGroupKeyIsItsOwnGroup) {
 // while still printing green. G2CHK-311 answers Decimal64 too, so the sweep
 // uses FixedSizeBinary, a type the kernel still refuses (G2CHK-944 answers
 // Binary); only the type tag moves.
+// Every type an eight-byte key slot holds groups NULL apart from its own zero: a type added to the enum and not to the
+// key lists (TIMESTAMP_NTZ was) fails here.
+TEST(BoltGroupbyTyped, NullKeyIsItsOwnGroupForEveryNarrowType) {
+    int seen = 0;
+    for (int t = 0; t < static_cast<int>(BoltType::NUM_TYPES); ++t) {
+        const auto type = static_cast<BoltType>(t);
+        if (!kernels::numeric_key::slot8_type_ok(type)) continue;
+        ++seen;
+        ASSERT_TRUE(gb_detail::gb_key_type_can_tag_null(type)) << "type " << t;
+        Arena arena;
+        alignas(8) uint8_t data[8 * 8] = {};
+        uint8_t validity = 0xaf;                                    // rows 4 and 6 are NULL, over a zero
+        BoltColumn key = BoltColumn::make_flat(data, &validity, 8, type);
+        AggSpec spec{};
+        spec.kind = AggKind::CountStar;
+        BoltColumn out[1]{}, counts[1]{};
+        uint32_t n = 0;
+        ASSERT_TRUE(groupby_agg_multi_key_typed(&key, 1, nullptr, 0, &spec, 1, 8, out, counts, &n, &arena, 8)) << "type " << t;
+        ASSERT_EQ(n, 2u) << "type " << t;
+        for (uint32_t i = 0; i < n; ++i)
+            EXPECT_EQ(static_cast<const int64_t*>(counts[0].data)[i], out[0].is_null(i) ? 2 : 6) << "type " << t;
+    }
+    EXPECT_GE(seen, 17);
+}
+
 TEST(BoltGroupbyTyped, WindowHasNullKeyCoversEveryBitPosition) {
     constexpr int64_t kN = 40;                 // 5 bytes of bitmap
     int64_t ks[kN];
