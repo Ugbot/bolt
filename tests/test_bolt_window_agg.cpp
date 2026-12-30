@@ -117,6 +117,26 @@ TEST(WindowAgg, CenteredFrame) {
 
 // A caller that may be stopped folds a few rows at a time: same bits, same
 // speed. The timing half is asserted only on a box certified quiet.
+// As SQL orders it: NaN is above every number.
+TEST(WindowAgg, NanIsTheGreatestValue) {
+    const double nan = std::nan("");
+    const double v[] = {nan, 3.0, nan, 1.0};
+    double out[4];
+    const Frame prefix{0, 0, true, false, {}};
+    const Frame whole{0, 0, true, true, {}};
+    const Frame last2{1, 0, false, false, {}};
+    window_agg_f64(WinAgg::Min, v, 4, prefix, out);
+    EXPECT_TRUE(std::isnan(out[0])); EXPECT_EQ(out[1], 3.0); EXPECT_EQ(out[2], 3.0); EXPECT_EQ(out[3], 1.0);
+    window_agg_f64(WinAgg::Max, v + 1, 3, prefix, out);
+    EXPECT_EQ(out[0], 3.0); EXPECT_TRUE(std::isnan(out[1])); EXPECT_TRUE(std::isnan(out[2]));
+    window_agg_f64(WinAgg::Min, v, 4, whole, out);
+    EXPECT_EQ(out[0], 1.0);
+    window_agg_f64(WinAgg::Max, v, 4, whole, out);
+    EXPECT_TRUE(std::isnan(out[3]));
+    window_agg_f64(WinAgg::Min, v, 4, last2, out);
+    EXPECT_TRUE(std::isnan(out[0])); EXPECT_EQ(out[2], 3.0); EXPECT_EQ(out[3], 1.0);
+}
+
 TEST(WindowAgg, RowRangesMatchTheWholeCallInBitsAndSpeed) {
     constexpr std::int64_t n = 20000;
     std::vector<double> v(n), whole(n), parts(n);

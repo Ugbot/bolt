@@ -5,6 +5,7 @@
 
 #include "bolt/kernels/bolt_frame_agg.h"
 #include "bolt/kernels/bolt_frame_bounds.h"
+#include "bolt/kernels/bolt_frame_fold.h"
 #include "bolt/kernels/bolt_run_bounds.h"
 
 #include <algorithm>
@@ -373,6 +374,145 @@ TEST(FrameAgg, GatherFixed) {
     std::int64_t o2[3] = {0, 0, 0};
     frame::gather_i64(ts, idx + 1, present + 1, 2, o2);
     EXPECT_EQ(o2[0], 0); EXPECT_EQ(o2[1], 7);
+}
+
+// ---- OVER (...) frames ------------------------------------------------------------------------------------
+
+struct OverFrame { std::vector<std::uint32_t> lo, hi; };
+
+// Row j is in the frame of row i, from the SQL definition.
+bool in_frame(const frame::RowFrame& f, const std::vector<std::int64_t>& peer, std::int64_t i, std::int64_t j) {
+    std::int64_t at = j, cur = i;
+    if (f.peers != 0) {
+        const auto group = [&](std::int64_t r) {
+            std::int64_t g = 0;
+            for (std::int64_t k = 1; k <= r; ++k) g += peer[U(k)] != peer[U(k - 1)] ? 1 : 0;
+            return g;
+        };
+        at = group(j); cur = group(i);
+    }
+    const bool after = f.start_unbounded != 0 || static_cast<__int128>(at) - cur >= f.start;
+    const bool before = f.end_unbounded != 0 || static_cast<__int128>(at) - cur <= f.end;
+    return after && before;
+}
+
+frame::RowFrame random_frame(std::mt19937_64& g) {
+    frame::RowFrame f{};
+    f.start_unbounded = g() % 4 == 0;
+    f.end_unbounded = g() % 4 == 0;
+    f.peers = g() % 2;
+    const auto off = [&g]() -> std::int64_t {
+        const auto k = g() % 20;
+        return k == 0 ? INT64_MAX : k == 1 ? INT64_MIN : static_cast<std::int64_t>(g() % 9) - 4;
+    };
+    f.start = off();
+    f.end = off();
+    return f;
+}
+
+TEST(FrameBounds, OverFramesAgainstNaive) {
+    std::mt19937_64 g(1562);
+    for (int round = 0; round < 3000; ++round) {
+        const std::uint32_t n = static_cast<std::uint32_t>(g() % 24);
+        std::vector<std::int64_t> peer(n);
+        std::int64_t id = 5;
+        for (auto& p : peer) { id += g() % 3 == 0 ? 1 : 0; p = id; }
+        const frame::RowFrame f = random_frame(g);
+        std::vector<std::uint32_t> lo(n + 1u), hi(n + 1u);
+        frame::frame_bounds_between(f, peer.data(), n, lo.data(), hi.data());
+        for (std::uint32_t i = 0; i < n; ++i) {
+            ASSERT_LE(lo[i], hi[i]);
+            ASSERT_LE(hi[i], n);
+            if (i > 0) { ASSERT_LE(lo[i - 1], lo[i]); ASSERT_LE(hi[i - 1], hi[i]); }
+            for (std::uint32_t j = 0; j < n; ++j) {
+                ASSERT_EQ(j >= lo[i] && j < hi[i], in_frame(f, peer, i, j))
+                    << "round " << round << " row " << i << " other " << j;
+            }
+        }
+    }
+}
+
+TEST(FrameFold, FoldsPicksAndDistinctAgainstNaive) {
+    using K = window_agg::WinAgg;
+    std::mt19937_64 g(15620);
+    for (int round = 0; round < 2000; ++round) {
+        const std::uint32_t n = 1 + static_cast<std::uint32_t>(g() % 40);
+        frame::RowFrame f = random_frame(g);
+        std::vector<std::int64_t> peer(n);
+        for (std::uint32_t i = 0; i < n; ++i) peer[i] = i / 3;
+        std::vector<std::uint32_t> lo(n), hi(n), id(n), seen(8), pc(n + 1u), rows(n), pick(n);
+        std::vector<double> v(n), out(n);
+        std::vector<std::uint8_t> valid(n), present(n);
+        std::vector<std::int64_t> distinct(n);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            v[i] = static_cast<double>(static_cast<std::int64_t>(g() % 41) - 20) / 4.0;
+            valid[i] = g() % 4 != 0;
+            id[i] = static_cast<std::uint32_t>(g() % 8);
+        }
+        const std::uint8_t* vp = round % 3 == 0 ? nullptr : valid.data();
+        frame::frame_bounds_between(f, peer.data(), n, lo.data(), hi.data());
+        const auto live = [&](std::uint32_t i) {
+            std::vector<std::uint32_t> r;
+            for (std::uint32_t j = lo[i]; j < hi[i]; ++j) if (vp == nullptr || vp[j] != 0) r.push_back(j);
+            return r;
+        };
+        const bool from_end = f.end_unbounded != 0 && f.start_unbounded == 0;
+        for (K k : {K::Sum, K::Mean, K::VarSamp, K::VarPop, K::StdSamp, K::StdPop}) {
+            // Any split into calls answers the same bits, with the state carried or not.
+            const std::uint32_t cut = static_cast<std::uint32_t>(g() % (n + 1u));
+            std::vector<double> split(n);
+            frame::FrameFold whole, a;
+            frame::frame_fold_f64(k, v.data(), vp, lo.data(), hi.data(), 0, n, from_end, &whole, out.data());
+            frame::frame_fold_f64(k, v.data(), vp, lo.data(), hi.data(), from_end ? cut : 0, from_end ? n : cut, from_end, &a, split.data());
+            if (g() % 2 == 0) a = frame::FrameFold{};
+            frame::frame_fold_f64(k, v.data(), vp, lo.data(), hi.data(), from_end ? 0 : cut, from_end ? cut : n, from_end, &a, split.data());
+            ASSERT_EQ(std::memcmp(out.data(), split.data(), n * sizeof(double)), 0) << "round " << round;
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const auto r = live(i);
+                const double c = static_cast<double>(r.size());
+                double sum = 0, ss = 0;
+                for (auto j : r) sum += v[j];
+                for (auto j : r) ss += (v[j] - sum / c) * (v[j] - sum / c);
+                const bool samp = k == K::VarSamp || k == K::StdSamp;
+                double want = 0;
+                if (!r.empty() && k == K::Sum) want = sum;
+                else if (!r.empty() && k == K::Mean) want = sum / c;
+                else if (r.size() > (samp ? 1u : 0u)) {
+                    want = ss / (samp ? c - 1 : c);
+                    if (k == K::StdSamp || k == K::StdPop) want = std::sqrt(want);
+                }
+                ASSERT_NEAR(out[i], want, 1e-9) << "round " << round << " row " << i << " kind " << int(k);
+            }
+        }
+        frame::valid_prefix_count(vp, n, pc.data());
+        const std::uint32_t live_rows = vp != nullptr ? frame::valid_rows(vp, n, rows.data()) : 0u;
+        if (vp != nullptr) ASSERT_EQ(live_rows, pc[n]);
+        frame::frame_count_distinct(id.data(), vp, lo.data(), hi.data(), n, 8, seen.data(), distinct.data());
+        const std::uint32_t nth = 1 + static_cast<std::uint32_t>(g() % 4);
+        for (int last = 0; last < 2; ++last) {
+            frame::frame_nth(vp, lo.data(), hi.data(), n, nth, last != 0, pick.data(), present.data());
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const bool any = hi[i] - lo[i] >= nth;
+                const std::uint32_t at = last != 0 ? hi[i] - nth : lo[i] + nth - 1;
+                ASSERT_EQ(present[i] != 0, any && (vp == nullptr || vp[at] != 0));
+                if (any) ASSERT_EQ(pick[i], at);
+            }
+            if (vp == nullptr) continue;
+            frame::frame_nth_valid(pc.data(), rows.data(), lo.data(), hi.data(), n, nth, last != 0, pick.data(), present.data());
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const auto r = live(i);
+                ASSERT_EQ(present[i] != 0, r.size() >= nth);
+                if (r.size() >= nth) ASSERT_EQ(pick[i], last != 0 ? r[r.size() - nth] : r[nth - 1]);
+            }
+        }
+        for (std::uint32_t i = 0; i < n; ++i) {
+            std::vector<std::uint32_t> ids;
+            for (auto j : live(i)) ids.push_back(id[j]);
+            std::sort(ids.begin(), ids.end());
+            ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+            ASSERT_EQ(distinct[i], static_cast<std::int64_t>(ids.size())) << "round " << round << " row " << i;
+        }
+    }
 }
 
 }  // namespace

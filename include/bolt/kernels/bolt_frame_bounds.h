@@ -10,6 +10,7 @@
 //   the leading side (Bucket).
 //
 // Row-count frames: frame_bounds_rows gives [max(floor, r + 1 - N), r + 1) for the point on row r.
+// OVER (...) frames of one partition, in rows or peer groups: frame_bounds_between.
 //
 // Tiger Style: noexcept, no allocation, loops bounded by n + m.
 
@@ -161,6 +162,70 @@ inline void frame_bounds_rows(std::uint32_t row0, std::uint32_t m, std::int64_t 
         const std::int64_t l = from < static_cast<std::int64_t>(floor) ? static_cast<std::int64_t>(floor) : from;
         lo[i] = static_cast<std::uint32_t>(l);
         hi[i] = static_cast<std::uint32_t>(end);
+    }
+}
+
+// The frame of an OVER clause for the rows of one partition. An offset counts rows (peers == 0) or peer
+// groups (peers != 0) from the current one: -n = n PRECEDING, 0 = CURRENT ROW, n = n FOLLOWING.
+struct RowFrame {
+    std::int64_t start, end;       // ignored on an unbounded side
+    std::uint8_t start_unbounded;  // UNBOUNDED PRECEDING
+    std::uint8_t end_unbounded;    // UNBOUNDED FOLLOWING
+    std::uint8_t peers;
+};
+
+namespace detail {
+
+// The first row of peer group `target` (group 0 holds row 0): 0 below it, n past the last. `target` never falls
+// from one call to the next.
+struct GroupHead {
+    std::uint32_t at = 0;
+    std::int64_t  group = 0;
+    std::uint32_t seek(const std::int64_t* BOLT_RESTRICT peer, std::uint32_t n, std::int64_t target) noexcept {
+        if (target < 0) return 0;
+        while (group < target && at < n) {
+            const std::int64_t g = peer[at];
+            while (at < n && peer[at] == g) ++at;
+            ++group;
+        }
+        return at;
+    }
+};
+
+inline std::int64_t clamp_offset(std::int64_t v, std::int64_t n) noexcept {
+    return v < -n - 1 ? -n - 1 : (v > n + 1 ? n + 1 : v);
+}
+
+}  // namespace detail
+
+// lo[i], hi[i] = the frame of row i of a partition of n rows, non-decreasing in i; an empty frame has lo == hi.
+// `peer` (one id per row, equal ids adjacent) is read only when f.peers != 0.
+inline void frame_bounds_between(const RowFrame& f, const std::int64_t* BOLT_RESTRICT peer, std::uint32_t n,
+                                 std::uint32_t* BOLT_RESTRICT lo, std::uint32_t* BOLT_RESTRICT hi) noexcept {
+    assert((lo != nullptr && hi != nullptr) || n == 0);
+    assert(f.peers == 0 || peer != nullptr || n == 0);
+    const std::int64_t rows = n;
+    const std::int64_t s = detail::clamp_offset(f.start, rows);
+    const std::int64_t e = detail::clamp_offset(f.end, rows) + 1;
+    if (f.peers == 0) {
+        for (std::int64_t i = 0; i < rows; ++i) {
+            const std::int64_t a = f.start_unbounded != 0 ? 0 : i + s;
+            const std::int64_t b = f.end_unbounded != 0 ? rows : i + e;
+            const std::int64_t l = a < 0 ? 0 : (a > rows ? rows : a);
+            const std::int64_t h = b > rows ? rows : b;
+            lo[i] = static_cast<std::uint32_t>(l);
+            hi[i] = static_cast<std::uint32_t>(h < l ? l : h);
+        }
+        return;
+    }
+    detail::GroupHead first, past;
+    std::int64_t g = 0;
+    for (std::uint32_t i = 0; i < n; ++g) {
+        const std::uint32_t l = f.start_unbounded != 0 ? 0u : first.seek(peer, n, g + s);
+        const std::uint32_t p = f.end_unbounded != 0 ? n : past.seek(peer, n, g + e);
+        const std::uint32_t h = p < l ? l : p;
+        const std::int64_t id = peer[i];
+        for (; i < n && peer[i] == id; ++i) { lo[i] = l; hi[i] = h; }
     }
 }
 
