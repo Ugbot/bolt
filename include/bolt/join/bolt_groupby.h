@@ -709,10 +709,15 @@ namespace gb_detail {
 // layout and compare / hash by bytes (G2CHK-944). A LIST / STRUCT / MAP key is
 // a StringView over its bolt_nested_row encoding: one type tree, so equal
 // values have equal bytes.
+// Tested for every key of every row, so it is one range check: the five are all the types from 25 to 32, and naming them
+// one by one cost TPC-H Q10 2% more instructions (G2PERF-102).
 BOLT_FORCE_INLINE constexpr bool gb_bytes(BoltType t) noexcept {
-    return t == BoltType::Utf8 || t == BoltType::Binary ||
-           t == BoltType::List || t == BoltType::Struct || t == BoltType::Map;
+    return static_cast<uint8_t>(static_cast<uint8_t>(t) - static_cast<uint8_t>(BoltType::Utf8)) <=
+           static_cast<uint8_t>(BoltType::Map) - static_cast<uint8_t>(BoltType::Utf8);
 }
+static_assert(static_cast<int>(BoltType::Utf8) == 25 && static_cast<int>(BoltType::Binary) == 26 &&
+              static_cast<int>(BoltType::List) == 30 && static_cast<int>(BoltType::Struct) == 31 &&
+              static_cast<int>(BoltType::Map) == 32, "27, 28 and 29 are no types");
 
 BOLT_FORCE_INLINE constexpr bool gb_nested(BoltType t) noexcept {
     return t == BoltType::List || t == BoltType::Struct || t == BoltType::Map;
