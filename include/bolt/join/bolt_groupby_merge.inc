@@ -175,6 +175,7 @@ inline bool gb_merge_combine(GroupbyTypedState* dst, uint32_t dslot,
 // The class projection MUST be the stored-key hash (the same value the
 // dst table is keyed by) so every worker classifies a group identically.
 // (class_idx 0 of 1 == the full merge; the public merge delegates here.)
+// dst->row_gids, when set, gets dst's group of every src group folded.
 inline bool groupby_agg_multi_key_typed_merge_class(
         GroupbyTypedState* dst, const GroupbyTypedState* src,
         uint32_t class_idx, uint32_t n_classes) noexcept {
@@ -221,6 +222,7 @@ inline bool groupby_agg_multi_key_typed_merge_class(
             return false;
         }
         if (!gb_merge_combine(dst, slot, src, g)) return false;
+        if (dst->row_gids != nullptr) dst->row_gids[g] = static_cast<int32_t>(slot);
     }
     // n_rows_in is write-only bookkeeping; credit it once (class 0) so the
     // sum across class states matches the full-merge total.

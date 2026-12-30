@@ -105,6 +105,18 @@ void check(int shape, std::int64_t groups, bool sparse, std::uint64_t hint) {
     }
     EXPECT_EQ(group_of.size(), st.entry_count);
     st.row_gids = nullptr;
+    GroupbyTypedState into{};   // a merge names the group each of st's groups went to
+    ASSERT_TRUE(groupby_agg_multi_key_typed_begin(&into, &arena, in.keys.data(), static_cast<std::uint8_t>(in.keys.size()), nullptr, 0,
+                                                  &spec, 1, 16, 1u << 20));
+    std::vector<std::int32_t> first(st.entry_count, -7), second(st.entry_count, -7);
+    into.row_gids = first.data();
+    ASSERT_TRUE(groupby_agg_multi_key_typed_merge(&into, &st));
+    into.row_gids = second.data();
+    ASSERT_TRUE(groupby_agg_multi_key_typed_merge(&into, &st));
+    ASSERT_EQ(into.entry_count, st.entry_count);
+    ASSERT_EQ(first, second);
+    for (std::uint32_t g = 0; g < st.entry_count; ++g)
+        ASSERT_EQ(into.accums[static_cast<std::uint32_t>(first[g])].a, 2 * count[g]) << g;
     std::vector<BoltColumn> out(in.keys.size());
     BoltColumn counts[1]{};
     std::uint32_t made = 0;
