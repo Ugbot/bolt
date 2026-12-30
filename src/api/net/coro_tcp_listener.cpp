@@ -8,6 +8,10 @@
 #include <cerrno>
 #include <cstring>
 #include <iostream>
+#include <utility>
+#ifndef _WIN32
+#include <netinet/tcp.h>
+#endif
 
 namespace bolt::api {
 namespace net {
@@ -131,6 +135,11 @@ int CoroTcpListener::start() {
 
 int CoroTcpListener::start_background() {
     if (accept_record_count_ != 0u) { errno = EBUSY; return -1; }
+    int given_fd = std::exchange(config_.listen_fd, -1);   // owned here until a record holds it
+    struct CloseGiven {
+        int& fd;
+        ~CloseGiven() { if (fd >= 0) { const int saved = errno; sys::close_socket(fd); errno = saved; } }
+    } close_given{given_fd};
     accepts_retired_ = false;
     if (running_.exchange(true)) {
         return -1;  // Already running
@@ -144,7 +153,7 @@ int CoroTcpListener::start_background() {
              owns_resources_ ? "no" : "yes");
 
     struct in_addr bind_addr;
-    if (!resolve_bind_host(config_.host, &bind_addr)) {
+    if (given_fd < 0 && !resolve_bind_host(config_.host, &bind_addr)) {
         LOG_ERROR("CORO_TCP", "Cannot bind host '%s': expected an IPv4 address, "
                   "'localhost' or '0.0.0.0'; refusing to fall back to every interface",
                   config_.host.c_str());
@@ -154,7 +163,7 @@ int CoroTcpListener::start_background() {
         return -1;
     }
 
-    if (config_.port != 0 && probe_port_exclusive(bind_addr, config_.port) != 0) {
+    if (given_fd < 0 && config_.port != 0 && probe_port_exclusive(bind_addr, config_.port) != 0) {
         const int saved = errno;
         LOG_ERROR("CORO_TCP", "Port %d is already in use (%s); refusing to share it "
                   "with another listener", config_.port, strerror(saved));
@@ -210,7 +219,7 @@ int CoroTcpListener::start_background() {
 #ifdef __APPLE__
     const size_t accept_loops = 1;
 #else
-    const size_t accept_loops = per_thread ? io_dispatcher->io_thread_count() : 1;
+    const size_t accept_loops = per_thread && given_fd < 0 ? io_dispatcher->io_thread_count() : 1;
 #endif
     if (accept_loops > core::AcceptRetirement::kCapacity) {
         accept_error_.store(EINVAL, std::memory_order_release); stop(); errno = EINVAL; return -1;
@@ -226,7 +235,8 @@ int CoroTcpListener::start_background() {
 
     listen_fds_.reserve(accept_loops);
     for (size_t i = 0; i < accept_loops; ++i) {
-        int fd = create_listen_socket();
+        int fd = given_fd >= 0 ? std::exchange(given_fd, -1) : create_listen_socket();
+        if (fd >= 0 && sys::set_nonblocking(fd) != 0) { sys::close_socket(fd); fd = -1; }
         if (fd < 0) {
             const int saved = errno;
             LOG_ERROR("CORO_TCP", "Failed to create listen socket %zu", i);
@@ -482,6 +492,11 @@ int CoroTcpListener::create_listen_socket() {
         LOG_WARN("CORO_TCP", "Failed to set SO_REUSEPORT: %s", strerror(errno));
     }
 #endif
+
+    // Accepted sockets inherit it. A response written as header, then body would otherwise wait for the peer's delayed ACK.
+    if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&opt), sizeof(opt)) < 0) {
+        LOG_WARN("CORO_TCP", "Failed to set TCP_NODELAY: %s", strerror(errno));
+    }
 
     // Non-blocking
     if (sys::set_nonblocking(fd) < 0) {

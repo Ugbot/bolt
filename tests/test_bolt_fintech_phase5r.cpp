@@ -12,10 +12,13 @@
 #include "bolt/kernels/fintech/rolling_min_max.h"
 #include "bolt/kernels/fintech/sma.h"
 #include "bolt/kernels/fintech/stochastic_osc.h"
+#include "bolt/kernels/bolt_row_gaps.h"
 #include "bolt/kernels/fintech/vwap_twap.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 using namespace bolt::fintech;
 
@@ -192,6 +195,54 @@ TEST(Phase5R_VWAP, ZeroVolumeWindowEmitsNaN) {
     execute_vwap_rolling(&state, in, 2, out);
     EXPECT_TRUE(is_nan(out[0]));
     EXPECT_TRUE(is_nan(out[1]));
+}
+
+// Every row so far, however the series is cut into calls and however long it is.
+TEST(Phase5R_VWAP, RunningCoversTheWholeSeries) {
+    constexpr int64_t n = 5000;
+    std::vector<double> p(n), v(n), one(n), cut(n);
+    for (int64_t i = 0; i < n; ++i) {
+        p[i] = 100.0 + static_cast<double>(i % 97) + static_cast<double>(i) / 100.0;
+        v[i] = i < 3 ? 0.0 : 1.0 + static_cast<double>(i % 13);
+    }
+    VWAPRunning s;
+    s.init();
+    execute_vwap_running(&s, p.data(), v.data(), n, one.data());
+    s.init();
+    for (int64_t at = 0, len = 1; at < n; at += len, len = len % 700 + 37) {
+        len = std::min(len, n - at);
+        execute_vwap_running(&s, p.data() + at, v.data() + at, len, cut.data() + at);
+    }
+    double pv = 0, vol = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        pv += p[i] * v[i];
+        vol += v[i];
+        if (vol == 0.0) { EXPECT_TRUE(is_nan(one[i])); EXPECT_TRUE(is_nan(cut[i])); continue; }
+        ASSERT_EQ(one[i], pv / vol) << i;
+        ASSERT_EQ(cut[i], one[i]) << i;
+    }
+}
+
+// The rows a kernel must not see are taken out of the column and put back around its answers.
+TEST(RowGaps, CloseThenOpenKeepsEveryRow) {
+    for (uint32_t seed = 1; seed <= 200; ++seed) {
+        const int64_t n = seed % 67;
+        std::vector<double> col(n), work(n);
+        std::vector<int64_t> mask(n);
+        uint32_t x = seed * 2654435761u;
+        int64_t want = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            x = x * 1664525u + 1013904223u;
+            col[i] = work[i] = static_cast<double>(i) + 0.5;
+            mask[i] = static_cast<int64_t>((x >> 28) & 7u) & (seed % 5 == 0 ? 7 : seed % 5 == 1 ? 0 : 5);
+            want += (mask[i] & 5) == 0;
+        }
+        const int64_t kept = bolt::kernels::close_gaps_f64(work.data(), mask.data(), 5, n);
+        ASSERT_EQ(kept, want);
+        for (int64_t i = 0, at = 0; i < n; ++i) if ((mask[i] & 5) == 0) ASSERT_EQ(work[at++], col[i]);
+        bolt::kernels::open_gaps_f64(work.data(), kept, mask.data(), 5, n, -1.0);
+        for (int64_t i = 0; i < n; ++i) ASSERT_EQ(work[i], (mask[i] & 5) == 0 ? col[i] : -1.0) << seed << " " << i;
+    }
 }
 
 TEST(Phase5R_TWAP, Window3IsRollingMean) {
