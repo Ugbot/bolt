@@ -75,7 +75,7 @@ enum class WalReasmStatus : uint8_t {
     kNeedMore = 0,   // fragment absorbed; message not complete yet
     kComplete = 1,   // a full frame reassembled — *out valid until next ingest
     kIgnored  = 2,   // malformed/duplicate/corrupt datagram (idempotent skip)
-    kError    = 3,   // no free slot, or oversized/parse failure on completion
+    kError    = 3,   // oversized, or a parse failure on completion
 };
 
 struct WalReasmSlot {
@@ -85,6 +85,7 @@ struct WalReasmSlot {
     uint32_t msg_seq;
     uint32_t seen;        // distinct fragments placed
     uint32_t total_len;   // resolved when the last fragment arrives (0 = unknown)
+    uint32_t touched;     // WalReasm::clock when its last fragment arrived
     uint8_t  seen_bits[(kWalFragMax + 7u) / 8u];
 };
 
@@ -92,6 +93,8 @@ struct WalReasmSlot {
 struct WalReasm {
     uint8_t*     buf;       // slot_cap * kWalReasmSlots bytes (caller-owned)
     uint32_t     slot_cap;  // >= kWalMaxFrameBytes per slot
+    uint32_t     clock;     // fragments taken in
+    uint64_t     dropped;   // messages given up part-way: a fragment was lost and nobody sent it again
     WalReasmSlot slots[kWalReasmSlots];
 };
 
@@ -102,6 +105,36 @@ inline void wal_reasm_init(WalReasm* r, uint8_t* buf, uint32_t buf_len) noexcept
     r->buf      = buf;
     r->slot_cap = buf_len / kWalReasmSlots;
     assert(r->slot_cap >= kWalMaxFrameBytes);
+}
+
+// Start message h in slot s, giving up what the slot held.
+inline void wal_reasm_claim(WalReasm* r, WalReasmSlot* s, const bolt::net::FrameHeader& h) noexcept {
+    assert(r != nullptr);
+    assert(s != nullptr);
+    r->dropped += s->in_use;
+    std::memset(s, 0, sizeof(*s));
+    s->in_use     = 1u;
+    s->msg_seq    = h.msg_seq;
+    s->frag_count = h.frag_count;
+}
+
+// The slot of h's message. A lost fragment may never be sent again, so a full table gives up the message that has waited
+// longest for its next one; kept, eight such messages would shut out every later frame. A number seen with another
+// fragment count is a new message: each catch-up round numbers its own from one base.
+inline WalReasmSlot* wal_reasm_slot(WalReasm* r, const bolt::net::FrameHeader& h) noexcept {
+    assert(r != nullptr);
+    WalReasmSlot* pick = nullptr;
+    for (uint32_t i = 0; i < kWalReasmSlots; ++i) {
+        WalReasmSlot* s = &r->slots[i];
+        if (s->in_use && s->msg_seq == h.msg_seq) {
+            if (s->frag_count != h.frag_count) wal_reasm_claim(r, s, h);
+            return s;
+        }
+        if (pick == nullptr || (pick->in_use != 0u && (s->in_use == 0u || r->clock - s->touched > r->clock - pick->touched))) pick = s;
+    }
+    assert(pick != nullptr);
+    wal_reasm_claim(r, pick, h);
+    return pick;
 }
 
 // Absorb one datagram (32-byte FrameHeader + payload). On the datagram that
@@ -121,31 +154,23 @@ inline WalReasmStatus wal_reasm_ingest(WalReasm* r, const uint8_t* dgram,
     if (!ct::frame_validate(&h, payload, avail)) return WalReasmStatus::kIgnored;
     if (h.frag_count > kWalFragMax)              return WalReasmStatus::kError;
 
-    // Find the slot for this msg_seq, or claim a free one.
-    WalReasmSlot* s = nullptr;
-    for (uint32_t i = 0; i < kWalReasmSlots; ++i) {
-        if (r->slots[i].in_use && r->slots[i].msg_seq == h.msg_seq) { s = &r->slots[i]; break; }
-    }
-    if (s == nullptr) {
-        for (uint32_t i = 0; i < kWalReasmSlots; ++i) {
-            if (!r->slots[i].in_use) { s = &r->slots[i]; break; }
-        }
-        if (s == nullptr) return WalReasmStatus::kError;   // all slots busy
-        std::memset(s, 0, sizeof(*s));
-        s->in_use     = 1u;
-        s->msg_seq    = h.msg_seq;
-        s->frag_count = h.frag_count;
-    }
-    if (s->frag_count != h.frag_count) return WalReasmStatus::kError;
+    WalReasmSlot* s = wal_reasm_slot(r, h);
+    s->touched = ++r->clock;
 
     const uint32_t mtu = ct::k_frame_mtu_payload;
     const uint32_t off = static_cast<uint32_t>(h.frag_index) * mtu;
     if (off + h.payload_len > r->slot_cap) return WalReasmStatus::kError;
 
     const uint32_t bit = h.frag_index;
-    if ((s->seen_bits[bit >> 3] & (1u << (bit & 7u))) == 0u) {
+    uint8_t* slot_buf = r->buf + (static_cast<uint32_t>(s - r->slots) * r->slot_cap);
+    bool seen = (s->seen_bits[bit >> 3] & (1u << (bit & 7u))) != 0u;
+    if (seen && std::memcmp(slot_buf + off, payload, h.payload_len) != 0) {   // not a repeat: another message of that length
+        wal_reasm_claim(r, s, h);
+        s->touched = r->clock;
+        seen = false;
+    }
+    if (!seen) {
         s->seen_bits[bit >> 3] |= static_cast<uint8_t>(1u << (bit & 7u));
-        uint8_t* slot_buf = r->buf + (static_cast<uint32_t>(s - r->slots) * r->slot_cap);
         std::memcpy(slot_buf + off, payload, h.payload_len);
         s->seen++;
         if ((h.flags & ct::frame_flag::k_last_frag) != 0u || h.frag_count == 1u) {
@@ -156,7 +181,6 @@ inline WalReasmStatus wal_reasm_ingest(WalReasm* r, const uint8_t* dgram,
     if (s->seen != s->frag_count) return WalReasmStatus::kNeedMore;
 
     // Complete — parse + verify the reassembled frame, then free the slot.
-    uint8_t* slot_buf = r->buf + (static_cast<uint32_t>(s - r->slots) * r->slot_cap);
     const bool ok = (out != nullptr) && frame_parse(slot_buf, s->total_len, *out);
     s->in_use = 0u;
     return ok ? WalReasmStatus::kComplete : WalReasmStatus::kError;
