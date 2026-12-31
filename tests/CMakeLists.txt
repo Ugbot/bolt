@@ -2262,6 +2262,13 @@ if(BOLT_BUILD_INGEST)
     add_test(NAME test_bolt_arrow_ipc_reader COMMAND test_bolt_arrow_ipc_reader)
 
 
+    foreach(_text_test IN ITEMS test_bolt_csv_split test_bolt_json_rows test_bolt_json_shape test_bolt_json_nested test_bolt_text_values)
+        add_executable(${_text_test} ${_text_test}.cpp)
+        target_link_libraries(${_text_test} PRIVATE bolt::bolt bolt::ingest GTest::gtest GTest::gtest_main)
+        bolt_apply_hardening(${_text_test})
+        add_test(NAME ${_text_test} COMMAND ${_text_test})
+    endforeach()
+
     add_executable(test_bolt_protobuf test_bolt_protobuf.cpp)
     target_link_libraries(test_bolt_protobuf
         PRIVATE bolt::bolt bolt::ingest GTest::gtest GTest::gtest_main)

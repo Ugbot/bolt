@@ -174,6 +174,33 @@ inline int b64_value(std::uint8_t c) noexcept {
     return -1;
 }
 
+// Base64 a character at a time: groups of four with their padding, and blanks before a group. (The decoder below is Spark's unbase64, which
+// also takes text without padding.)
+struct B64Stream {
+    std::uint32_t bits = 0;
+    std::uint8_t  have = 0;         // characters of the group so far
+    std::uint8_t  pad = 0;
+    bool          ended = false;    // a padded group is the last
+    bool          broken = false;
+
+    // How many bytes this character completes, 0 to 3, at `out`.
+    std::uint32_t put(std::uint32_t c, std::uint8_t* out) noexcept {
+        if (broken || (have == 0 && c <= ' ')) return 0;
+        const int d = c < 128u ? b64_value(static_cast<std::uint8_t>(c)) : -1;
+        if (ended || d == -1 || (d == -2 ? have < 2 : pad != 0)) { broken = true; return 0; }
+        if (d == -2) ++pad;
+        bits = bits << 6 | (d > 0 ? static_cast<std::uint32_t>(d) : 0u);
+        if (++have < 4) return 0;
+        const std::uint32_t n = 3u - pad;
+        for (std::uint32_t k = 0; k < n; ++k) out[k] = static_cast<std::uint8_t>(bits >> (16u - 8u * k));
+        ended = pad != 0;
+        bits = 0;
+        have = pad = 0;
+        return n;
+    }
+    bool whole() const noexcept { return !broken && have == 0; }
+};
+
 // java.util.Base64 decoding of s[0, n) into dst (>= 3n/4 + 3 bytes). `mime` is the lenient decoder
 // (Base64.getMimeDecoder), otherwise the strict basic one.
 inline B64Status base64_decode(const std::uint8_t* s, std::uint64_t n, bool mime, std::uint8_t* dst,

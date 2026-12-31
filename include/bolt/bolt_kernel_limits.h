@@ -23,6 +23,11 @@ inline constexpr std::uint32_t kMaxPatternBytes = 128;
 inline constexpr std::uint32_t kMaxTokens = 64;
 }  // namespace bolt::dtfmt
 
+namespace bolt::ingest::csvsplit {
+// bolt_csv_split.h
+inline constexpr std::uint32_t kMaxSep = 8;           // bytes of a separator
+}  // namespace bolt::ingest::csvsplit
+
 namespace bolt::kernels::hll {
 // bolt_hll.h
 inline constexpr std::uint32_t k_hll_rt_max_p = 26;

@@ -16,6 +16,7 @@
 #include "bolt/bolt_nested_row.h"
 #include "bolt/bolt_nested_value.h"
 #include "bolt/datetime/bolt_tz.h"
+#include "bolt/kernels/bolt_encode_spark.h"
 #include "bolt/kernels/bolt_json_spark.h"
 #include "bolt/kernels/bolt_u128.h"
 
@@ -106,7 +107,7 @@ inline uint32_t java_float_chars(char* out, uint32_t cap, float v) noexcept {
 }
 
 // java.math.BigDecimal.toString of (neg ? -mag : mag) * 10^-scale (scale >= 0). Portable 128-bit (G2CHK-990).
-inline uint32_t java_decimal_chars(char* out, uint32_t cap, bool neg, u128::U128 mag, uint32_t scale) noexcept {
+inline uint32_t java_decimal_chars(char* out, uint32_t cap, bool neg, u128::U128 mag, uint32_t scale, bool plain = false) noexcept {
     assert(out != nullptr && cap >= 64 && scale <= 38);
     uint32_t w = 0;
     if (neg) out[w++] = '-';
@@ -120,7 +121,7 @@ inline uint32_t java_decimal_chars(char* out, uint32_t cap, bool neg, u128::U128
     for (uint32_t a = 0, b = nd - 1; a < b; ++a, --b) { const char t = d[a]; d[a] = d[b]; d[b] = t; }
     if (scale == 0) { std::memcpy(out + w, d, nd); return w + nd; }
     const int32_t adjusted = static_cast<int32_t>(nd) - 1 - static_cast<int32_t>(scale);
-    if (adjusted >= -6) {
+    if (plain || adjusted >= -6) {
         if (nd > scale) {
             std::memcpy(out + w, d, nd - scale); w += nd - scale;
             out[w++] = '.';
@@ -162,6 +163,9 @@ struct InferPool {
     IField*  fields; uint32_t nfields, cap_fields;
     uint8_t* chars;  uint32_t nchars, cap_chars;
     bool     over;
+    bool     as_text = false;     // numbers and booleans are strings
+    bool     decimals = false;    // 2.5 is DECIMAL(2,1), else DOUBLE
+    bool     drop_null = false;   // a field with no value but null vanishes, else it is a string
 };
 
 namespace inferd {
@@ -285,15 +289,32 @@ inline bool take_name(InferPool* p, const Parser& ps, const uint8_t** name, uint
     return true;
 }
 
+// 2.5: DECIMAL(2,1). With an exponent, or past 38 digits: DOUBLE.
+inline uint32_t infer_fraction(InferPool* p, const uint8_t* t, uint32_t len) noexcept {
+    uint32_t digits = 0, scale = 0;
+    bool point = false;
+    for (uint32_t i = 0; i < len; ++i) {
+        if (t[i] == '.') { point = true; continue; }
+        if (i == 0 && t[i] == '-') continue;
+        if (t[i] < '0' || t[i] > '9') return mk(p, IK::Double, 0, 0, 0);
+        digits += digits != 0 || t[i] != '0' ? 1u : 0u;
+        scale += point ? 1u : 0u;
+    }
+    const uint32_t prec = digits > scale ? digits : scale;
+    if (prec == 0 || prec > 38) return mk(p, IK::Double, 0, 0, 0);
+    return mk(p, IK::Decimal, static_cast<uint8_t>(prec), static_cast<uint8_t>(scale), 0);
+}
+
 // JsonInferSchema.inferField for the value at the parser's current token. ~0u on a syntax error / budget.
 inline uint32_t infer(Parser* ps, InferPool* p, uint32_t depth) noexcept {
     assert(ps != nullptr && p != nullptr);
     if (depth > kMaxNesting) return ~0u;
+    if (p->as_text && (ps->cur == Tok::True || ps->cur == Tok::False || ps->cur == Tok::Int || ps->cur == Tok::Float)) return mk(p, IK::String, 0, 0, 0);
     switch (ps->cur) {
         case Tok::Null: return 0;
         case Tok::True: case Tok::False: return mk(p, IK::Bool, 0, 0, 0);
         case Tok::String: return ps->tb == ps->te ? 0u : mk(p, IK::String, 0, 0, 0);
-        case Tok::Float: return mk(p, IK::Double, 0, 0, 0);
+        case Tok::Float: return p->decimals ? infer_fraction(p, ps->s + ps->tb, ps->te - ps->tb) : mk(p, IK::Double, 0, 0, 0);
         case Tok::Int: {
             const char* t = reinterpret_cast<const char*>(ps->s + ps->tb);
             const uint32_t len = ps->te - ps->tb;
@@ -356,7 +377,7 @@ inline bool vanishes(const InferPool* p, uint32_t t, uint32_t depth) noexcept {
     const IType& x = p->types[t];
     if (depth > kMaxNesting + 2u) return false;
     if (x.kind == IK::Array) return vanishes(p, x.first, depth + 1);
-    if (x.kind != IK::Struct) return false;
+    if (x.kind != IK::Struct) return p->drop_null && x.kind == IK::Null;
     for (uint32_t f = x.first; f != 0; f = p->fields[f].next) {
         if (p->fields[f].name_len != 0 && !vanishes(p, p->fields[f].type, depth + 1)) return false;
     }
@@ -446,11 +467,18 @@ inline int schema_of_json(const uint8_t* json, uint32_t len, InferPool* pool, Ou
 // Renders one variant {metadata, value} as JSON (variantspark::nested_variant_json): 1 ok, -1 budget, -2 unsupported.
 using VariantJsonFn = int (*)(const uint8_t* metadata, uint32_t mn, const uint8_t* value, uint32_t vn, Out* o, tz::ZoneId zone);
 
+// Reads a DATE (days) or a TIMESTAMP (microseconds) from text, or a TIMESTAMP from a whole number of seconds (ingest::textval::read_time).
+using ReadTimeFn = bool (*)(const void* rules, BoltType to, bool number, const char* p, uint32_t n, int64_t* v) noexcept;
+
 struct Tree {
     nrv::TreeView     t;
     const NodeMeta*   meta;     // per node (BNT1 names / decimal precision)
     bolt::tz::ZoneId  tz;       // session time zone (TIMESTAMP rendering)
     VariantJsonFn     variant_json = nullptr;   // a Variant-annotated {metadata, value} node; null refuses it (-2)
+    ReadTimeFn        read_time = nullptr;      // from_json: DATE and TIMESTAMP; null: no text is one
+    const void*       time_rules = nullptr;
+    uint32_t          raw_field = ~0u;          // from_json: the field of a root struct that takes the text of a value that did not fit
+    bool              own_text = false;         // from_json: a STRING takes a number, an object or an array character by character
 };
 
 namespace tojd {
@@ -726,12 +754,15 @@ inline int to_json(const Tree& c, uint32_t root, nrv::Span v, Out* o) noexcept {
 
 // ---- from_json --------------------------------------------------------------------------------------------------------
 
+// Where a value is encoded. Without a base nothing is written: the walk only tells whether the text fits its type.
 struct Region {
     uint8_t* base;
     uint32_t cap;
     uint32_t used;
     bool     over;
+    bool     misfit = false;     // something in the text did not fit and reads NULL
     uint8_t* take(uint32_t n) noexcept {
+        if (base == nullptr) return nullptr;
         if (n > cap - used) { over = true; return nullptr; }
         uint8_t* p = base + used;
         used += n;
@@ -760,6 +791,14 @@ inline Cv put_null_value(const nrv::TypeNode& nd, Region* r) noexcept {
     if (!nd.nullable) return Cv::Fail;
     r->u8(0);
     return r->over ? Cv::Budget : Cv::Ok;
+}
+
+// The text itself as a string value.
+inline void put_raw(const uint8_t* s, uint32_t n, const nrv::TypeNode& nd, Region* r) noexcept {
+    if (nd.nullable) r->u8(1);
+    r->u32(n);
+    uint8_t* p = r->take(n);
+    if (p != nullptr && n != 0) std::memcpy(p, s, n);
 }
 
 inline Cv convert(const Tree& c, Parser* ps, uint32_t ni, Region* r, uint32_t depth) noexcept;
@@ -936,14 +975,54 @@ inline Cv leaf(const Tree& c, Parser* ps, uint32_t ni, Region* r) noexcept {
             if (p != nullptr) std::memcpy(p, u, 16);
             break;
         }
+        case BoltType::Date32: case BoltType::Timestamp: case BoltType::TimestampNtz: {
+            const bool number = t == Tok::Int && nd.type == BoltType::Timestamp;
+            if (c.read_time == nullptr || (t != Tok::String && !number)) return Cv::Fail;
+            char plain[256];
+            Out o{plain, sizeof plain, 0, false};
+            if (ps->esc) token_utf8(*ps, &o, false);
+            int64_t v = 0;
+            if (o.over || !c.read_time(c.time_rules, nd.type, number, ps->esc ? plain : tx, ps->esc ? o.n : tl, &v)) return Cv::Fail;
+            uint8_t* p = r->take(nd.fixed_bytes);
+            if (p != nullptr) std::memcpy(p, &v, nd.fixed_bytes);
+            break;
+        }
+        case BoltType::Binary: {
+            if (t != Tok::String) return Cv::Fail;
+            const uint32_t lp = r->used;
+            r->u32(0);
+            encx::B64Stream b;
+            uint32_t n = 0;
+            for_each_unit(*ps, [&](uint32_t u) noexcept {
+                uint8_t three[3];
+                const uint32_t k = b.put(u, three);
+                uint8_t* p = k != 0 ? r->take(k) : nullptr;
+                if (p != nullptr) std::memcpy(p, three, k);
+                n += k;
+            });
+            if (!b.whole()) return Cv::Fail;
+            if (r->over) return Cv::Budget;
+            if (r->base != nullptr) std::memcpy(r->base + lp, &n, 4);
+            break;
+        }
         case BoltType::Utf8: {
             if (t == Tok::Null) return Cv::Fail;
+            if (r->base == nullptr) {
+                if ((t == Tok::StartObject || t == Tok::StartArray) && !skip_children(ps)) return Cv::Err;
+                break;
+            }
             const uint32_t lp = r->used;
             r->u32(0);
             if (r->over) return Cv::Budget;
             Out o{reinterpret_cast<char*>(r->base) + r->used, r->cap - r->used, 0, false};
             if (t == Tok::String) {
                 token_utf8(*ps, &o, false);
+            } else if (c.own_text && (t == Tok::Int || t == Tok::Float)) {
+                o.put(reinterpret_cast<const char*>(ps->s) + ps->tb, ps->te - ps->tb);
+            } else if (c.own_text && (t == Tok::StartObject || t == Tok::StartArray)) {
+                const uint32_t from = ps->i - 1u;   // its bracket
+                if (!skip_children(ps)) return Cv::Err;
+                o.put(reinterpret_cast<const char*>(ps->s) + from, ps->i - from);
             } else {
                 Gen g;
                 gen_init(&g, &o);
@@ -964,7 +1043,7 @@ inline Cv conv_struct(const Tree& c, Parser* ps, uint32_t ni, Region* r, uint32_
     const uint32_t S = r->used, nc = nd.n_children;
     uint32_t foff[nrv::kMaxNodes], flen[nrv::kMaxNodes];
     for (uint32_t k = 0; k < nc; ++k) foff[k] = ~0u;
-    const uint32_t d_in = ps->depth;
+    const uint32_t raw = depth == 0 ? c.raw_field : ~0u;
     for (uint64_t guard = 0;; ++guard) {
         const Tok t = next(ps);
         if (t == Tok::Error || t == Tok::None) { r->used = S; return Cv::Err; }
@@ -973,7 +1052,7 @@ inline Cv conv_struct(const Tree& c, Parser* ps, uint32_t ni, Region* r, uint32_
         uint32_t k = ~0u;
         for (uint32_t j = nc; j > 0; --j) {                            // the last field of that name
             const NodeMeta& m = c.meta[nd.first_child + j - 1];
-            if (token_equals(*ps, m.name, m.name_len)) { k = j - 1; break; }
+            if (j - 1 != raw && token_equals(*ps, m.name, m.name_len)) { k = j - 1; break; }
         }
         const Tok v = next(ps);
         if (v == Tok::Error || v == Tok::None) { r->used = S; return Cv::Err; }
@@ -983,13 +1062,16 @@ inline Cv conv_struct(const Tree& c, Parser* ps, uint32_t ni, Region* r, uint32_
         if (st == Cv::Ok) { foff[k] = start; flen[k] = r->used - start; continue; }
         r->used = start;
         if (st != Cv::Fail) { r->used = S; return st; }
+        r->misfit = true;
         if (!skip_until(ps, d0)) { r->used = S; return Cv::Err; }
     }
-    (void)d_in;
+    if (r->base == nullptr) return Cv::Ok;
     const uint32_t base2 = r->used;
     if (nd.nullable) r->u8(1);
     for (uint32_t k = 0; k < nc; ++k) {
-        if (foff[k] != ~0u) {
+        if (k == raw && r->misfit) {
+            put_raw(ps->s, ps->n, c.t.nodes[nd.first_child + k], r);
+        } else if (foff[k] != ~0u) {
             uint8_t* p = r->take(flen[k]);
             if (p != nullptr) std::memmove(p, r->base + foff[k], flen[k]);
         } else {
@@ -1030,7 +1112,7 @@ inline Cv conv_list(const Tree& c, Parser* ps, uint32_t ni, Region* r, uint32_t 
         }
     }
     if (r->over) return Cv::Budget;
-    std::memcpy(r->base + cnt_at, &count, 4);
+    if (r->base != nullptr) std::memcpy(r->base + cnt_at, &count, 4);
     return Cv::Ok;
 }
 
@@ -1064,7 +1146,7 @@ inline Cv conv_map(const Tree& c, Parser* ps, uint32_t ni, Region* r, uint32_t d
         return Cv::Fail;
     }
     if (r->over) return Cv::Budget;
-    std::memcpy(r->base + cnt_at, &count, 4);
+    if (r->base != nullptr) std::memcpy(r->base + cnt_at, &count, 4);
     return Cv::Ok;
 }
 
@@ -1081,11 +1163,12 @@ inline Cv convert(const Tree& c, Parser* ps, uint32_t ni, Region* r, uint32_t de
     }
 }
 
-// A struct whose every field is NULL (a malformed record).
-inline Cv null_struct(const Tree& c, uint32_t ni, Region* r) noexcept {
+// A struct whose every field is NULL (a malformed record), but for the one that keeps its text.
+inline Cv null_struct(const Tree& c, uint32_t ni, const uint8_t* json, uint32_t len, Region* r) noexcept {
     const nrv::TypeNode& nd = c.t.nodes[ni];
     if (nd.nullable) r->u8(1);
     for (uint32_t k = 0; k < nd.n_children; ++k) {
+        if (k == c.raw_field) { put_raw(json, len, c.t.nodes[nd.first_child + k], r); continue; }
         const Cv n = put_null_value(c.t.nodes[nd.first_child + k], r);
         if (n != Cv::Ok) return n;
     }
@@ -1094,14 +1177,24 @@ inline Cv null_struct(const Tree& c, uint32_t ni, Region* r) noexcept {
 
 }  // namespace fromd
 
-// from_json(json, schema) under the default options (PERMISSIVE). The value is encoded into region[0, *out_len).
-// 1 ok, 0 NULL, -1 the region (a budget) is too small.
+// What a parse takes beside JSON.
+struct ParseRules {
+    uint8_t allow = kAllowSingleQuotes;
+    bool    ctrl_ok = false;             // raw control characters inside strings
+    bool    nan_ok = true;
+};
+
+// from_json(json, schema), PERMISSIVE. The value is encoded into region[0, *out_len).
+// 1 ok, 0 NULL, -1 the region (a budget) is too small. `misfit`: the text is no JSON, or something in it did not fit its type and reads
+// NULL: a field of a struct alone, an element or an entry with its whole array or map.
 inline int from_json(const Tree& c, uint32_t root, const uint8_t* json, uint32_t len, uint8_t* region, uint32_t cap,
-                     uint32_t* out_len) noexcept {
+                     uint32_t* out_len, const ParseRules& rules = ParseRules{}, bool* misfit = nullptr) noexcept {
     assert(region != nullptr && out_len != nullptr && root < c.t.n);
     Region r{region, cap, 0, false};
+    if (misfit != nullptr) *misfit = false;
     Parser ps;
-    parser_init(&ps, json, len, false, true);
+    parser_init(&ps, json, len, rules.ctrl_ok, rules.nan_ok);
+    ps.allow = rules.allow;
     const nrv::TypeNode& nd = c.t.nodes[root];
     const Tok t = next(&ps);
     if (t == Tok::None) return 0;                                    // no token: NULL
@@ -1118,12 +1211,24 @@ inline int from_json(const Tree& c, uint32_t root, const uint8_t* json, uint32_t
         }
     }
     if (st == Cv::Budget || r.over) return -1;
+    if (misfit != nullptr) *misfit = r.misfit || st != Cv::Ok;
     if (st == Cv::Ok) { *out_len = r.used; return 1; }
     if (nd.type != BoltType::Struct) return 0;
     r.used = 0;
-    if (fromd::null_struct(c, root, &r) != Cv::Ok) return r.over ? -1 : 0;
+    if (fromd::null_struct(c, root, json, len, &r) != Cv::Ok) return r.over ? -1 : 0;
     *out_len = r.used;
     return 1;
+}
+
+// Whether all of a nested value's text fits its type.
+inline bool json_fits(const Tree& c, uint32_t root, const uint8_t* json, uint32_t len, const ParseRules& rules) noexcept {
+    assert(root < c.t.n && (json != nullptr || len == 0));
+    Region r{nullptr, 0, 0, false};
+    Parser ps;
+    parser_init(&ps, json, len, rules.ctrl_ok, rules.nan_ok);
+    ps.allow = rules.allow;
+    const Tok t = next(&ps);
+    return t != Tok::None && t != Tok::Error && fromd::convert(c, &ps, root, &r, 0) == Cv::Ok && !r.misfit;
 }
 
 }  // namespace jsonspark

@@ -211,6 +211,20 @@ bool parse_token(Cursor* c, const Token& t, const Pattern& pat, Parsed* p,
     }
 }
 
+// The instant of a wall-clock time. False past what 64-bit microseconds hold.
+bool to_instant(const cal::LocalFields& f, tz::ZoneId zone, std::int64_t* utc_us) noexcept {
+    const std::int64_t days = cal::days_from_ymd(f.year, f.month, f.day);
+    if (days < -cal::kMaxAbsDays || days > cal::kMaxAbsDays) return false;
+    const std::int64_t tod = (static_cast<std::int64_t>(f.hour) * 3600 + f.minute * 60 + f.second) * tz::kMicrosPerSec + f.micros;
+    const std::int64_t base = days * cal::kMicrosPerDay;
+    if (base > INT64_MAX - tod) return false;
+    const std::int64_t local = base + tod;
+    constexpr std::int64_t k_max_offset = 18 * 3600 * tz::kMicrosPerSec;
+    if (zone != tz::kUtc && (local > INT64_MAX - k_max_offset || local < INT64_MIN + k_max_offset)) return false;
+    *utc_us = tz::local_micros_to_utc(zone, local);
+    return true;
+}
+
 bool resolve(const Parsed& p, tz::ZoneId zone, std::int64_t* utc_us, bool ignore_text_zone) noexcept {
     cal::LocalFields f{};
     const std::int32_t yoe = p.yoe == kUnset ? 1970 : p.yoe;
@@ -218,6 +232,7 @@ bool resolve(const Parsed& p, tz::ZoneId zone, std::int64_t* utc_us, bool ignore
     if (p.doy != kUnset && p.month == kUnset && p.day == kUnset) {
         if (p.doy < 1 || p.doy > (cal::is_leap(f.year) ? 366 : 365)) return false;
         const std::int64_t days = cal::days_from_ymd(f.year, 1, 1) + p.doy - 1;
+        if (days < -cal::kMaxAbsDays || days > cal::kMaxAbsDays) return false;
         cal::ymd_from_days(days, &f.year, &f.month, &f.day);
     } else {
         f.month = p.month == kUnset ? 1 : p.month;
@@ -233,9 +248,7 @@ bool resolve(const Parsed& p, tz::ZoneId zone, std::int64_t* utc_us, bool ignore
     f.micros = p.micros;
     const std::int64_t days = cal::days_from_ymd(f.year, f.month, f.day);
     if (p.dow != kUnset && cal::iso_dow(days) != p.dow) return false;
-    *utc_us = tz::local_micros_to_utc(p.has_zone && !ignore_text_zone ? p.zone : zone,
-                                         cal::local_micros_from_fields(f));
-    return true;
+    return to_instant(f, p.has_zone && !ignore_text_zone ? p.zone : zone, utc_us);
 }
 
 // End index (exclusive) of the optional section starting at token i.
@@ -247,7 +260,7 @@ std::uint16_t section_end(const Pattern& pat, std::uint16_t i) noexcept {
 }  // namespace
 
 bool parse_instant(const Pattern& pat, const char* s, std::uint32_t len, tz::ZoneId zone,
-                   std::int64_t* utc_us, bool ignore_text_zone) noexcept {
+                   std::int64_t* utc_us, bool ignore_text_zone, bool* zoned) noexcept {
     assert(utc_us != nullptr);
     assert(pat.n <= kMaxTokens);
     Cursor c{s, len, 0};
@@ -273,6 +286,7 @@ bool parse_instant(const Pattern& pat, const char* s, std::uint32_t len, tz::Zon
         i = end;
     }
     if (c.pos != len) return false;
+    if (zoned != nullptr) *zoned = p.has_zone;
     return resolve(p, zone, utc_us, ignore_text_zone);
 }
 
@@ -353,21 +367,23 @@ bool read_time_part(Cursor* c, cal::LocalFields* f) noexcept {
 }  // namespace
 
 bool parse_timestamp_text(const char* s, std::uint32_t len, tz::ZoneId zone,
-                          std::int64_t* utc_us, bool ignore_text_zone) noexcept {
+                          std::int64_t* utc_us, bool ignore_text_zone, bool* zoned) noexcept {
     assert(utc_us != nullptr);
     assert(s != nullptr || len == 0);
     trim(&s, &len);
     Cursor c{s, len, 0};
     std::int64_t days = 0;
-    if (!read_date_part(&c, 6, &days)) return false;
+    if (!read_date_part(&c, 6, &days) || days < -cal::kMaxAbsDays || days > cal::kMaxAbsDays) return false;
     cal::LocalFields f{};
     cal::ymd_from_days(days, &f.year, &f.month, &f.day);
     if (c.pos < len && (c.s[c.pos] == ' ' || c.s[c.pos] == 'T')) {
         ++c.pos;
-        if (c.pos < len && is_digit(c.s[c.pos]) && !read_time_part(&c, &f)) return false;
+        if (c.pos == len) return false;   // "2024-01-05T"
+        if (is_digit(c.s[c.pos]) && !read_time_part(&c, &f)) return false;
     }
     tz::ZoneId z = zone;
     while (c.pos < len && c.s[c.pos] == ' ') ++c.pos;
+    if (zoned != nullptr) *zoned = c.pos < len;
     if (c.pos < len) {
         std::int32_t off = 0;
         Cursor probe = c;
@@ -379,8 +395,7 @@ bool parse_timestamp_text(const char* s, std::uint32_t len, tz::ZoneId zone,
         }
         if (!ignore_text_zone) z = text_zone;
     }
-    *utc_us = tz::local_micros_to_utc(z, cal::local_micros_from_fields(f));
-    return true;
+    return to_instant(f, z, utc_us);
 }
 
 }  // namespace bolt::dtfmt

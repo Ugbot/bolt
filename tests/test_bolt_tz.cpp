@@ -130,6 +130,20 @@ TEST(BoltDtfmt, ParsesWithPatterns) {
     EXPECT_FALSE(parse("yyyy-MM-dd", "2024-3-1", bolt::tz::kUtc, &us));
 }
 
+// The last and first instants 64-bit microseconds hold, and what is past them.
+TEST(BoltTz, TimestampTextPastTheRange) {
+    const auto at = [](const char* t, const char* z, std::int64_t* us) {
+        return bolt::dtfmt::parse_timestamp_text(t, static_cast<std::uint32_t>(std::strlen(t)), zone(z), us);
+    };
+    std::int64_t us = 0;
+    ASSERT_TRUE(at("294247-01-10 04:00:54.775807", "UTC", &us));
+    EXPECT_EQ(us, INT64_MAX);
+    EXPECT_FALSE(at("294247-01-10 04:00:54.775808", "UTC", &us));
+    EXPECT_FALSE(at("294247-01-10 04:00:54", "-08:00", &us));
+    EXPECT_TRUE(at("-290308-12-22 00:00:00", "UTC", &us));
+    for (const char* t : {"294247-01-11", "300000-01-01", "999999-12-31 23:59:59", "-290308-12-20", "-999999-01-01"}) EXPECT_FALSE(at(t, "UTC", &us)) << t;
+}
+
 TEST(BoltDtfmt, CastsTextLikeSpark) {
     std::int64_t d = 0;
     ASSERT_TRUE(bolt::dtfmt::parse_date_text(" 2021-3-5 ", 10, &d));
