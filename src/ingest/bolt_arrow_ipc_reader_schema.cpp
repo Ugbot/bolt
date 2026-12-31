@@ -169,7 +169,7 @@ bool add(const IpcReadField* fields,std::uint32_t src,nr::NamedType& t,std::uint
     const IpcReadField& f=fields[src];
     nr::TypeNode& node=t.values.nodes[dst];node=nr::TypeNode{};
     nr::FieldMetadata& m=t.fields[dst];m=nr::FieldMetadata{};
-    node.type=f.physical_type;node.logical=BoltLogical::None;node.nullable=f.nullable?1:0;m.nullable=node.nullable;
+    node.type=f.physical_type;node.logical=BoltLogical::None;node.nullable=1;m.nullable=f.nullable?1:0;   // stored with a flag, declared as the field is
     if(!nr::set_field_name(&t,dst,f.name.data,f.name.size))return false;
     if(!nr::is_group(f.physical_type)){leaf_metadata(f,node,m);return true;}
     if(f.child_count>nr::kMaxNodes-t.values.n)return false;

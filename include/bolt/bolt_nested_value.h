@@ -155,7 +155,8 @@ inline int leaf_compare(const TypeNode& nd, const LeafView& a, const LeafView& b
     assert(!a.is_null && !b.is_null);
     switch (nd.type) {
         case BoltType::Int8: case BoltType::Int16: case BoltType::Int32: case BoltType::Int64:
-        case BoltType::Date32: case BoltType::Timestamp: case BoltType::Duration: {
+        case BoltType::Date32: case BoltType::Date64: case BoltType::Timestamp: case BoltType::TimestampNtz: case BoltType::Duration:
+        case BoltType::Decimal64: {
             int64_t x = 0, y = 0;
             if (a.len > 8 || b.len > 8) return 0;
             std::memcpy(&x, a.bytes, a.len); std::memcpy(&y, b.bytes, b.len);
@@ -170,6 +171,20 @@ inline int leaf_compare(const TypeNode& nd, const LeafView& a, const LeafView& b
             if (xn || yn) return xn == yn ? 0 : xn ? 1 : -1;
             return x < y ? -1 : x > y ? 1 : 0;
         }
+        case BoltType::UInt8: case BoltType::UInt16: case BoltType::UInt32: case BoltType::UInt64: {
+            uint64_t x = 0, y = 0;
+            if (a.len > 8 || b.len > 8) return 0;
+            std::memcpy(&x, a.bytes, a.len); std::memcpy(&y, b.bytes, b.len);
+            return x < y ? -1 : x > y ? 1 : 0;
+        }
+        case BoltType::Decimal128: {   // two's complement, low word first; one node has one scale
+            if (a.len != 16 || b.len != 16) return 0;
+            uint64_t xl, yl; int64_t xh, yh;
+            std::memcpy(&xl, a.bytes, 8); std::memcpy(&xh, a.bytes + 8, 8);
+            std::memcpy(&yl, b.bytes, 8); std::memcpy(&yh, b.bytes + 8, 8);
+            if (xh != yh) return xh < yh ? -1 : 1;
+            return xl < yl ? -1 : xl > yl ? 1 : 0;
+        }
         default: {
             const uint32_t m = a.len < b.len ? a.len : b.len;
             const int c = m ? std::memcmp(a.bytes, b.bytes, m) : 0;
@@ -177,6 +192,47 @@ inline int leaf_compare(const TypeNode& nd, const LeafView& a, const LeafView& b
             return a.len < b.len ? -1 : a.len > b.len ? 1 : 0;
         }
     }
+}
+
+namespace value_detail {
+// Both readers pass their value when the two are equal; the first difference ends the walk.
+inline int compare_at(TreeView t, uint32_t ni, detail::Reader* a, detail::Reader* b, uint32_t depth) noexcept {
+    assert(a != nullptr && b != nullptr);
+    if (depth > kMaxDepth || ni >= t.n) return 0;
+    const TypeNode& nd = t.nodes[ni];
+    const int x = open(nd, a), y = open(nd, b);
+    if (x != 1 || y != 1) return x < y ? -1 : x > y ? 1 : 0;
+    if (nd.type == BoltType::Struct) {
+        for (uint32_t k = 0; k < nd.n_children; ++k) {
+            const int c = compare_at(t, nd.first_child + k, a, b, depth + 1u);
+            if (c != 0) return c;
+        }
+        return 0;
+    }
+    if (nd.type == BoltType::List || nd.type == BoltType::Map) {
+        uint32_t na = 0, nb = 0;
+        if (!a->take(&na, 4u) || !b->take(&nb, 4u) || na > kMaxCount || nb > kMaxCount) return 0;
+        const uint32_t n = na < nb ? na : nb;
+        for (uint32_t e = 0; e < n; ++e) {
+            const int c = compare_at(t, nd.first_child, a, b, depth + 1u);
+            if (c != 0) return c;
+        }
+        return na < nb ? -1 : na > nb ? 1 : 0;
+    }
+    uint32_t la = nd.fixed_bytes, lb = nd.fixed_bytes;
+    if (la == 0u && (!a->take(&la, 4u) || !b->take(&lb, 4u))) return 0;
+    const LeafView va{false, a->p, la}, vb{false, b->p, lb};
+    if (!a->take(nullptr, la) || !b->take(nullptr, lb)) return 0;
+    return leaf_compare(nd, va, vb);
+}
+}  // namespace value_detail
+
+// Orders two values of node `ni`: NULL first; a struct by its fields in turn; a list or map by its elements in turn, a shorter
+// one before a longer one it starts.
+inline int value_compare(TreeView t, uint32_t ni, Span a, Span b) noexcept {
+    assert(ni < t.n);
+    detail::Reader x{a.p, a.p + a.len}, y{b.p, b.p + b.len};
+    return value_detail::compare_at(t, ni, &x, &y, 0u);
 }
 
 // ---- build ----------------------------------------------------------------------------------------------------------------
