@@ -3749,6 +3749,11 @@ target_link_libraries(test_bolt_int_math PRIVATE bolt::core GTest::gtest_main)
 bolt_apply_hardening(test_bolt_int_math)
 add_test(NAME test_bolt_int_math COMMAND test_bolt_int_math)
 
+add_executable(test_bolt_column_append test_bolt_column_append.cpp)
+target_link_libraries(test_bolt_column_append PRIVATE bolt::core GTest::gtest_main)
+bolt_apply_hardening(test_bolt_column_append)
+add_test(NAME test_bolt_column_append COMMAND test_bolt_column_append)
+
 add_executable(test_bolt_parquet_write_uint64 test_bolt_parquet_write_uint64.cpp)
 target_link_libraries(test_bolt_parquet_write_uint64 PRIVATE bolt::bolt GTest::gtest GTest::gtest_main)
 bolt_apply_hardening(test_bolt_parquet_write_uint64)
