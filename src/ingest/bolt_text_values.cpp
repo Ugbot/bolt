@@ -597,7 +597,7 @@ Target resolve(const Profile& p, const Guess& g) noexcept {
     using namespace looks;
     Target t{};
     if (p.seen == 0 || (p.seen & kText) != 0) return t;
-    if (p.seen == kBool) { t.type = BoltType::Int64; t.boolean = true; return t; }
+    if (p.seen == kBool) { t.type = g.narrow_bool ? BoltType::Bool : BoltType::Int64; t.boolean = !g.narrow_bool; return t; }
     if (p.seen == kObject || p.seen == kArray) { t.nested = p.seen == kObject ? Nest::Object : Nest::Array; return t; }
     if ((p.seen & ~kNumber) == 0) {
         const bool fraction = (p.seen & kFraction) != 0;

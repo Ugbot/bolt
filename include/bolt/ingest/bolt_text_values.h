@@ -77,6 +77,7 @@ struct Guess {                // what a reader takes for what
     bool loose = false;               // blanks around a number, 1d, timestamps such as 2024-1-5
     bool tight = false;               // DECIMAL with no more digits than were seen; else 18 or 38
     bool as_text = false;             // numbers and booleans are text
+    bool narrow_bool = false;         // a BOOLEAN is BoltType::Bool; else 0 and 1 in an Int64 lane
     bool dates = true;
     bool stamps = true;
     Rules rules{};

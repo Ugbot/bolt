@@ -136,3 +136,30 @@ TEST(GroupbyComp, AvgOverAnySplitEqualsOneFold) {
         EXPECT_LE(std::fabs(got - want), 1e-12 * std::fabs(want) + 1e-300) << "rep " << rep;
     }
 }
+
+TEST(GroupbyBits, AnySplitOfTheRowsFoldsToTheSameBits) {
+    uint64_t s = 987654321987ULL;
+    auto rnd = [&s] { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; };
+    const bolt::AggKind kinds[3] = {bolt::AggKind::BitAnd, bolt::AggKind::BitOr, bolt::AggKind::BitXor};
+    for (int rep = 0; rep < 300; ++rep) {
+        std::vector<int64_t> xs(1 + rnd() % 20);
+        for (auto& x : xs) x = static_cast<int64_t>(rnd() | rnd());
+        for (const bolt::AggKind k : kinds) {
+            EXPECT_TRUE(bolt::gb_kind_is_fold(k));
+            int64_t want = xs[0];
+            for (size_t i = 1; i < xs.size(); ++i)
+                want = k == bolt::AggKind::BitAnd ? (want & xs[i]) : k == bolt::AggKind::BitOr ? (want | xs[i]) : (want ^ xs[i]);
+            const size_t cut = rnd() % (xs.size() + 1);   // either part may be empty
+            Cell a, b;
+            for (size_t i = 0; i < xs.size(); ++i) {
+                Cell* d = i < cut ? &a : &b;
+                bolt::gb_fold_combine(k, bolt::BoltType::Int64, &d->c, &d->n, bolt::GbCell16{xs[i], 0}, 1);
+            }
+            bolt::gb_fold_combine(k, bolt::BoltType::Int64, &a.c, &a.n, b.c, b.n);
+            int64_t out = 0;
+            bolt::gb_fold_emit(k, bolt::BoltType::Int64, 0, 0, a.c, &a.n, &out, 0);
+            EXPECT_EQ(out, want) << "rep " << rep << " cut " << cut;
+            EXPECT_EQ(a.n, static_cast<int64_t>(xs.size()));
+        }
+    }
+}

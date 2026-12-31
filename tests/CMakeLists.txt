@@ -3743,3 +3743,8 @@ foreach(_bolt_t IN LISTS _bolt_dir_tests)
         endif()
     endif()
 endforeach()
+
+add_executable(test_bolt_int_math test_bolt_int_math.cpp)
+target_link_libraries(test_bolt_int_math PRIVATE bolt::core GTest::gtest_main)
+bolt_apply_hardening(test_bolt_int_math)
+add_test(NAME test_bolt_int_math COMMAND test_bolt_int_math)

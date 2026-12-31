@@ -659,6 +659,10 @@ enum class AggKind : uint8_t {
     SumComp   = 14,
     // The same cell, its answer divided by the folded count (PromQL avg over a compensated sum).
     AvgComp   = 15,
+    // Bitwise folds of an integer column (bolt_groupby_fold.inc).
+    BitAnd    = 16,
+    BitOr     = 17,
+    BitXor    = 18,
 };
 
 struct AggSpec {
@@ -1112,6 +1116,7 @@ BOLT_FORCE_INLINE GbCell16 agg_identity(AggKind k, BoltType t) noexcept {
         case AggKind::ByOrd: return GbCell16{0, 0};   // unset: counts[] == 0
         case AggKind::Product: case AggKind::TrySum:
         case AggKind::SumComp: case AggKind::AvgComp:
+        case AggKind::BitAnd: case AggKind::BitOr: case AggKind::BitXor:
         case AggKind::TryAvg: return GbCell16{0, 0};  // nothing folded: counts[] == 0
     }
     return GbCell16{0, 0};
@@ -1311,6 +1316,7 @@ inline bool window_has_null_key(const BoltColumn* keys, uint32_t n_keys,
 BOLT_FORCE_INLINE BoltType out_type(AggKind k, BoltType in) noexcept {
     if (k == AggKind::CountStar || k == AggKind::Count) return BoltType::Int64;
     if (k == AggKind::Product || k == AggKind::SumComp || k == AggKind::AvgComp) return BoltType::Float64;
+    if (k == AggKind::BitAnd || k == AggKind::BitOr || k == AggKind::BitXor) return BoltType::Int64;
     if (k == AggKind::TrySum || k == AggKind::TryAvg)
         return (k == AggKind::TryAvg || gb_agg_cell_is_d128(in)) ? BoltType::Decimal128 : BoltType::Int64;
     if (k == AggKind::Avg) {

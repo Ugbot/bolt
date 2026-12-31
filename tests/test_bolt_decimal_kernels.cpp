@@ -20,6 +20,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -96,16 +97,34 @@ bool oracle_keep(int op, int sign) noexcept {
     }
 }
 
-// Oracle filter: verbatim dense_filter_decimal_col semantics.
+// The magnitude of v * 10^k in 288 bits, by schoolbook steps of ten: no kernel under test takes part.
+struct Wide { uint32_t limb[9]; };
+Wide oracle_scaled(dec::Decimal128 v, int k) {
+    uint64_t lo = static_cast<uint64_t>(v.lo), hi = static_cast<uint64_t>(v.hi);
+    if (v.hi < 0) { lo = ~lo + 1u; hi = ~hi + (lo == 0 ? 1u : 0u); }
+    Wide w{{static_cast<uint32_t>(lo), static_cast<uint32_t>(lo >> 32), static_cast<uint32_t>(hi), static_cast<uint32_t>(hi >> 32), 0, 0, 0, 0, 0}};
+    for (int i = 0; i < k; ++i) {
+        uint64_t carry = 0;
+        for (uint32_t& l : w.limb) { carry += static_cast<uint64_t>(l) * 10u; l = static_cast<uint32_t>(carry); carry >>= 32; }
+    }
+    return w;
+}
+int oracle_cmp(dec::Decimal128 a, int sa, dec::Decimal128 b, int sb) {
+    const bool na = a.hi < 0, nb = b.hi < 0;
+    if (na != nb) return na ? -1 : 1;
+    const int t = sa > sb ? sa : sb;
+    const Wide x = oracle_scaled(a, t - sa), y = oracle_scaled(b, t - sb);
+    for (int i = 8; i >= 0; --i)
+        if (x.limb[i] != y.limb[i]) return (x.limb[i] < y.limb[i]) != na ? -1 : 1;
+    return 0;
+}
+
 int64_t oracle_filter_d128(const dec::Decimal128* a, uint8_t sa,
                            const dec::Decimal128* b, uint8_t sb,
                            int64_t n, int op, int32_t* out) {
-    const uint8_t t = (sa > sb) ? sa : sb;
     int64_t kept = 0;
     for (int64_t i = 0; i < n; ++i) {
-        const dec::Decimal128 x = dec::d128_rescale(a[i], sa, t);
-        const dec::Decimal128 y = dec::d128_rescale(b[i], sb, t);
-        if (oracle_keep(op, dec::d128_cmp(x, y))) out[kept++] = static_cast<int32_t>(i);
+        if (oracle_keep(op, oracle_cmp(a[i], sa, b[i], sb))) out[kept++] = static_cast<int32_t>(i);
     }
     return kept;
 }
@@ -284,6 +303,11 @@ void run_filter_case(uint8_t sa, uint8_t sb, uint64_t seed) {
     a.reserve(static_cast<size_t>(n));
     b.reserve(static_cast<size_t>(n));
     auto edges = edge_values();
+    const dec::Decimal128 most = dec::d128_sub(dec::d128_pow10(38), dec::d128_from_i64(1));
+    for (auto& e : edges) {   // a DECIMAL holds 38 digits
+        if (dec::d128_cmp(e, most) > 0) e = most;
+        if (dec::d128_cmp(e, dec::d128_neg(most)) < 0) e = dec::d128_neg(most);
+    }
     for (int64_t i = 0; i < n; ++i) {
         if (i < static_cast<int64_t>(edges.size())) {
             a.push_back(edges[static_cast<size_t>(i)]);
@@ -298,7 +322,7 @@ void run_filter_case(uint8_t sa, uint8_t sb, uint64_t seed) {
             // express b at scale sb of the same logical value when make_eq
             const int delta = static_cast<int>(sb) - static_cast<int>(sa);
             int64_t scaled = bv;
-            for (int d = 0; d < delta; ++d) scaled *= 10;
+            for (int d = 0; d < delta && d < 15; ++d) scaled *= 10;
             for (int d = 0; d > delta; --d) scaled /= 10;
             b.push_back(dec::d128_from_i64(make_eq ? scaled : bv));
         }
@@ -320,6 +344,7 @@ TEST(DecimalFilter, SameScaleAllOps)   { run_filter_case(2, 2, 21); }
 TEST(DecimalFilter, ScaleUpLhsAllOps)  { run_filter_case(0, 2, 22); }  // sa<sb
 TEST(DecimalFilter, ScaleUpRhsAllOps)  { run_filter_case(3, 1, 23); }  // sa>sb
 TEST(DecimalFilter, ZeroScaleVsLarge)  { run_filter_case(0, 6, 24); }
+TEST(DecimalFilter, ScalesFarApart)    { run_filter_case(0, 18, 25); run_filter_case(2, 21, 26); run_filter_case(38, 0, 27); run_filter_case(30, 5, 28); }
 
 TEST(DecimalFilter, EmptyAndTiny) {
     dec::Decimal128 a1 = dec::d128_from_i64(5);
@@ -331,6 +356,47 @@ TEST(DecimalFilter, EmptyAndTiny) {
     EXPECT_EQ(out[0], 0);
     // gt: 5.0 > 5.0 false.
     EXPECT_EQ(dec::d128_filter_cmp_col(&a1, 0, &b1, 1, 1, 4, out), 0);
+}
+
+// Two scales far apart, or a value past 64 bits: the side scaled up may not fit in 128 bits, and the comparison still holds
+// (G2CHK-1497: 2^64 - 1 > 2.5 at 19 places was false).
+TEST(DecimalFilter, ScaledPast128BitsAllOps) {
+    const dec::Decimal128 past64{-1, 0};                                              // 2^64 - 1
+    const dec::Decimal128 most = dec::d128_sub(dec::d128_pow10(38), dec::d128_from_i64(1));   // 38 nines
+    const std::vector<dec::Decimal128> whole{past64, dec::d128_neg(past64), most, dec::d128_neg(most), dec::d128_from_i64(0),
+        dec::d128_from_i64(1), dec::d128_from_i64(-1), dec::d128_from_i64(INT64_MAX), dec::d128_from_i64(INT64_MIN), dec::d128_from_i64(3)};
+    const int64_t n = static_cast<int64_t>(whole.size());
+    const auto keep = [](int op, int c) {
+        return op == 0 ? c == 0 : op == 1 ? c != 0 : op == 2 ? c < 0 : op == 3 ? c <= 0 : op == 4 ? c > 0 : c >= 0;
+    };
+    for (const int scale : {1, 18, 19, 20, 30, 37}) {
+        // 2.5 at that scale
+        const dec::Decimal128 near = dec::d128_mul(dec::d128_from_i64(25), dec::d128_pow10(scale - 1));
+        const std::vector<dec::Decimal128> fine(static_cast<size_t>(n), near);
+        std::vector<int> want;
+        for (const auto& w : whole) want.push_back(oracle_cmp(w, 0, near, scale));
+        std::vector<int32_t> sel(static_cast<size_t>(n)), out(static_cast<size_t>(n)); std::vector<int64_t> mask(static_cast<size_t>(n));
+        for (int64_t i = 0; i < n; ++i) sel[static_cast<size_t>(i)] = static_cast<int32_t>(i);
+        for (int op = 0; op < 6; ++op) {
+            for (const bool flipped : {false, true}) {
+                const auto* a = flipped ? fine.data() : whole.data(); const auto* b = flipped ? whole.data() : fine.data();
+                const int sa = flipped ? scale : 0, sb = flipped ? 0 : scale;
+                std::vector<int32_t> rows;
+                for (int64_t i = 0; i < n; ++i) {
+                    const int c = flipped ? -want[static_cast<size_t>(i)] : want[static_cast<size_t>(i)];
+                    EXPECT_EQ(dec::d128_cmp_scaled(a[i], sa, b[i], sb), c) << scale << ' ' << i;
+                    if (keep(op, c)) rows.push_back(static_cast<int32_t>(i));
+                }
+                dec::d128_cmp_col(a, sa, b, sb, n, op, mask.data());
+                for (int64_t i = 0; i < n; ++i)
+                    EXPECT_EQ(mask[static_cast<size_t>(i)] != 0, std::find(rows.begin(), rows.end(), i) != rows.end()) << scale << ' ' << op << ' ' << i;
+                ASSERT_EQ(dec::d128_filter_cmp_col(a, sa, b, sb, n, op, out.data()), static_cast<int64_t>(rows.size())) << scale << ' ' << op;
+                EXPECT_TRUE(std::equal(rows.begin(), rows.end(), out.begin()));
+                ASSERT_EQ(dec::d128_filter_cmp_col_selected(a, sa, b, sb, sel.data(), n, op, out.data()), static_cast<int64_t>(rows.size()));
+                EXPECT_TRUE(std::equal(rows.begin(), rows.end(), out.begin()));
+            }
+        }
+    }
 }
 
 TEST(DecimalFilter, SelectedSparseAllOps) {

@@ -156,6 +156,24 @@ inline bool diff_local_us(AddUnit u, std::int64_t a, std::int64_t b, std::int64_
     return true;
 }
 
+// How many boundaries of the unit lie between `a` and `b` (23:59 to 00:01 is one day); a week is seven whole days.
+inline bool diff_boundaries_us(AddUnit u, std::int64_t a, std::int64_t b, std::int64_t* out) noexcept {
+    assert(out != nullptr);
+    if (is_clock_unit(u)) {
+        const std::int64_t w = clock_unit_micros(u);
+        return !__builtin_sub_overflow(tz::floor_div(b, w), tz::floor_div(a, w), out);
+    }
+    const std::int64_t da = tz::floor_div(a, kMicrosPerDay), db = tz::floor_div(b, kMicrosPerDay);
+    if (u == AddUnit::Day || u == AddUnit::Week) { *out = (db - da) / (u == AddUnit::Week ? 7 : 1); return true; }
+    if (da < -kMaxAbsDays || da > kMaxAbsDays || db < -kMaxAbsDays || db > kMaxAbsDays) return false;
+    std::int32_t y1 = 0, m1 = 0, d1 = 0, y2 = 0, m2 = 0, d2 = 0;
+    ymd_from_days(da, &y1, &m1, &d1);
+    ymd_from_days(db, &y2, &m2, &d2);
+    const std::int64_t n = u == AddUnit::Year ? 12 : u == AddUnit::Quarter ? 3 : 1;
+    *out = tz::floor_div(std::int64_t{y2} * 12 + m2 - 1, n) - tz::floor_div(std::int64_t{y1} * 12 + m1 - 1, n);
+    return true;
+}
+
 // English short names (java TextStyle.SHORT, Locale.ENGLISH).
 inline const char* short_day_name(std::int32_t iso_dow) noexcept {   // 1 = Monday
     static constexpr const char* kD[7] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
