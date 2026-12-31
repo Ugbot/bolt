@@ -41,6 +41,11 @@ Error field_type(const char* fmt,ImportField& f) noexcept {
         }
         return Error::Ok;
     }
+    if (n==2 && fmt[0]=='v') {   // utf8_view, binary_view
+        if (fmt[1]!='u' && fmt[1]!='z') return Error::Unsupported;
+        f.field.type=fmt[1]=='u'?BoltType::Utf8:BoltType::Binary;f.view=true;
+        return Error::Ok;
+    }
     if (n>2 && fmt[0]=='w' && fmt[1]==':') {   // fixed_size_binary (G2CHK-966)
         std::uint32_t w=0;
         for (std::uint32_t i=2;i<n;++i) {
@@ -119,6 +124,43 @@ std::int64_t offset_at(const ArrowArray& a,bool large,std::uint64_t i) noexcept 
     return result;
 }
 struct ColumnPlan { std::uint64_t start=0,bytes=0,nulls=0; };
+// One 16-byte Arrow view: up to 12 bytes inline, else a place in one of the
+// data buffers. Buffers: validity, views, the data buffers, their lengths.
+struct ArrowView { std::int32_t length; std::uint8_t text[4]; std::int32_t buffer,offset; };
+static_assert(sizeof(ArrowView)==16);
+ArrowView view_at(const ArrowArray& a,std::uint64_t i) noexcept {
+    ArrowView v;std::memcpy(&v,static_cast<const std::uint8_t*>(a.buffers[1])+i*16,16);return v;
+}
+const std::uint8_t* view_bytes(const ArrowArray& a,std::uint64_t i,const ArrowView& v) noexcept {
+    assert(v.length>=0);
+    return v.length<=12 ? static_cast<const std::uint8_t*>(a.buffers[1])+i*16+4
+                        : static_cast<const std::uint8_t*>(a.buffers[2+v.buffer])+v.offset;
+}
+Error charge_variable(const ImportField& f,std::uint64_t rows,std::uint64_t bytes,std::uint64_t& total) noexcept {
+    assert(bytes<=INT32_MAX); assert(f.field.type==BoltType::Utf8 || f.field.type==BoltType::Binary);
+    if (!charge(total,bytes,2) || !charge(total,(rows+1)*4,2) || !charge(total,sizeof(BoltColumn),2)) return Error::Limit;
+    return f.field.type==BoltType::Utf8 && !charge(total,rows*sizeof(StringView),2) ? Error::Limit : Error::Ok;
+}
+Error plan_views(const ImportField& f,const ArrowArray& a,std::uint64_t rows,ColumnPlan& p,std::uint64_t& charge_bytes) noexcept {
+    assert(f.view); assert(a.n_buffers>=3);
+    const std::int64_t n_data=a.n_buffers-3;
+    if (p.start+rows>SIZE_MAX/16 || (rows && !span(a.buffers[1],(p.start+rows)*16))) return Error::Invalid;
+    const auto* sizes=static_cast<const std::uint8_t*>(a.buffers[a.n_buffers-1]);
+    if (n_data && !span(sizes,static_cast<std::uint64_t>(n_data)*8)) return Error::Invalid;
+    for (std::uint64_t i=0;i<rows;++i) {
+        if (!valid_bit(a,p.start+i)) continue;
+        const ArrowView v=view_at(a,p.start+i);
+        if (v.length<0) return Error::Invalid;
+        if (v.length>12) {
+            if (v.buffer<0 || v.buffer>=n_data || v.offset<0 || a.buffers[2+v.buffer]==nullptr) return Error::Invalid;
+            std::int64_t size=0;std::memcpy(&size,sizes+static_cast<std::uint64_t>(v.buffer)*8,8);
+            if (static_cast<std::int64_t>(v.offset)+v.length>size) return Error::Invalid;
+        }
+        if (static_cast<std::uint64_t>(v.length)>INT32_MAX-p.bytes) return Error::Limit;
+        p.bytes+=static_cast<std::uint64_t>(v.length);
+    }
+    return charge_variable(f,rows,p.bytes,charge_bytes);
+}
 Error plan_column(const ImportField& f,const ArrowArray* a,std::uint64_t parent,
                   std::uint64_t rows,ColumnPlan& p,std::uint64_t& charge_bytes) noexcept {
     assert(rows<=INT32_MAX); assert(f.field.type!=BoltType::NA);
@@ -128,7 +170,8 @@ Error plan_column(const ImportField& f,const ArrowArray* a,std::uint64_t parent,
         static_cast<std::uint64_t>(a->offset)>static_cast<std::uint64_t>(INT64_MAX)-parent-rows) return Error::Invalid;
     p.start=static_cast<std::uint64_t>(a->offset)+parent;
     const bool fixed=f.fixed_width!=0;
-    if (a->n_buffers!=(variable(f) && !fixed?3:2) || !a->buffers) return Error::Invalid;
+    if (f.view ? a->n_buffers<3 : a->n_buffers!=(variable(f) && !fixed?3:2)) return Error::Invalid;
+    if (!a->buffers) return Error::Invalid;
     if (!a->buffers[0] && a->null_count>0) return Error::Invalid;
     if (a->buffers[0] && !span(a->buffers[0],(p.start+rows+7)/8)) return Error::Invalid;
     for (std::uint64_t i=0;i<rows;++i) p.nulls+=valid_bit(*a,p.start+i)?0u:1u;
@@ -147,11 +190,9 @@ Error plan_column(const ImportField& f,const ArrowArray* a,std::uint64_t parent,
         const std::uint64_t per=f.uuid?36u:w;
         if (rows-p.nulls>(INT32_MAX/per)) return Error::Limit;
         p.bytes=(rows-p.nulls)*per;
-        if (!charge(charge_bytes,p.bytes,2) || !charge(charge_bytes,(rows+1)*4,2) ||
-            !charge(charge_bytes,sizeof(BoltColumn),2)) return Error::Limit;
-        if (f.field.type==BoltType::Utf8 && !charge(charge_bytes,rows*sizeof(StringView),2)) return Error::Limit;
-        return Error::Ok;
+        return charge_variable(f,rows,p.bytes,charge_bytes);
     }
+    if (f.view) return plan_views(f,*a,rows,p,charge_bytes);
     const auto width=f.large_offsets?8u:4u;
     if (p.start+rows+1>SIZE_MAX/width || !span(a->buffers[1],(p.start+rows+1)*width)) return Error::Invalid;
     auto prior=offset_at(*a,f.large_offsets,p.start); if (prior<0) return Error::Invalid;
@@ -162,10 +203,7 @@ Error plan_column(const ImportField& f,const ArrowArray* a,std::uint64_t parent,
         prior=end;
     }
     if (p.bytes && !span(a->buffers[2],static_cast<std::uint64_t>(prior))) return Error::Invalid;
-    if (!charge(charge_bytes,p.bytes,2) || !charge(charge_bytes,(rows+1)*4,2) ||
-        !charge(charge_bytes,sizeof(BoltColumn),2)) return Error::Limit;
-    if (f.field.type==BoltType::Utf8 && !charge(charge_bytes,rows*sizeof(StringView),2)) return Error::Limit;
-    return Error::Ok;
+    return charge_variable(f,rows,p.bytes,charge_bytes);
 }
 // Canonical lowercase 8-4-4-4-12 text of 16 UUID bytes.
 void uuid_text(const std::uint8_t* b,std::uint8_t* out) noexcept {
@@ -206,7 +244,15 @@ Error copy_column(const ImportField& f,const ArrowArray& a,const ColumnPlan& p,
             }
             offsets[i+1]=static_cast<std::int32_t>(used);
         }
-        for (std::uint64_t i=0;i<rows && f.fixed_width==0;++i) {
+        for (std::uint64_t i=0;i<rows && f.view;++i) {
+            if (valid_bit(a,p.start+i)) {
+                const ArrowView v=view_at(a,p.start+i);
+                std::memcpy(data+used,view_bytes(a,p.start+i,v),static_cast<std::size_t>(v.length));
+                used+=static_cast<std::uint64_t>(v.length);
+            }
+            offsets[i+1]=static_cast<std::int32_t>(used);
+        }
+        for (std::uint64_t i=0;i<rows && f.fixed_width==0 && !f.view;++i) {
             const auto b=offset_at(a,f.large_offsets,p.start+i),e=offset_at(a,f.large_offsets,p.start+i+1);
             if (valid_bit(a,p.start+i) && e>b) { std::memcpy(data+used,static_cast<const std::uint8_t*>(a.buffers[2])+b,static_cast<std::size_t>(e-b));used+=static_cast<std::uint64_t>(e-b); }
             offsets[i+1]=static_cast<std::int32_t>(used);
@@ -215,6 +261,7 @@ Error copy_column(const ImportField& f,const ArrowArray& a,const ColumnPlan& p,
             BoltColumn::make_flat(data,nullptr,0,BoltType::Utf8)) :
             BoltColumn::make_var_binary(data,p.nulls?bits:nullptr,offsets,static_cast<std::int64_t>(rows),f.field.type,&arena);
         if (out.type==BoltType::NA) return Error::Allocation;
+        assert(used==p.bytes);
         out.stats.total_string_bytes=static_cast<std::uint32_t>(used);
     }
     out.decimal_scale=f.field.decimal_scale;out.stats.null_count=static_cast<std::uint32_t>(p.nulls);return Error::Ok;

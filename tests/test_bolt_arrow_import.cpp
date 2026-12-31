@@ -72,6 +72,58 @@ TEST(ArrowImport, BinaryLargeOffsetsFlatUtf8AndEmptyTypedStream) {
         EXPECT_EQ(batch.num_rows,0);EXPECT_EQ(batch.num_cols,1u);
     }
 }
+// polars and pyarrow's string_view: views over any number of data buffers.
+struct View { std::int32_t length; char text[4]; std::int32_t buffer,offset; };
+View short_view(const char* s) {
+    View v{};v.length=static_cast<std::int32_t>(std::strlen(s));EXPECT_LE(v.length,12);
+    std::memcpy(reinterpret_cast<char*>(&v)+4,s,static_cast<std::size_t>(v.length));return v;
+}
+struct Views {
+    const std::string a="a value of more than twelve bytes",b="xx and this one in the second buffer";
+    std::int64_t sizes[2]{static_cast<std::int64_t>(a.size()),static_cast<std::int64_t>(b.size())};
+    View views[7]{short_view("skipped"),short_view(""),short_view("twelve bytes"),
+        {static_cast<std::int32_t>(a.size()),{'a',' ','v','a'},0,0},{999,{},7,-5},{33,{'a','n','d',' '},1,3},short_view("last")};
+    std::uint8_t valid[1]{0x6f};   // row 4 is null: what its view says is never read
+    const void* buffers[5]{valid,views,a.data(),b.data(),sizes};
+    Fixture f{"vu",nullptr,6};
+    Views() { f.column.offset=1;f.column.length=6;f.column.null_count=1;f.column.n_buffers=5;f.column.buffers=buffers; }
+    ar::ImportError run(bolt::Arena* scratch,bolt::Arena* to,bolt::BoltBatch& out) {
+        ar::ImportState state{};
+        const auto e=ar::import_begin(&f.schema,{},scratch,state);if (e!=ar::ImportError::Ok) return e;
+        const auto d=ar::import_append(state,&f.array);if (d!=ar::ImportError::Ok) return d;
+        return ar::import_finish(state,to,out);
+    }
+};
+TEST(ArrowImport, ViewsInlineAndInSeveralBuffers) {
+    for (const char* format:{"vz"}) {
+        Views w;w.f.leaf.format=format;bolt::Arena scratch,destination;bolt::BoltBatch out{};
+        ASSERT_EQ(w.run(&scratch,&destination,out),ar::ImportError::Ok);
+        ASSERT_EQ(out.num_rows,6);
+        EXPECT_EQ(out.col(0).type,format[1]=='u'?bolt::BoltType::Utf8:bolt::BoltType::Binary);
+        const std::string want[6]{"","twelve bytes",w.a,"",w.b.substr(3),"last"};
+        for (std::int64_t r=0;r<6;++r) {
+            EXPECT_EQ(out.col(0).is_null(r),r==3);if (r==3) continue;
+            const std::uint8_t* p=nullptr;std::int32_t n=0;out.col(0).utf8_at(r,&p,&n);
+            EXPECT_EQ(std::string(reinterpret_cast<const char*>(p),static_cast<std::size_t>(n)),want[r]) << r;
+        }
+    }
+}
+TEST(ArrowImport, ViewsOutsideTheirBuffersAreRefused) {
+    const auto refused=[](auto&& change) {
+        Views w;change(w);bolt::Arena scratch,destination;bolt::BoltBatch out{};
+        return w.run(&scratch,&destination,out)==ar::ImportError::Invalid;
+    };
+    EXPECT_FALSE(refused([](Views&) {}));
+    EXPECT_TRUE(refused([](Views& w) { w.views[3].length+=1; }));     // one byte past its buffer
+    EXPECT_TRUE(refused([](Views& w) { w.views[5].offset+=1; }));
+    EXPECT_TRUE(refused([](Views& w) { w.views[3].offset=-1; }));
+    EXPECT_TRUE(refused([](Views& w) { w.views[5].buffer=2; }));
+    EXPECT_TRUE(refused([](Views& w) { w.views[5].buffer=-1; }));
+    EXPECT_TRUE(refused([](Views& w) { w.views[1].length=-1; }));
+    EXPECT_TRUE(refused([](Views& w) { w.buffers[3]=nullptr; }));
+    EXPECT_TRUE(refused([](Views& w) { w.buffers[4]=nullptr; }));
+    EXPECT_TRUE(refused([](Views& w) { w.f.column.n_buffers=2; }));
+}
 TEST(ArrowImport, BooleanFloatDecimalAndTemporalMetadata) {
     std::uint8_t bits[]{177,1};Fixture f{"b",bits,3};f.column.offset=4;
     bolt::Arena scratch,destination;ar::ImportState state{};
@@ -96,7 +148,7 @@ TEST(ArrowImport, BooleanFloatDecimalAndTemporalMetadata) {
 }
 TEST(ArrowImport, UnsupportedAndMalformedShapesPreserveOutput) {
     std::int64_t value=1;Fixture f{"l",&value,1};
-    for (const char* format:{"+l","tsx:UTC","d:0,0","d:39,0","d:3,-1","d:3,4","d:3,1,256","vu","w:0","w:","w:4x"}) {
+    for (const char* format:{"+l","tsx:UTC","d:0,0","d:39,0","d:3,-1","d:3,4","d:3,1,256","v","vx","w:0","w:","w:4x"}) {
         f.leaf.format=format;bolt::Arena scratch;ar::ImportState state{};
         EXPECT_EQ(ar::import_begin(&f.schema,{},&scratch,state),ar::ImportError::Unsupported);
     }
