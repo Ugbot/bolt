@@ -325,6 +325,49 @@ BOLT_FORCE_INLINE int d128_cmp(Decimal128 a, Decimal128 b) noexcept {
     return (alo == blo) ? 0 : ((alo < blo) ? -1 : 1);
 }
 
+// v * 10^k, k >= 0; past 128 bits the largest value of its sign, which is past every DECIMAL(38) as the product was.
+BOLT_FORCE_INLINE Decimal128 d128_upscale_sat(Decimal128 v, int k) noexcept {
+    assert(k >= 0 && k <= 38);
+    Decimal128 r{};
+    if (d128_mul_checked(v, d128_pow10(k), &r)) return r;
+    return v.hi < 0 ? Decimal128{0, INT64_MIN} : Decimal128{-1, INT64_MAX};
+}
+
+// a of scale sa against b of scale sb, for any two scales.
+BOLT_FORCE_INLINE int d128_cmp_scaled(Decimal128 a, int sa, Decimal128 b, int sb) noexcept {
+    assert(sa >= 0 && sb >= 0);
+    if (sa < sb) return d128_cmp(d128_upscale_sat(a, sb - sa), b);
+    return d128_cmp(a, d128_upscale_sat(b, sa - sb));
+}
+
+// Of two scales this near, a value that fits in 64 bits stays inside 128 when it is scaled up (2^63 * 10^18 < 2^127).
+BOLT_FORCE_INLINE bool d128_upscale_quick(int sa, int sb) noexcept { return (sa > sb ? sa - sb : sb - sa) <= 18; }
+
+// 0 when v fits in 64 bits.
+BOLT_FORCE_INLINE uint64_t d128_past_i64(Decimal128 v) noexcept { return static_cast<uint64_t>(v.hi ^ (v.lo >> 63)); }
+
+inline bool d128_any_past_i64(const Decimal128* BOLT_RESTRICT a, int64_t n) noexcept {
+    uint64_t past = 0;
+    for (int64_t i = 0; i < n; ++i) past |= d128_past_i64(a[i]);
+    return past != 0;
+}
+
+inline bool d128_any_past_i64(const Decimal128* BOLT_RESTRICT a, const int32_t* BOLT_RESTRICT sel, int64_t n) noexcept {
+    uint64_t past = 0;
+    for (int64_t i = 0; i < n; ++i) past |= d128_past_i64(a[sel[i]]);
+    return past != 0;
+}
+
+// Branchless op→keep fold; `op` is loop-invariant at every call site, so the
+// (op==K) guards hoist and only the selected predicate survives.
+BOLT_FORCE_INLINE int d128_keep(int op, int c) noexcept {
+    assert(op >= 0 && op <= 5);
+    assert(c >= -1 && c <= 1);
+    return ((op == 0) & (c == 0)) | ((op == 1) & (c != 0)) |
+           ((op == 2) & (c <  0)) | ((op == 3) & (c <= 0)) |
+           ((op == 4) & (c >  0)) | ((op == 5) & (c >= 0));
+}
+
 // Cold exact-IO validation. Mantissas must fit the declared base-10 precision.
 inline bool d128_column_fits_precision(const Decimal128* values,int64_t n,
     const uint8_t* validity,int64_t validity_offset,uint8_t precision) noexcept {
@@ -652,6 +695,13 @@ inline void d128_cmp_col(const Decimal128* BOLT_RESTRICT a, int sa,
     assert((a != nullptr && b != nullptr && out != nullptr) || n == 0);
     assert(n >= 0 && op >= 0 && op <= 5);
     const int t = (sa > sb) ? sa : sb;
+    if (sa != sb && (!d128_upscale_quick(sa, sb) || d128_any_past_i64(sa < sb ? a : b, n))) {
+        for (int64_t i = 0; i < n; ++i) {
+            const int c = d128_cmp_scaled(a[i], sa, b[i], sb);
+            out[i] = static_cast<int64_t>(d128_keep(op, c));
+        }
+        return;
+    }
     // BRANCH-FREE: `op` is loop-invariant, so the (op==K) guards fold to compile-
     // time constants and only the selected predicate survives — no per-row branch.
     for (int64_t i = 0; i < n; ++i) {
@@ -802,16 +852,6 @@ inline void d128_mul_lit(const Decimal128* BOLT_RESTRICT a, int64_t n,
 // rescaling entirely (the dominant TPC-H case).
 // op encoding (matches d128_cmp_col): 0=eq 1=ne 2=lt 3=le 4=gt 5=ge.
 
-// Branchless op→keep fold; `op` is loop-invariant at every call site, so the
-// (op==K) guards hoist and only the selected predicate survives.
-BOLT_FORCE_INLINE int d128_keep(int op, int c) noexcept {
-    assert(op >= 0 && op <= 5);
-    assert(c >= -1 && c <= 1);
-    return ((op == 0) & (c == 0)) | ((op == 1) & (c != 0)) |
-           ((op == 2) & (c <  0)) | ((op == 3) & (c <= 0)) |
-           ((op == 4) & (c >  0)) | ((op == 5) & (c >= 0));
-}
-
 // Dense input → selection vector. Returns the number of rows kept.
 inline int64_t d128_filter_cmp_col(const Decimal128* BOLT_RESTRICT a, uint8_t sa,
                                    const Decimal128* BOLT_RESTRICT b, uint8_t sb,
@@ -825,6 +865,11 @@ inline int64_t d128_filter_cmp_col(const Decimal128* BOLT_RESTRICT a, uint8_t sa
         for (int64_t i = 0; i < n; ++i) {
             out_sel[kept] = static_cast<int32_t>(i);
             kept += static_cast<int64_t>(d128_keep(op, d128_cmp(a[i], b[i])));
+        }
+    } else if (!d128_upscale_quick(sa, sb) || d128_any_past_i64(sa < sb ? a : b, n)) {
+        for (int64_t i = 0; i < n; ++i) {
+            out_sel[kept] = static_cast<int32_t>(i);
+            kept += static_cast<int64_t>(d128_keep(op, d128_cmp_scaled(a[i], sa, b[i], sb)));
         }
     } else if (sa < sb) {  // only `a` up-scales; multiplier hoisted
         const Decimal128 m = d128_pow10(static_cast<int>(sb) - static_cast<int>(sa));
@@ -861,6 +906,12 @@ inline int64_t d128_filter_cmp_col_selected(
             const int32_t r = sel[i];
             out_sel[kept] = r;
             kept += static_cast<int64_t>(d128_keep(op, d128_cmp(a[r], b[r])));
+        }
+    } else if (!d128_upscale_quick(sa, sb) || d128_any_past_i64(sa < sb ? a : b, sel, sel_n)) {
+        for (int64_t i = 0; i < sel_n; ++i) {
+            const int32_t r = sel[i];
+            out_sel[kept] = r;
+            kept += static_cast<int64_t>(d128_keep(op, d128_cmp_scaled(a[r], sa, b[r], sb)));
         }
     } else if (sa < sb) {
         const Decimal128 m = d128_pow10(static_cast<int>(sb) - static_cast<int>(sa));

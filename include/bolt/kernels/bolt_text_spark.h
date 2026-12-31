@@ -386,6 +386,17 @@ inline void split_part(const char* s, uint32_t slen, const char* d, uint32_t dle
     *e = at < 0 ? slen : static_cast<uint32_t>(at);
 }
 
+// The n-th code point of s as a byte range, negative n from the end; empty when there is none.
+inline void unit_at(const char* s, uint32_t slen, int64_t n, uint32_t* b, uint32_t* e) noexcept {
+    assert(b != nullptr && e != nullptr);
+    *b = *e = 0;
+    const int64_t have = utf8_chars(s, slen);
+    if (n == 0 || n > have || n < -have) return;
+    const int64_t at = n > 0 ? n - 1 : have + n;
+    *b = left_bytes(s, slen, at);
+    *e = *b + left_bytes(s + *b, slen - *b, 1);
+}
+
 // find_in_set(str, list): 1-based index of an exact element of the comma list, 0 when
 // absent or when `str` itself contains a comma.
 inline int32_t find_in_set(const char* m, uint32_t mlen, const char* list, uint32_t llen) noexcept {

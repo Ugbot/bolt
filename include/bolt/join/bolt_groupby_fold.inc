@@ -17,6 +17,7 @@
 //             sum to -2.25, never 0). An infinite sum answers itself (neumaier_result).
 //   AvgComp : the SumComp state divided by the folded count at the end; a sum that left double range answers
 //             +-Inf (Prometheus's incremental mean can recover there; a partial merge cannot).
+//   BitAnd / BitOr / BitXor : the bitwise fold of the integers, 64 bits wide.
 //   TryAvg  : the TrySum d128 state; the result is Spark's decimal average,
 //             sum / count rounded HALF_UP to the output scale, NULL past 38
 //             digits (DecimalDivideWithOverflowCheck with nullOnOverflow).
@@ -25,8 +26,12 @@ inline constexpr int64_t kGbFoldOverflow = -1;   // counts[]: the sum overflowed
 
 BOLT_FORCE_INLINE bool gb_kind_is_comp(AggKind k) noexcept { return k == AggKind::SumComp || k == AggKind::AvgComp; }
 
+BOLT_FORCE_INLINE bool gb_kind_is_bit(AggKind k) noexcept {
+    return k == AggKind::BitAnd || k == AggKind::BitOr || k == AggKind::BitXor;
+}
+
 BOLT_FORCE_INLINE bool gb_kind_is_fold(AggKind k) noexcept {
-    return k == AggKind::Product || k == AggKind::TrySum || k == AggKind::TryAvg || gb_kind_is_comp(k);
+    return k == AggKind::Product || k == AggKind::TrySum || k == AggKind::TryAvg || gb_kind_is_comp(k) || gb_kind_is_bit(k);
 }
 
 namespace gb_fold {
@@ -144,6 +149,12 @@ inline void gb_fold_combine(AggKind k, BoltType t, GbCell16* d, int64_t* dc, GbC
     assert(d != nullptr && dc != nullptr && *dc >= kGbFoldOverflow && sc >= kGbFoldOverflow);
     if (sc == 0 || *dc == kGbFoldOverflow) return;
     if (sc == kGbFoldOverflow) { *dc = kGbFoldOverflow; return; }
+    if (gb_kind_is_bit(k)) {
+        assert(is_integer(t));
+        d->a = *dc == 0 ? s.a : k == AggKind::BitAnd ? (d->a & s.a) : k == AggKind::BitOr ? (d->a | s.a) : (d->a ^ s.a);
+        *dc += sc;
+        return;
+    }
     if (k == AggKind::SumComp) {
         assert(t == BoltType::Float64);
         if (*dc == 0) { *d = s; *dc = sc; return; }   // the first value is the sum: -0.0 stays -0.0
@@ -225,6 +236,7 @@ inline void gb_fold_merge(GroupbyTypedState* dst, uint32_t dslot, const GroupbyT
 BOLT_FORCE_INLINE BoltType gb_fold_out_type(AggKind k, BoltType in) noexcept {
     assert(gb_kind_is_fold(k));
     if (k == AggKind::Product || gb_kind_is_comp(k)) return BoltType::Float64;
+    if (gb_kind_is_bit(k)) return BoltType::Int64;
     if (k == AggKind::TryAvg || gb_detail::gb_agg_cell_is_d128(in)) return BoltType::Decimal128;
     return BoltType::Int64;
 }
