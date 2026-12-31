@@ -2262,6 +2262,13 @@ if(BOLT_BUILD_INGEST)
     add_test(NAME test_bolt_arrow_ipc_reader COMMAND test_bolt_arrow_ipc_reader)
 
 
+    foreach(_text_test IN ITEMS test_bolt_csv_split test_bolt_json_rows test_bolt_json_shape test_bolt_json_nested test_bolt_text_values test_bolt_round_printed)
+        add_executable(${_text_test} ${_text_test}.cpp)
+        target_link_libraries(${_text_test} PRIVATE bolt::bolt bolt::ingest GTest::gtest GTest::gtest_main)
+        bolt_apply_hardening(${_text_test})
+        add_test(NAME ${_text_test} COMMAND ${_text_test})
+    endforeach()
+
     add_executable(test_bolt_protobuf test_bolt_protobuf.cpp)
     target_link_libraries(test_bolt_protobuf
         PRIVATE bolt::bolt bolt::ingest GTest::gtest GTest::gtest_main)
@@ -3510,6 +3517,11 @@ add_executable(test_bolt_udp_nonblocking test_bolt_udp_nonblocking.cpp)
 target_link_libraries(test_bolt_udp_nonblocking PRIVATE bolt::net GTest::gtest_main)
 bolt_apply_hardening(test_bolt_udp_nonblocking)
 add_test(NAME test_bolt_udp_nonblocking COMMAND test_bolt_udp_nonblocking)
+
+add_executable(test_bolt_wal_frag test_bolt_wal_frag.cpp)
+target_link_libraries(test_bolt_wal_frag PRIVATE bolt::net GTest::gtest_main)
+bolt_apply_hardening(test_bolt_wal_frag)
+add_test(NAME test_bolt_wal_frag COMMAND test_bolt_wal_frag)
 
 add_executable(test_bolt_http_response_head test_bolt_http_response_head.cpp)
 target_link_libraries(test_bolt_http_response_head PRIVATE bolt::bolt GTest::gtest_main)

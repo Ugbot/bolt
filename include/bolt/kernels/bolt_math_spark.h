@@ -18,6 +18,7 @@
 #include "bolt/kernels/bolt_fdlibm_explog.h"
 #include "bolt/kernels/bolt_fdlibm_trig.h"
 #include "bolt/kernels/bolt_libm_f64.h"
+#include "bolt/kernels/bolt_round_printed.h"
 
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -98,53 +99,7 @@ inline double hypot_spark(double x, double y) noexcept { return fd::Hypot::compu
 // ---- bround -----------------------------------------------------------------------------------
 
 // BigDecimal(shortest decimal text of x).setScale(scale, HALF_EVEN).toDouble, as Spark's bround over DOUBLE.
-inline double bround_f64(double x, std::int32_t scale) noexcept {
-    if (x == 0.0) return 0.0;   // BigDecimal has no negative zero
-    if (!std::isfinite(x)) return x;
-    char buf[40];
-    const auto r = std::to_chars(buf, buf + sizeof buf, std::fabs(x), std::chars_format::scientific);
-    if (r.ec != std::errc()) return x;
-    *r.ptr = '\0';
-    char dig[32];
-    std::int32_t nd = 0, e10 = 0;
-    const char* p = buf;
-    for (; p < r.ptr && *p != 'e'; ++p) if (*p != '.' && nd < 31) dig[nd++] = *p;
-    if (p < r.ptr) e10 = static_cast<std::int32_t>(std::strtol(p + 1, nullptr, 10));
-    const std::int64_t keep = static_cast<std::int64_t>(e10) + 1 + scale;   // digits of dig that survive
-    if (keep >= nd) return x;
-    if (keep < 0) return 0.0;
-    bool up = false;
-    const int d = dig[keep] - '0';
-    if (d > 5) up = true;
-    else if (d == 5) {
-        bool rest = false;
-        for (std::int32_t i = static_cast<std::int32_t>(keep) + 1; i < nd; ++i) rest = rest || dig[i] != '0';
-        up = rest || (keep > 0 && ((dig[keep - 1] - '0') & 1) != 0);
-    }
-    char out[48];
-    std::int32_t m = static_cast<std::int32_t>(keep);
-    std::int32_t exp10 = e10;
-    char kd[32];
-    std::memcpy(kd, dig, static_cast<std::size_t>(m));
-    if (up) {
-        std::int32_t i = m - 1;
-        while (i >= 0 && kd[i] == '9') kd[i--] = '0';
-        if (i >= 0) ++kd[i];
-        else {   // carry out of the top digit (also keep == 0: a lone 1 unit)
-            std::memmove(kd + 1, kd, static_cast<std::size_t>(m));
-            kd[0] = '1';
-            m += 1;
-            exp10 += 1;
-            if (keep == 0) { m = 1; kd[0] = '1'; }
-        }
-    }
-    if (m == 0) return 0.0;
-    const int len = std::snprintf(out, sizeof out, "%.*se%d", m, kd, static_cast<int>(exp10 - m + 1));
-    (void)len;
-    // "%.*s" cuts kd to m digits; value = digits * 10^(exp10-m+1)
-    const double v = std::strtod(out, nullptr);
-    return x < 0 ? -v : v;
-}
+inline double bround_f64(double x, std::int32_t scale) noexcept { return printed::round_f64(x, scale, printed::Tie::Even); }
 
 inline float bround_f32(float x, std::int32_t scale) noexcept {
     return static_cast<float>(bround_f64(static_cast<double>(x), scale));

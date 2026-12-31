@@ -451,6 +451,16 @@ BOLT_DEFINE_ARITH(mul, *)
 
 #undef BOLT_DEFINE_ARITH
 
+// True when every value lies in [lo, hi]: integers a wider lane holds, checked at their own width.
+inline bool all_in_range_i64(const int64_t* BOLT_RESTRICT v, int64_t n, int64_t lo, int64_t hi) noexcept {
+    assert(n >= 0 && (n == 0 || v != nullptr));
+    assert(lo <= hi);
+    const uint64_t base = static_cast<uint64_t>(lo), span = static_cast<uint64_t>(hi) - base;
+    uint64_t out = 0;
+    for (int64_t i = 0; i < n; ++i) out |= static_cast<uint64_t>(static_cast<uint64_t>(v[i]) - base > span);
+    return out == 0;
+}
+
 // mul<T> above is UB on integer overflow — fine for callers that have already
 // bounded their operands, but unsafe for unbounded data (e.g. SQL expressions
 // chaining multiplies over arbitrary Int64/Decimal64-mantissa columns; see

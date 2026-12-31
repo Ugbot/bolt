@@ -52,6 +52,9 @@ struct Out {
 
 // ---- pull parser --------------------------------------------------------------------------------------------------------
 
+// What a parser takes beyond the JSON grammar.
+constexpr uint8_t kAllowSingleQuotes = 1, kAllowBareNames = 2, kAllowComments = 4, kAllowLeadingZeros = 8, kAllowAnyEscape = 16;
+
 struct Parser {
     const uint8_t* s;
     uint32_t       n;
@@ -67,13 +70,14 @@ struct Parser {
     bool           esc;                  // the token contains a backslash
     bool           ctrl_ok;              // raw control characters inside strings (get_json_object: yes; from_json: no)
     bool           nan_ok;               // NaN / Infinity / +-INF number tokens (from_json, schema_of_json: yes)
+    uint8_t        allow;                // kAllow bits
 };
 
 inline void parser_init(Parser* p, const uint8_t* s, uint32_t n, bool ctrl_ok = true, bool nan_ok = false) noexcept {
     assert(p != nullptr && (s != nullptr || n == 0));
     p->s = s; p->n = n; p->i = 0; p->cur = Tok::None; p->depth = 0;
     p->has_elem = false; p->in_obj = false; p->tb = p->te = 0; p->quote = 0; p->esc = false;
-    p->ctrl_ok = ctrl_ok; p->nan_ok = nan_ok;
+    p->ctrl_ok = ctrl_ok; p->nan_ok = nan_ok; p->allow = kAllowSingleQuotes;
     std::memset(p->obj_bits, 0, sizeof p->obj_bits);
     std::memset(p->elem_bits, 0, sizeof p->elem_bits);
 }
@@ -81,7 +85,27 @@ inline void parser_init(Parser* p, const uint8_t* s, uint32_t n, bool ctrl_ok = 
 namespace detail {
 
 inline bool is_ws(uint8_t c) noexcept { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
-inline void skip_ws(Parser* p) noexcept { while (p->i < p->n && is_ws(p->s[p->i])) ++p->i; }
+inline void skip_comments(Parser* p) noexcept;
+inline void skip_ws(Parser* p) noexcept {
+    while (p->i < p->n && is_ws(p->s[p->i])) ++p->i;
+    if ((p->allow & kAllowComments) != 0 && p->i < p->n && p->s[p->i] == '/') skip_comments(p);
+}
+// Past comments and the white space after them. One that does not end stays, for the caller to stumble over.
+inline void skip_comments(Parser* p) noexcept {
+    while (p->n - p->i >= 2 && p->s[p->i] == '/') {
+        uint32_t i = p->i + 2;
+        if (p->s[p->i + 1] == '/') {
+            while (i < p->n && p->s[i] != '\n') ++i;
+        } else {
+            if (p->s[p->i + 1] != '*') return;
+            while (i + 1 < p->n && !(p->s[i] == '*' && p->s[i + 1] == '/')) ++i;
+            if (i + 1 >= p->n) return;
+            i += 2;
+        }
+        while (i < p->n && is_ws(p->s[i])) ++i;
+        p->i = i;
+    }
+}
 inline Tok fail(Parser* p) noexcept { p->cur = Tok::Error; return Tok::Error; }
 inline bool is_digit(uint8_t c) noexcept { return c >= '0' && c <= '9'; }
 
@@ -130,7 +154,9 @@ inline bool scan_string(Parser* p) noexcept {
                 if (i + 5 >= p->n) return false;
                 for (uint32_t k = 2; k < 6; ++k) if (hexv(p->s[i + k]) < 0) return false;
                 i += 6;
-            } else if (e == '"' || e == '\'' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') {
+            } else if (e >= 0x80 && (p->allow & kAllowAnyEscape) != 0) {
+                i += 1;
+            } else if ((p->allow & kAllowAnyEscape) != 0 || (e == '\'' && (p->allow & kAllowSingleQuotes) != 0) || e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') {
                 i += 2;
             } else {
                 return false;
@@ -153,6 +179,16 @@ inline bool ident_part(uint8_t c) noexcept {
            c >= 0x7F;
 }
 
+// A name without quotes.
+inline bool scan_bare_name(Parser* p) noexcept {
+    p->tb = p->i;
+    p->quote = 0;
+    p->esc = false;
+    while (p->i < p->n && (ident_part(p->s[p->i]) || std::memchr("@#*-+", p->s[p->i], 5) != nullptr)) ++p->i;
+    p->te = p->i;
+    return p->te != p->tb;
+}
+
 inline bool scan_literal(Parser* p, const char* w, uint32_t len) noexcept {
     if (p->n - p->i < len || std::memcmp(p->s + p->i, w, len) != 0) return false;
     p->i += len;
@@ -171,7 +207,10 @@ inline Tok scan_number(Parser* p) noexcept {
     if (i >= p->n || !is_digit(p->s[i])) return fail(p);
     if (p->s[i] == '0') {
         ++i;
-        if (i < p->n && is_digit(p->s[i])) return fail(p);
+        if (i < p->n && is_digit(p->s[i])) {
+            if ((p->allow & kAllowLeadingZeros) == 0) return fail(p);
+            while (i < p->n && is_digit(p->s[i])) ++i;
+        }
     } else {
         while (i < p->n && is_digit(p->s[i])) ++i;
     }
@@ -201,7 +240,7 @@ inline Tok scan_value(Parser* p, bool root) noexcept {
     const uint8_t c = p->s[p->i];
     switch (c) {
         case '"': case '\'':
-            if (!scan_string(p)) return fail(p);
+            if ((c == '\'' && (p->allow & kAllowSingleQuotes) == 0) || !scan_string(p)) return fail(p);
             p->cur = Tok::String;
             return p->cur;
         case '{': case '[':
@@ -275,8 +314,11 @@ inline Tok next(Parser* p) noexcept {
     }
     if (p->depth > 0 && p->in_obj) {                                 // a field name
         const uint8_t q = p->s[p->i];
-        if (q != '"' && q != '\'') return fail(p);
-        if (!scan_string(p)) return fail(p);
+        if (q == '"' || (q == '\'' && (p->allow & kAllowSingleQuotes) != 0)) {
+            if (!scan_string(p)) return fail(p);
+        } else if ((p->allow & kAllowBareNames) == 0 || !scan_bare_name(p)) {
+            return fail(p);
+        }
         p->has_elem = true;
         p->cur = Tok::FieldName;
         return p->cur;
@@ -317,6 +359,7 @@ inline void for_each_unit(const Parser& p, F unit) noexcept {
                 i += 6;
                 continue;
             }
+            if (e >= 0x80) { ++i; continue; }   // the character itself follows
             const uint32_t m = e == 'b' ? 8u : e == 'f' ? 12u : e == 'n' ? 10u : e == 'r' ? 13u : e == 't' ? 9u : e;
             unit(m);
             i += 2;

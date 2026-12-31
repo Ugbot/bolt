@@ -1070,6 +1070,9 @@ if(BOLT_BUILD_INGEST)
     endif()
     add_library(bolt_ingest STATIC
         src/ingest/bolt_csv.cpp
+        src/ingest/bolt_csv_split.cpp
+        src/ingest/bolt_json_rows.cpp
+        src/ingest/bolt_text_values.cpp
         src/ingest/bolt_lz4_raw.cpp
         src/ingest/bolt_deflate.cpp
         src/ingest/bolt_zstd_enc.cpp

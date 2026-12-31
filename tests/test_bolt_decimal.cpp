@@ -14,11 +14,13 @@
 
 #include "bolt/bolt_port.h"
 #include "bolt/kernels/bolt_decimal.h"
+#include "bolt/kernels/bolt_numeric.h"
 
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -398,6 +400,30 @@ TEST(BoltDecimal, MinMax) {
 // ===========================================================================
 // Micro-benchmark (informational; does not gate CI)
 // ===========================================================================
+
+TEST(BoltNumeric, AllInRangeI64) {
+    const std::int64_t mins = std::numeric_limits<std::int64_t>::min(), maxs = std::numeric_limits<std::int64_t>::max();
+    EXPECT_TRUE(bolt::kernels::all_in_range_i64(nullptr, 0, -1, 1));
+    for (const unsigned bits : {8u, 16u, 32u}) {
+        const std::int64_t hi = (std::int64_t{1} << (bits - 1u)) - 1, lo = -hi - 1;
+        for (const std::int64_t n : {1, 2, 7, 16, 33, 2048}) {
+            std::vector<std::int64_t> v(static_cast<std::size_t>(n));
+            for (std::int64_t i = 0; i < n; ++i) v[static_cast<std::size_t>(i)] = i % 3 == 0 ? lo : i % 3 == 1 ? hi : i;
+            if (hi < n) for (auto& x : v) x = x > hi ? 0 : x;
+            EXPECT_TRUE(bolt::kernels::all_in_range_i64(v.data(), n, lo, hi)) << bits << " " << n;
+            for (const std::int64_t bad : {lo - 1, hi + 1, mins, maxs}) {
+                for (const std::int64_t at : {std::int64_t{0}, n / 2, n - 1}) {
+                    const std::int64_t was = v[static_cast<std::size_t>(at)];
+                    v[static_cast<std::size_t>(at)] = bad;
+                    EXPECT_FALSE(bolt::kernels::all_in_range_i64(v.data(), n, lo, hi)) << bits << " " << bad << " at " << at;
+                    v[static_cast<std::size_t>(at)] = was;
+                }
+            }
+        }
+    }
+    const std::int64_t ends[2] = {mins, maxs};
+    EXPECT_TRUE(bolt::kernels::all_in_range_i64(ends, 2, mins, maxs));
+}
 
 TEST(BoltDecimal, MicroBench) {
     using namespace bolt::kernels::decimal;
