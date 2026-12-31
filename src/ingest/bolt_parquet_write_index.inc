@@ -55,6 +55,9 @@ int stat_cmp(BoltType t, const std::uint8_t* a, std::uint32_t alen,
         case BoltType::Date32:
             if (alen != 4u || blen != 4u) return kStatCmpUnknown;
             return stat_cmp_num<std::int32_t>(a, b);
+        case BoltType::UInt64:
+            if (alen != 8u || blen != 8u) return kStatCmpUnknown;
+            return stat_cmp_num<std::uint64_t>(a, b);
         case BoltType::Int64:
         case BoltType::Timestamp:
             if (alen != 8u || blen != 8u) return kStatCmpUnknown;
