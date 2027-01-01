@@ -121,6 +121,7 @@ constexpr std::int32_t kConvEnum    = 4;   // G2PQ-17: ConvertedType.ENUM
 constexpr std::int32_t kConvDate    = 6;
 constexpr std::int32_t kConvTsMicro = 10;
 constexpr std::int32_t kConvDecimal = 5;
+constexpr std::int32_t kConvUint64  = 14;  // ConvertedType.UINT_64
 
 constexpr std::int32_t kPageData = 0;
 constexpr std::int32_t kPageDict   = 2;
@@ -566,6 +567,7 @@ bool type_supported(const ParquetWriteColumn& c) noexcept {
         case BoltType::Bool:
         case BoltType::Int32:
         case BoltType::Int64:
+        case BoltType::UInt64:     // INT64 annotated UINT_64, with unsigned min/max
         case BoltType::Float32:
         case BoltType::Float64:
         case BoltType::Utf8:
@@ -613,6 +615,7 @@ bool type_supported_flat(const ParquetWriteColumn& c) noexcept {
         case BoltType::Bool:
         case BoltType::Int32:
         case BoltType::Int64:
+        case BoltType::UInt64:
         case BoltType::Float32:
         case BoltType::Float64:
         case BoltType::Utf8:
@@ -635,6 +638,7 @@ std::int32_t bolt_to_pq_physical(BoltType t) noexcept {
         case BoltType::Int32:
         case BoltType::Date32:     return kPtInt32;
         case BoltType::Int64:
+        case BoltType::UInt64:
         case BoltType::Timestamp:  return kPtInt64;
         case BoltType::Float32:    return kPtFloat;
         case BoltType::Float64:    return kPtDouble;
@@ -650,6 +654,7 @@ std::int32_t bolt_to_pq_converted(BoltType t) noexcept {
     switch (t) {
         case BoltType::Utf8:       return kConvUtf8;
         case BoltType::Date32:     return kConvDate;
+        case BoltType::UInt64:     return kConvUint64;
         case BoltType::Timestamp:  return kConvTsMicro;
         case BoltType::Decimal128: return kConvDecimal;
         default:                   return -1;
@@ -890,6 +895,20 @@ bool compute_stats(const BoltColumn& col, std::int64_t r_begin,
             write_le<std::int32_t>(rec->min_buf, mn);
             write_le<std::int32_t>(rec->max_buf, mx);
             rec->min_len = rec->max_len = 4u;
+            rec->have_stats = true;
+            return true;
+        }
+        case BoltType::UInt64: {
+            const auto* p = static_cast<const std::uint64_t*>(col.data);
+            std::uint64_t mn = p[r0], mx = p[r0];
+            for (std::int64_t r = r0 + 1; r < r_end; ++r) {
+                if (!valid_at(r)) continue;
+                if (p[r] < mn) mn = p[r];
+                if (p[r] > mx) mx = p[r];
+            }
+            write_le<std::uint64_t>(rec->min_buf, mn);
+            write_le<std::uint64_t>(rec->max_buf, mx);
+            rec->min_len = rec->max_len = 8u;
             rec->have_stats = true;
             return true;
         }
@@ -1256,6 +1275,7 @@ bool dict_eligible(BoltType t) noexcept {
         case BoltType::Date32:
         case BoltType::Float32:
         case BoltType::Int64:
+        case BoltType::UInt64:
         case BoltType::Timestamp:
         case BoltType::Float64:
         case BoltType::Decimal128:
@@ -1279,7 +1299,7 @@ bool encoding_applies(PqWriteEncoding e, BoltType t) noexcept {
             return dict_eligible(t);
         case PqWriteEncoding::DeltaBinaryPacked:
             // INT32/INT64 physical only -- Date32 and Timestamp are those.
-            return t == BoltType::Int32 || t == BoltType::Int64 ||
+            return t == BoltType::Int32 || t == BoltType::Int64 || t == BoltType::UInt64 ||
                    t == BoltType::Date32 || t == BoltType::Timestamp;
         case PqWriteEncoding::DeltaLengthByteArray:
         case PqWriteEncoding::DeltaByteArray:
@@ -1288,7 +1308,7 @@ bool encoding_applies(PqWriteEncoding e, BoltType t) noexcept {
             // FLOAT/DOUBLE, plus the fixed-width integer and FLBA types the
             // spec added in 2.9 -- which is what bolt's reader accepts.
             return t == BoltType::Float32 || t == BoltType::Float64 ||
-                   t == BoltType::Int32 || t == BoltType::Int64 ||
+                   t == BoltType::Int32 || t == BoltType::Int64 || t == BoltType::UInt64 ||
                    t == BoltType::Date32 || t == BoltType::Timestamp ||
                    t == BoltType::Decimal128;
     }
@@ -1335,6 +1355,7 @@ bool encode_plain_range(const BoltColumn& col, const ParquetWriteColumn& sch,
         case BoltType::Float32:
             return encode_plain_fixed(col, 4, r0, r1, def_bits, nullable, dst);
         case BoltType::Int64:
+        case BoltType::UInt64:
         case BoltType::Timestamp:
         case BoltType::Float64:
             return encode_plain_fixed(col, 8, r0, r1, def_bits, nullable, dst);
@@ -2346,11 +2367,11 @@ void write_schema_element_col(TcOut* o,
         tc_put_stop(o);                      // end TimestampType
         tc_put_stop(o);                      // end LogicalType union
     }
-    if(c.integer_bits) {
+    if (c.integer_bits != 0u || c.type == BoltType::UInt64) {
         tc_put_field(o,10,kFStruct);
         tc_put_field(o,10,kFStruct);         // LogicalType.INTEGER
-        tc_put_field(o,1,kFByte);tc_put_u8(o,c.integer_bits);
-        tc_put_field(o,2,c.integer_signed?kFTrue:kFFalse);
+        tc_put_field(o,1,kFByte);tc_put_u8(o, c.integer_bits != 0u ? c.integer_bits : std::uint8_t{64});
+        tc_put_field(o, 2, c.integer_bits != 0u && c.integer_signed ? kFTrue : kFFalse);
         tc_put_stop(o);tc_put_stop(o);
     }
     // 9 field_id — see ParquetWriteColumn::has_field_id's doc comment
@@ -2825,6 +2846,7 @@ bool sorting_columns_valid(const ParquetWriteOpts* opts) noexcept {
         switch (pw_opts_column(*opts, sc.column_idx).type) {
             case BoltType::Int32:
             case BoltType::Int64:
+            case BoltType::UInt64:
             case BoltType::Float32:
             case BoltType::Float64:
             case BoltType::Bool:
@@ -3142,6 +3164,7 @@ std::size_t slice_stride(BoltType t) noexcept {
         case BoltType::Date32:
         case BoltType::Float32:    return 4u;
         case BoltType::Int64:
+        case BoltType::UInt64:
         case BoltType::Timestamp:
         case BoltType::Float64:    return 8u;
         case BoltType::Utf8:
@@ -3435,6 +3458,10 @@ bool verify_sort_claim(const BoltColumn& col, BoltType type,
         case BoltType::Date32:
             return sort_claim_holds_fixed<std::int32_t>(
                 static_cast<const std::int32_t*>(col.data), col.validity,
+                col.validity_offset, start, rows, descending, nulls_first);
+        case BoltType::UInt64:
+            return sort_claim_holds_fixed<std::uint64_t>(
+                static_cast<const std::uint64_t*>(col.data), col.validity,
                 col.validity_offset, start, rows, descending, nulls_first);
         case BoltType::Int64:
         case BoltType::Timestamp:

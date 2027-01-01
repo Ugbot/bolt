@@ -21,6 +21,7 @@ struct ImportField {
     std::uint8_t precision=0, unit=0; // unit: 1=s,2=ms,3=us,4=ns; no rescaling
     std::uint8_t temporal_kind=0; // 1=timestamp,2=duration; non-us physical Int64
     bool large_offsets=false;
+    bool view=false;  // utf8_view / binary_view ("vu", "vz"): 16-byte views over any number of data buffers
     // G2CHK-966: fixed_size_binary ("w:N") imports as Binary of N-byte values;
     // the arrow.uuid extension over w:16 as canonical UUID text (Utf8).
     std::uint32_t fixed_width=0;
@@ -41,7 +42,7 @@ struct ImportState {
     bool finished=false;
 };
 // Supports flat primitive struct fields: exact integers/Float32/64, Bool,
-// Utf8/Binary (32/64 offsets), Date32/64, timezone-free Timestamp/Duration,
+// Utf8/Binary (32/64 offsets, or views), Date32/64, timezone-free Timestamp/Duration,
 // Decimal128 precision1..38/scale0..precision. Dictionary/nested/extension,
 // timezone and unsupported decimal shapes refuse explicitly.
 ImportError import_begin(const ArrowSchema*, const ImportLimits&, Arena*, ImportState&) noexcept;

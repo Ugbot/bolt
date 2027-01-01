@@ -483,6 +483,7 @@ std::uint32_t nested_lane_bytes(BoltType t) noexcept {
         case BoltType::Date32:
         case BoltType::Float32:    return 4u;
         case BoltType::Int64:
+        case BoltType::UInt64:
         case BoltType::Timestamp:
         case BoltType::Float64:    return 8u;
         case BoltType::UUID:

@@ -101,6 +101,7 @@ bool bloom_eligible(BoltType t) noexcept {
         case BoltType::Date32:
         case BoltType::Float32:
         case BoltType::Int64:
+        case BoltType::UInt64:
         case BoltType::Timestamp:
         case BoltType::Float64:
         case BoltType::Decimal128:
