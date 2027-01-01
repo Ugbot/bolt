@@ -70,6 +70,10 @@ inline constexpr uint64_t kDeviceStagingBytes = 4ull << 20;
 // Longest stream_wait() / staging copy wait before it reports Timeout.
 inline constexpr uint64_t kDeviceWaitTimeoutNs = 120ull * 1000ull * 1000ull * 1000ull;
 
+// Streams destroyed while the device still runs them, and buffers freed after that: kept until the context closes.
+inline constexpr uint32_t kDeviceMaxLeftStreams = 16;
+inline constexpr uint32_t kDeviceMaxKeptBufs = 64;
+
 // CPU backend: elements per scheduler morsel. Below 2x this an op runs
 // inline on the caller (and always with one worker: the 1-worker rule).
 inline constexpr uint32_t kDeviceCpuGrainElems = 1u << 16;

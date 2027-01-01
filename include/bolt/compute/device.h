@@ -71,8 +71,9 @@
 // stream_reset sees it finish. stream_reset never moves an in-flight stream
 // back to Recording; it waits, and on Timeout returns Timeout with the
 // stream still Submitted. stream_destroy waits too and, if the device still
-// has not finished, leaks the stream's device objects rather than freeing
-// objects the device is using. Staging copies (buf_write / buf_read on
+// has not finished, keeps the stream's device objects, and every buffer freed
+// after that, until device_close, which waits for the device (Vulkan; Metal's
+// command buffers hold on to their own). Staging copies (buf_write / buf_read on
 // DeviceLocal buffers) follow the same rule: a timed-out copy is waited out
 // before the staging buffer is touched again.
 //

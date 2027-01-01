@@ -482,6 +482,34 @@ TEST_P(DeviceBackend, DestroyAfterTimeoutWaitsFirst) {
     buf_free(&b.ctx, &by);
 }
 
+// A stream destroyed while the device still runs it, and then its buffers, as
+// a model that gave up frees them: the device must not read freed memory.
+// Mesa's software driver crashed here (MAXX-109).
+TEST_P(DeviceBackend, BuffersFreedAfterAStreamWasLeftRunningStayAlive) {
+    if (GetParam() == Device::CPU) return;  // finishes during submit (no skip: the gate counts skips)
+    const uint64_t n = 1ull << 22;
+    std::vector<float> ones(n, 1.0f);
+    for (int round = 0; round < 3; ++round) {
+        Buf bx = b.upload(ones), by = b.upload(ones);
+        Stream* s2 = nullptr;
+        ASSERT_EQ(stream_create(&b.ctx, &s2), DevStatus::Ok);
+        for (int i = 0; i < 200; ++i) ASSERT_EQ(op_axpy_f32(s2, 0.5f, &bx, 0, &by, 0, n), DevStatus::Ok);
+        ASSERT_EQ(device_set_wait_timeout(&b.ctx, 1000), DevStatus::Ok);
+        ASSERT_EQ(stream_submit(s2), DevStatus::Ok);
+        stream_destroy(s2);
+        buf_free(&b.ctx, &bx);
+        buf_free(&b.ctx, &by);
+        ASSERT_EQ(device_set_wait_timeout(&b.ctx, 0), DevStatus::Ok);
+    }
+    // The context still works, and closing it waits for what is left.
+    Buf bx = b.upload(ones), by = b.upload(ones);
+    ASSERT_EQ(op_axpy_f32(b.s, 0.5f, &bx, 0, &by, 0, n), DevStatus::Ok) << b.ctx.error;
+    b.run();
+    EXPECT_EQ(b.download(by)[n - 1], 1.5f);
+    buf_free(&b.ctx, &bx);
+    buf_free(&b.ctx, &by);
+}
+
 // A staging copy that times out is waited out before the staging buffer is
 // reused (Vulkan; Metal's staging blits wait without a bound).
 TEST_P(DeviceBackend, StagingTimeoutIsWaitedOutBeforeReuse) {
