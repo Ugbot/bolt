@@ -453,7 +453,7 @@ TEST(HtdemucsOnGpus, MatchTheCpu) {
     if (ran == 0) GTEST_SKIP() << "no GPU backend with a device";
 }
 
-// The same bits with one chunk in flight and with two, and after a cancel
+// The same bits with one, two and three chunks in flight, and after a cancel
 // that leaves a chunk in flight, on every compiled backend.
 TEST(HtdemucsOnGpus, LanesDoNotChangeTheOutput) {
     const Spec s;
@@ -465,7 +465,7 @@ TEST(HtdemucsOnGpus, LanesDoNotChangeTheOutput) {
         if (!bolt::compute::device_compiled(d)) continue;
         SCOPED_TRACE(static_cast<int>(d));
         std::vector<float> first;
-        for (uint32_t lanes : {1u, 2u}) {
+        for (uint32_t lanes : {1u, 2u, 3u}) {
             Fixture f(3, d);
             if (!f.ctx.open || !device_supports(&f.ctx, bolt::compute::OpKind::Gemm)) continue;
             HtdemucsLoadOptions lo;

@@ -1,4 +1,4 @@
-// bench_htdemucs_gpu.cpp <weights.boltw> [metal|vulkan|cpu] [seconds] [runs] [workers]
+// bench_htdemucs_gpu.cpp <weights.boltw> [metal|vulkan|cpu] [seconds] [runs] [workers] [lanes]
 //
 // Wall time of separating a whole track with HTDemucs (MAXX-108; target: 4 s
 // for a 4-minute track on Metal). Research-only weights, so the file is an
@@ -58,7 +58,7 @@ int bench(Htdemucs* m, bolt::compute::DeviceCtx* ctx, uint32_t seconds, uint32_t
     const float* in[2] = {mix.data(), mix.data() + frames};
     float* planes[kHtdemucsMaxSources * 2u];
     for (uint32_t p = 0; p < c.sources * 2u; ++p) planes[p] = out.data() + p * frames;
-    std::printf("%s: %u s of audio, arena %.0f MiB\n", ctx->caps.name, seconds, static_cast<double>(htdemucs_arena_bytes(m)) / 1048576.0);
+    std::printf("%s: %u s of audio, %u lanes, arena %.0f MiB\n", ctx->caps.name, seconds, htdemucs_lanes(m), static_cast<double>(htdemucs_arena_bytes(m)) / 1048576.0);
     double best = 1e30;
     for (uint32_t r = 0; r < runs; ++r) {
         const double load = load_average();
@@ -80,14 +80,15 @@ int bench(Htdemucs* m, bolt::compute::DeviceCtx* ctx, uint32_t seconds, uint32_t
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::printf("usage: bench_htdemucs_gpu <weights.boltw> [metal|vulkan|cpu] [seconds=240] [runs=3] [workers=8]\n");
+        std::printf("usage: bench_htdemucs_gpu <weights.boltw> [metal|vulkan|cpu] [seconds=240] [runs=3] [workers=8] [lanes=0: the model's own]\n");
         return 2;
     }
     const char* name = argc > 2 ? argv[2] : "metal";
     const bolt::Device device = std::strcmp(name, "cpu") == 0 ? bolt::Device::CPU
                                 : std::strcmp(name, "vulkan") == 0 ? bolt::Device::Vulkan : bolt::Device::Metal;
-    const int seconds = argc > 3 ? std::atoi(argv[3]) : 240, runs = argc > 4 ? std::atoi(argv[4]) : 3, workers = argc > 5 ? std::atoi(argv[5]) : 8;
-    if (seconds < 1 || seconds > int{kMaxSeconds} || runs < 1 || runs > int{kMaxRuns} || workers < 1) return 2;
+    const int seconds = argc > 3 ? std::atoi(argv[3]) : 240, runs = argc > 4 ? std::atoi(argv[4]) : 3, workers = argc > 5 ? std::atoi(argv[5]) : 8,
+              lanes = argc > 6 ? std::atoi(argv[6]) : 0;
+    if (seconds < 1 || seconds > int{kMaxSeconds} || runs < 1 || runs > int{kMaxRuns} || workers < 1 || lanes < 0) return 2;
     bolt::Scheduler sched;
     if (!sched.init(static_cast<uint32_t>(workers))) return 1;
     bolt::compute::DeviceOpenOptions o;
@@ -97,6 +98,7 @@ int main(int argc, char** argv) {
     if (device_open(device, &o, &ctx) == bolt::compute::DevStatus::Ok) {
         HtdemucsLoadOptions lo;
         lo.allow_research_weights = true;
+        lo.lanes = static_cast<uint32_t>(lanes);
         Htdemucs* m = nullptr;
         ModelError err;
         const Clock::time_point t0 = Clock::now();

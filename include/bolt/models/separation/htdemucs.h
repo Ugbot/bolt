@@ -33,8 +33,9 @@ namespace models {
 struct HtdemucsLoadOptions {
     bool allow_research_weights = false;
     bool verify_weights = false;  // check every tensor's CRC (reads the whole file)
-    // 0: two on a GPU, so that the host's STFTs overlap its work, one on the
-    // CPU. At most kHtdemucsMaxLanes; each has its own activations in the arena.
+    // 0: kHtdemucsMaxLanes on a GPU, so that the host's STFTs overlap its work
+    // and a busy host does not leave it idle; one on the CPU. Never more than
+    // that; each has its own activations in the arena.
     uint32_t lanes = 0;
 };
 
