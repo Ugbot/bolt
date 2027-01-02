@@ -75,6 +75,7 @@ bool run(const char* path, bolt::Device device, uint32_t workers, const std::vec
     if (!sched.init(workers)) return false;
     bolt::compute::DeviceOpenOptions o;
     o.scheduler = &sched;
+    o.wait_timeout_ns = 3600ull * 1000000000ull;  // Mesa's software driver takes minutes for a chunk
     bolt::compute::DeviceCtx ctx;
     if (device_open(device, &o, &ctx) != bolt::compute::DevStatus::Ok) {
         std::printf("device_open: %s\n", ctx.error);

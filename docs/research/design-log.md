@@ -2779,3 +2779,11 @@ long responses, but the large FFTs have to be cut up or moved to another thread 
 boundary (the usual form, one spike per block that grows with the response); a block of added latency instead of the
 direct head. What would flip it: many responses of several seconds at once. At 48000 taps the products are nearly all of the
 197 ns per sample.
+
+## 2027-01-01 / HTDemucs on a GPU: three chunks in flight, not two (MAXX-108)
+
+With two lanes the GPU waits whenever the host is late with a chunk's transforms, which on a loaded machine is often. Three lanes: median
+3.68 s for a 4-minute track against 3.81, and no run of 40 over 4 s against two (`2026-12-24-nn-ops-gpu.md`). It costs 184 MiB more.
+Alternatives: four lanes (no faster); buffers without hazard tracking, for lanes that overlap on the GPU (they do not); STFT kernels on the
+GPU (the GPU is already busy from end to end, so they would add to its work). What would flip it: a device short of memory, where a
+caller sets `HtdemucsLoadOptions::lanes`.

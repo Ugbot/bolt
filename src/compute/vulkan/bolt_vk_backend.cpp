@@ -93,6 +93,14 @@ constexpr SpirvWords kNnShaders[kGpuNnKernelCount] = {
     {vulkan::shaders::knn_permute_spv, vulkan::shaders::knn_permute_spv_size},
 };
 
+struct VkStream {
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkDescriptorPool dpool = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    bool in_flight = false;
+};
+
 struct VkImpl {
     vulkan::Context vk;
     VkDevice device = VK_NULL_HANDLE;
@@ -111,19 +119,17 @@ struct VkImpl {
     // A staging copy whose wait timed out: xfer_cb, xfer_fence and the
     // staging buffer are still the device's until the fence signals.
     bool xfer_in_flight = false;
+    // Streams destroyed while the device still ran them. Nothing says which
+    // buffers they read, so a buffer freed from then on is kept as well, until
+    // close, which waits for the device. More than fit are leaked.
+    VkStream left[kDeviceMaxLeftStreams];
+    vulkan::BufferHandle kept[kDeviceMaxKeptBufs];
+    uint32_t left_count = 0, kept_count = 0;
     // Storage-buffer binding: descriptor offsets are multiples of this
     // (minStorageBufferOffsetAlignment, at least 4), and one binding covers
     // at most max_range bytes (maxStorageBufferRange).
     uint64_t bind_align = 4;
     uint64_t max_range = 0;
-};
-
-struct VkStream {
-    VkCommandPool pool = VK_NULL_HANDLE;
-    VkCommandBuffer cb = VK_NULL_HANDLE;
-    VkDescriptorPool dpool = VK_NULL_HANDLE;
-    VkFence fence = VK_NULL_HANDLE;
-    bool in_flight = false;
 };
 
 VkImpl* impl_of(DeviceCtx* ctx) noexcept {
@@ -326,8 +332,13 @@ DevStatus vk_buf_alloc(DeviceCtx* ctx, uint64_t bytes, BufMode mode, Buf* out) n
 
 void vk_buf_free(DeviceCtx* ctx, Buf* buf) noexcept {
     assert(buf != nullptr && buf->handle != nullptr);
+    VkImpl* impl = impl_of(ctx);
     vulkan::BufferHandle h = handle_of(buf);
-    impl_of(ctx)->vk.free_buffer(&h);  // vkFreeMemory also unmaps
+    if (impl->left_count != 0) {
+        if (impl->kept_count < kDeviceMaxKeptBufs) impl->kept[impl->kept_count++] = h;
+        return;
+    }
+    impl->vk.free_buffer(&h);  // vkFreeMemory also unmaps
 }
 
 DevStatus vk_buf_write(DeviceCtx* ctx, const Buf* dst, uint64_t offset, const void* src,
@@ -523,22 +534,27 @@ DevStatus create_stream_objects(DeviceCtx* ctx, VkImpl* impl, VkStream* vs) noex
     return DevStatus::Ok;
 }
 
+void free_stream_objects(VkDevice device, const VkStream& vs) noexcept {
+    if (vs.fence != VK_NULL_HANDLE) vkDestroyFence(device, vs.fence, nullptr);
+    if (vs.dpool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, vs.dpool, nullptr);
+    if (vs.pool != VK_NULL_HANDLE) vkDestroyCommandPool(device, vs.pool, nullptr);
+}
+
 // Frees the stream's device objects. One still in flight (a wait that
 // timed out) is waited for once more; if the device still holds it, the
-// objects are leaked rather than destroyed under the device.
+// objects are kept until close rather than destroyed under the device.
 void destroy_stream_objects(DeviceCtx* ctx, VkImpl* impl, VkStream* vs) noexcept {
     if (vs->in_flight) {
         const VkResult r = vkWaitForFences(impl->device, 1, &vs->fence, VK_TRUE, ctx->wait_timeout_ns);
         if (r != VK_SUCCESS && r != VK_ERROR_DEVICE_LOST) {
-            (void)vk_fail(ctx, "stream_destroy: still running, device objects leaked", r);
+            (void)vk_fail(ctx, "stream_destroy: still running, kept until close", r);
+            if (impl->left_count < kDeviceMaxLeftStreams) impl->left[impl->left_count] = *vs;
+            ++impl->left_count;
             *vs = VkStream{};
             return;
         }
-        vs->in_flight = false;
     }
-    if (vs->fence != VK_NULL_HANDLE) vkDestroyFence(impl->device, vs->fence, nullptr);
-    if (vs->dpool != VK_NULL_HANDLE) vkDestroyDescriptorPool(impl->device, vs->dpool, nullptr);
-    if (vs->pool != VK_NULL_HANDLE) vkDestroyCommandPool(impl->device, vs->pool, nullptr);
+    free_stream_objects(impl->device, *vs);
     *vs = VkStream{};
 }
 
@@ -635,6 +651,8 @@ void vk_close(DeviceCtx* ctx) noexcept {
         }
         if (impl->pipe_layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(impl->device, impl->pipe_layout, nullptr);
         if (impl->set_layout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(impl->device, impl->set_layout, nullptr);
+        for (uint32_t i = 0; i < impl->left_count && i < kDeviceMaxLeftStreams; ++i) free_stream_objects(impl->device, impl->left[i]);
+        for (uint32_t i = 0; i < impl->kept_count; ++i) impl->vk.free_buffer(&impl->kept[i]);
         impl->vk.free_buffer(&impl->nn_stats);
         impl->vk.free_buffer(&impl->staging);
     }
